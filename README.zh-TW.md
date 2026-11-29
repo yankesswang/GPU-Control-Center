@@ -20,12 +20,15 @@
 ---
 
 <p align="center">
-  <img src="docs/assets/overview-dashboard.png" alt="GPU Control Center — 運算總覽儀表板" width="100%" />
+  <img src="docs/assets/demo.gif" alt="GPU Control Center — 20 秒完整功能導覽動畫" width="100%" />
 </p>
 
 <details>
-<summary><strong>更多畫面預覽：動態排程、電費功耗分析與 API / MCP 接入中心</strong></summary>
+<summary><strong>高解析靜態截圖：運算總覽、電費功耗分析與 API / MCP 接入中心</strong></summary>
 <br />
+<p align="center">
+  <img src="docs/assets/overview-dashboard.png" alt="GPU Control Center — 運算總覽儀表板" width="100%" />
+</p>
 <p align="center">
   <img src="docs/assets/scheduler-and-energy.png" alt="動態 Fair-Share 排程器與電費分析儀表板" width="100%" />
 </p>

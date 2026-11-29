@@ -20,12 +20,15 @@
 ---
 
 <p align="center">
-  <img src="docs/assets/overview-dashboard.png" alt="GPU Control Center — Overview Dashboard" width="100%" />
+  <img src="docs/assets/demo.gif" alt="GPU Control Center — 20-Second Interactive Walkthrough" width="100%" />
 </p>
 
 <details>
-<summary><strong>More screenshots: Dynamic Scheduler, Electricity Cost Analytics, and API / MCP Hub</strong></summary>
+<summary><strong>Static high-resolution screenshots: Overview, Electricity Cost Analytics, and API / MCP Hub</strong></summary>
 <br />
+<p align="center">
+  <img src="docs/assets/overview-dashboard.png" alt="GPU Control Center — Overview Dashboard" width="100%" />
+</p>
 <p align="center">
   <img src="docs/assets/scheduler-and-energy.png" alt="Dynamic Fair-Share Scheduler & Electricity Cost Dashboard" width="100%" />
 </p>
