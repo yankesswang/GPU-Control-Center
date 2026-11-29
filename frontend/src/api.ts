@@ -14,8 +14,11 @@ export interface ComfyActiveModel {
   currently_used?: boolean;
   memory_source?: 'comfyui_internal' | string;
 }
-export interface GpuProcess { pid: number | null; label: string; category: 'comfyui' | 'lmstudio' | 'ollama' | 'external' | string; memory_used_mb: number | null; models?: ComfyActiveModel[] }
-export interface GPU { index?: number; uuid?: string; name: string; utilization: number | null; memory_used_mb: number | null; memory_total_mb: number | null; temperature_c: number | null; power_w: number | null; other_processes?: GpuProcess[] }
+export type LlmRuntime = 'lmstudio' | 'ollama' | 'vllm' | 'llamacpp';
+export type RuntimeKind = LlmRuntime | 'comfyui';
+
+export interface GpuProcess { pid: number | null; label: string; category: 'comfyui' | 'lmstudio' | 'ollama' | 'vllm' | 'llamacpp' | 'external' | string; memory_used_mb: number | null; models?: ComfyActiveModel[] }
+export interface GPU { index?: number; uuid?: string; name: string; vendor?: string; unified_memory?: boolean; cores?: number | null; utilization: number | null; memory_used_mb: number | null; memory_total_mb: number | null; temperature_c: number | null; power_w: number | null; other_processes?: GpuProcess[] }
 export interface ObservedGpu { index: number; memory_used_mb: number | null }
 export interface ConfiguredPlacement { mode: 'pinned' | 'auto' | 'cpu'; gpu_indices: number[]; main_gpu?: number | null; disabled_gpus?: number[]; split_strategy?: string | null; ratio?: number | string | null }
 export interface LmStudioLoadConfig {
@@ -35,7 +38,7 @@ export interface ComfyLoadOptions {
   clip_device?: 'default' | 'cpu';
 }
 export interface LoadedModel { instance_id?: string; name: string; size_bytes: number | null; vram_bytes: number | null; configured_placement?: ConfiguredPlacement | null; load_config?: LmStudioLoadConfig | null; observed_gpus?: ObservedGpu[]; observed_status?: 'observed' | 'cpu_only' | 'unmatched' | 'ambiguous' | 'unavailable' }
-export interface Node { connection_host?:string|null; connection_services?:Record<string,string>; auth_required?:boolean; auth_unlocked?:boolean; auth_unlock_expires_at?:string|null; id: string; name: string; mode: 'demo' | 'host'; default_runtime: 'lmstudio'|'ollama'; model_aliases?: Record<string, string>; hidden_models?: string[]; status: string; maintenance: boolean; last_seen: string; capabilities: string[]; model_catalog?: Model[]; metrics: {simulated?: boolean; cpu_percent?: number; ram_percent?: number; ram_total_gb?: number; gpus?: GPU[]; ollama?: RuntimeStatus; lmstudio?: RuntimeStatus; comfyui?: ComfyStatus} }
+export interface Node { connection_host?:string|null; connection_services?:Record<string,string>; auth_required?:boolean; auth_unlocked?:boolean; auth_unlock_expires_at?:string|null; id: string; name: string; mode: 'demo' | 'host'; default_runtime: LlmRuntime; model_aliases?: Record<string, string>; hidden_models?: string[]; status: string; maintenance: boolean; last_seen: string; capabilities: string[]; model_catalog?: Model[]; metrics: {simulated?: boolean; cpu_percent?: number; ram_percent?: number; ram_total_gb?: number; gpus?: GPU[]; ollama?: RuntimeStatus; lmstudio?: RuntimeStatus; vllm?: RuntimeStatus; llamacpp?: RuntimeStatus; comfyui?: ComfyStatus} }
 export type SlaClass = 'realtime' | 'interactive' | 'standard' | 'batch' | 'background';
 export interface GeneratedImageArtifact {
   artifact_id?: string;
@@ -49,7 +52,7 @@ export interface GeneratedImageArtifact {
   b64_json?: string;
 }
 export interface Job { id: string; name: string; source: string; model: string; priority: number; steps: number; status: string; progress: number; node_id: string | null; created_at: string; started_at: string | null; finished_at: string | null; error: string | null; parameters: {prompt?:string; system_prompt?:string; negative_prompt?:string; max_tokens?:number; temperature?:number; top_p?:number; top_k?:number; min_p?:number; repeat_penalty?:number; presence_penalty?:number; frequency_penalty?:number; stop?:string[]|string; num_ctx?:number; reasoning_effort?:string; think?:boolean; load_config?:LmStudioLoadConfig; model_action?:'load'|'unload'; target_node_id?:string; gpu_indices?:number[]; replace?:boolean; sla_class?:SlaClass; deadline_seconds?:number; preferred_node_id?:string; fallback_models?:string[]; allow_defer?:boolean; original_model?:string; task_type?:string; width?:number; height?:number; steps?:number; cfg?:number; sampler_name?:string; scheduler?:string; denoise?:number; batch_size?:number; weight_dtype?:string; clip_name?:string; clip_type?:string; clip_device?:string; vae_name?:string; lora_name?:string; lora_strength_model?:number; lora_strength_clip?:number; gpu_index?:number; seed?:number; messages?:unknown[]; webhook_url?:string}; runtime_state: {phase?:string; text?:string; thinking?:string; tokens_generated?:number; chunks_received?:number; prompt_id?:string; task_type?:string; image_count?:number}; result: Record<string, unknown> | null; events?: {id: number; message: string; created_at: string}[] }
-export interface RuntimeStatus {status: string; backend?: 'lmstudio_app' | 'direct_llama' | 'disk_only'; catalog_source?: 'api' | 'disk'; models_dir?: string; models: number; gpu_placement_supported?: boolean; loaded_models_status?: string; loaded_models?: LoadedModel[] | null}
+export interface RuntimeStatus {status: string; backend?: 'lmstudio_app' | 'direct_llama' | 'disk_only' | 'vllm' | 'llamacpp' | string; catalog_source?: 'api' | 'disk'; models_dir?: string; models: number; gpu_placement_supported?: boolean; loaded_models_status?: string; loaded_models?: LoadedModel[] | null}
 export interface ComfyStatus {status: string; version?:string; catalog_source?: 'api' | 'disk'; models_dir?: string; gpu_placement_supported?:boolean; loaded_models_telemetry?:string; loaded_models?:ComfyActiveModel[]; queue_status:string; models_status:string; running?:{id:string}[]; pending?:{id:string}[]; active_models?:ComfyActiveModel[]; active_models_source?:string; model_groups?:{folder:string;status:string;count?:number;files:string[];truncated?:boolean}[]; devices?:{name:string;vram_total:number;vram_free:number}[]}
 export interface Model { model_type?: string; display_name?: string; hidden?: boolean; size_bytes?: number | null; max_context_length?: number | null; id: string; name: string; runtime: string; description: string; capability: string; available: boolean; nodes: string[] }
 export const modelDisplayName = (node: Node, modelId: string, fallback: string) => node.model_aliases?.[modelId]?.trim() || fallback;
@@ -63,7 +66,7 @@ export interface VramEstimate {
 export function estimateModelVram(opts: {
   name: string;
   modelType?: string;
-  runtime: 'lmstudio' | 'ollama' | 'comfyui';
+  runtime: RuntimeKind;
   sizeBytes?: number | null;
   observedMb?: number | null;
   recordedVramMb?: number | null;
@@ -290,7 +293,7 @@ export function syncModelObservations(nodes: Node[], jobs: Job[]) {
 
   for (const node of nodes) {
     if (node.mode === 'demo' || node.status === 'offline') continue;
-    for (const provider of ['lmstudio', 'ollama'] as const) {
+    for (const provider of ['lmstudio', 'ollama', 'vllm', 'llamacpp'] as const) {
       for (const m of (node.metrics[provider]?.loaded_models || [])) {
         const modelId = `${provider}:${m.name}`;
         const obsMb = (m.observed_gpus || []).reduce((s, g) => s + (g.memory_used_mb ?? 0), 0);
@@ -660,22 +663,61 @@ export interface SchedulerSimulationResult {
 }
 
 export type EnergyRange = '1h' | '6h' | '24h' | '7d' | '30d' | '90d' | 'all';
-export type TariffMode = 'flat' | 'tou_tw' | 'tou_custom';
-export type CurrencyCode = 'TWD' | 'USD' | 'EUR' | 'JPY' | 'CNY';
+export type TariffMode = 'flat' | 'tiered' | 'tou_tw' | 'tou_custom' | 'tou_3tier';
+export type TariffTier = 'peak' | 'mid_peak' | 'off_peak' | 'flat' | 'tiered';
+export type CurrencyCode = string;
 export type BillCategory = 'utility_bill' | 'smart_plug' | 'meter_reading' | 'other';
+
+export interface TouWindow {
+  start: number;
+  end: number;
+  tier: 'peak' | 'mid_peak' | 'off_peak';
+}
+
+export interface TouSchedule {
+  weekday: TouWindow[];
+  saturday: TouWindow[];
+  sunday: TouWindow[];
+}
+
+export interface TieredRateBracket {
+  up_to_kwh: number | null;
+  rate: number;
+  non_summer_rate: number | null;
+}
+
+export interface TariffPreset {
+  id: string;
+  region: string;
+  name_zh: string;
+  name_en: string;
+  description_zh: string;
+  description_en: string;
+  settings: Partial<TariffSetting>;
+}
 
 export interface TariffSetting {
   id: string;
   currency: CurrencyCode;
   tariff_mode: TariffMode;
+  use_seasonal_rates: boolean;
   flat_rate: number;
   peak_rate: number;
+  mid_peak_rate: number;
   off_peak_rate: number;
   non_summer_peak_rate: number;
+  non_summer_mid_peak_rate: number;
   non_summer_off_peak_rate: number;
   peak_start_hour: number;
   peak_end_hour: number;
   weekend_off_peak: boolean;
+  tou_schedule: TouSchedule;
+  non_summer_tou_schedule: TouSchedule | null;
+  billing_cycle_months: 1 | 2;
+  tiered_baseline_kwh: number;
+  tiered_rates: TieredRateBracket[];
+  fixed_monthly_charge: number;
+  tax_rate_pct: number;
   summer_months: number[];
   timezone_offset_hours: number;
   pue_factor: number;
@@ -716,7 +758,7 @@ export interface EnergyTimeseriesPoint {
   min_total_w: number;
   kwh: number;
   cost: number;
-  tariff_tier: 'peak' | 'off_peak' | 'flat';
+  tariff_tier: TariffTier;
   avg_utilization: number | null;
   avg_temperature_c: number | null;
   samples: number;
@@ -729,6 +771,7 @@ export interface EnergyHeatmapCell {
   cost: number;
   samples: number;
   is_peak: boolean;
+  tier?: TariffTier;
 }
 
 export interface EnergyGpuBreakdown {
@@ -785,7 +828,9 @@ export interface EnergyAnalytics {
     psu_loss_w: number;
     total_power_w: number;
     current_rate: number;
-    current_tier: 'peak' | 'off_peak' | 'flat';
+    effective_current_rate?: number;
+    current_tier: TariffTier;
+    current_tier_index?: number | null;
     is_summer: boolean;
     cost_per_hour: number;
     cost_per_day: number;
@@ -801,11 +846,17 @@ export interface EnergyAnalytics {
     gpu_kwh: number;
     host_overhead_kwh: number;
     psu_loss_kwh: number;
+    base_energy_cost?: number;
+    fixed_charge_cost?: number;
+    tax_cost?: number;
     total_cost: number;
+    current_cycle_kwh?: number | null;
     peak_kwh: number;
+    mid_peak_kwh?: number;
     off_peak_kwh: number;
     peak_kwh_share_pct: number;
     peak_cost: number;
+    mid_peak_cost?: number;
     off_peak_cost: number;
     effective_rate: number;
     flat_equivalent_cost: number;

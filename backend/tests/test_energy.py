@@ -9,7 +9,7 @@ from sqlalchemy.orm import sessionmaker
 
 from app import main
 from app.db import Base, engine
-from app.energy import rate_at_timestamp
+from app.energy import rate_at_timestamp, tiered_incremental_cost
 from app.models import PowerSample, TariffSetting
 
 AUTH = {'X-Agent-Token': 'integration-test-token'}
@@ -245,3 +245,172 @@ def test_tariff_update_and_bill_ledger_reconciliation_and_csv(client):
     # Delete bill
     assert client.delete(f'/api/energy/bills/{bill2_id}').status_code == 200
     assert client.delete(f'/api/energy/bills/{bill2_id}').status_code == 404
+
+
+def test_tiered_progressive_pricing_and_baseline_and_bimonthly(client):
+    # Unit math check: 120 kWh @ 2.0, next 180 kWh (up to 300) @ 3.0, >300 @ 5.0
+    tariff = TariffSetting(
+        id='default',
+        currency='TWD',
+        tariff_mode='tiered',
+        use_seasonal_rates=True,
+        summer_months=[6, 7, 8, 9],
+        billing_cycle_months=1,
+        tiered_baseline_kwh=0.0,
+        tiered_rates=[
+            {'up_to_kwh': 120, 'rate': 2.0, 'non_summer_rate': 1.5},
+            {'up_to_kwh': 300, 'rate': 3.0, 'non_summer_rate': 2.5},
+            {'up_to_kwh': None, 'rate': 5.0, 'non_summer_rate': 4.0},
+        ],
+        timezone_offset_hours=8.0,
+    )
+    # 200 kWh starting from 0 in summer: 120*2.0 + 80*3.0 = 480.0 (ends in tier 2)
+    cost, eff_rate, tier_idx = tiered_incremental_cost(0.0, 200.0, tariff, is_summer=True, cycle_scale=1.0)
+    assert cost == pytest.approx(480.0, abs=1e-6)
+    assert eff_rate == pytest.approx(2.4, abs=1e-6)
+    assert tier_idx == 2
+
+    # Bi-monthly (cycle_scale=2.0): first tier cap doubles to 240 kWh -> 200 kWh all in tier 1 (non-summer 1.5)
+    cost_bm, _, tier_bm = tiered_incremental_cost(0.0, 200.0, tariff, is_summer=False, cycle_scale=2.0)
+    assert cost_bm == pytest.approx(300.0, abs=1e-6)
+    assert tier_bm == 1
+
+    # API integration: apply tiered tariff with 100 kWh baseline (so 50 kWh crosses 120 boundary: 20 @ 2.0 + 30 @ 3.0 = 130)
+    put_res = client.put('/api/energy/tariff', json={
+        'currency': 'TWD',
+        'tariff_mode': 'tiered',
+        'use_seasonal_rates': True,
+        'summer_months': [6, 7, 8, 9],
+        'billing_cycle_months': 1,
+        'tiered_baseline_kwh': 100.0,
+        'tiered_rates': [
+            {'up_to_kwh': 120, 'rate': 2.0, 'non_summer_rate': 1.5},
+            {'up_to_kwh': 300, 'rate': 3.0, 'non_summer_rate': 2.5},
+            {'up_to_kwh': None, 'rate': 5.0, 'non_summer_rate': 4.0},
+        ],
+        'fixed_monthly_charge': 0.0,
+        'tax_rate_pct': 0.0,
+        'pue_factor': 1.0,
+        'base_host_watts': 0.0,
+        'timezone_offset_hours': 8.0,
+    })
+    assert put_res.status_code == 200
+    assert put_res.json()['tariff_mode'] == 'tiered'
+
+    # Insert 50 kWh of summer telemetry (2026-07-15): 50 hours of 1000W = 50 kWh
+    base_ts = datetime(2026, 7, 15, 0, 0, tzinfo=timezone.utc)
+    with main.Session.begin() as db:
+        for i in range(50):
+            db.add(PowerSample(
+                node_id='rig-1',
+                node_name='Rig 1',
+                recorded_at=base_ts + timedelta(hours=i),
+                interval_s=3600.0,
+                gpu_power_w=1000.0,
+                gpu_count=1,
+                per_gpu=[{'index': 0, 'name': 'RTX 5090', 'power_w': 1000.0}],
+                simulated=False,
+            ))
+
+    analytics = client.get('/api/energy/analytics?range=all').json()
+    assert analytics['summary']['total_kwh'] == pytest.approx(50.0, abs=0.01)
+    assert analytics['summary']['total_cost'] == pytest.approx(130.0, abs=0.05)
+    assert analytics['timeseries'][0]['tariff_tier'] == 'tiered'
+
+
+def test_tou_3tier_multi_window_and_seasonal_schedules(client):
+    res = client.put('/api/energy/tariff', json={'apply_preset': 'tw_tou_3tier'})
+    assert res.status_code == 200
+    body = res.json()
+    assert body['tariff_mode'] == 'tou_3tier'
+    assert body['currency'] == 'TWD'
+
+    with main.Session.begin() as db:
+        tariff = db.get(TariffSetting, 'default')
+        # Summer Wednesday 18:00 UTC+8 (10:00 UTC) -> peak (7.01)
+        rate, tier, is_summer = rate_at_timestamp(datetime(2026, 7, 15, 10, 0, tzinfo=timezone.utc), tariff)
+        assert (rate, tier, is_summer) == (7.01, 'peak', True)
+
+        # Summer Wednesday 11:00 UTC+8 (03:00 UTC) -> mid_peak (4.46)
+        rate, tier, is_summer = rate_at_timestamp(datetime(2026, 7, 15, 3, 0, tzinfo=timezone.utc), tariff)
+        assert (rate, tier, is_summer) == (4.46, 'mid_peak', True)
+
+        # Summer Saturday 14:00 UTC+8 (06:00 UTC) -> mid_peak (4.46)
+        rate, tier, is_summer = rate_at_timestamp(datetime(2026, 7, 18, 6, 0, tzinfo=timezone.utc), tariff)
+        assert (rate, tier, is_summer) == (4.46, 'mid_peak', True)
+
+        # Summer Sunday 14:00 UTC+8 (06:00 UTC) -> off_peak (1.96)
+        rate, tier, is_summer = rate_at_timestamp(datetime(2026, 7, 19, 6, 0, tzinfo=timezone.utc), tariff)
+        assert (rate, tier, is_summer) == (1.96, 'off_peak', True)
+
+        # Non-summer Wednesday 18:00 UTC+8 (2026-11-18 10:00 UTC) -> non_summer_tou_schedule mid_peak (4.06)
+        rate, tier, is_summer = rate_at_timestamp(datetime(2026, 11, 18, 10, 0, tzinfo=timezone.utc), tariff)
+        assert (rate, tier, is_summer) == (4.06, 'mid_peak', False)
+
+        # Non-summer Wednesday 12:00 UTC+8 (2026-11-18 04:00 UTC) -> off_peak gap between 11 and 14 (1.89)
+        rate, tier, is_summer = rate_at_timestamp(datetime(2026, 11, 18, 4, 0, tzinfo=timezone.utc), tariff)
+        assert (rate, tier, is_summer) == (1.89, 'off_peak', False)
+
+
+def test_fixed_charge_tax_custom_currency_presets_and_env_defaults(client, monkeypatch):
+    # List presets endpoint
+    presets_res = client.get('/api/energy/presets')
+    assert presets_res.status_code == 200
+    preset_ids = {p['id'] for p in presets_res.json()['presets']}
+    assert {'tw_tiered', 'tw_tou_2tier', 'tw_tou_3tier', 'us_flat', 'eu_flat', 'uk_tou', 'jp_tiered'}.issubset(preset_ids)
+
+    # Custom ISO-4217 currency + fixed monthly charge + 10% tax
+    put_res = client.put('/api/energy/tariff', json={
+        'currency': 'gbp',
+        'tariff_mode': 'flat',
+        'flat_rate': 0.20,
+        'fixed_monthly_charge': 30.0,  # 1.0/day -> 0.04167/hr; for 24h -> 1.0 pre-tax
+        'tax_rate_pct': 10.0,
+        'pue_factor': 1.0,
+        'base_host_watts': 0.0,
+    })
+    assert put_res.status_code == 200
+    assert put_res.json()['currency'] == 'GBP'
+
+    # Invalid currency rejected
+    assert client.put('/api/energy/tariff', json={'currency': '12A'}).status_code == 422
+
+    # Insert 24h of 1000W = 24 kWh -> base energy = 4.80, prorated fixed (24h/720h * 30) = 1.00,
+    # subtotal = 5.80, tax 10% = 0.58, total = 6.38
+    base_ts = datetime(2026, 11, 20, 0, 0, tzinfo=timezone.utc)
+    with main.Session.begin() as db:
+        for i in range(24):
+            db.add(PowerSample(
+                node_id='uk-rig',
+                node_name='UK Rig',
+                recorded_at=base_ts + timedelta(hours=i),
+                interval_s=3600.0,
+                gpu_power_w=1000.0,
+                gpu_count=1,
+                per_gpu=[{'index': 0, 'name': 'RTX 4090', 'power_w': 1000.0}],
+                simulated=False,
+            ))
+
+    analytics = client.get('/api/energy/analytics?range=all').json()
+    summary = analytics['summary']
+    assert summary['base_energy_cost'] == pytest.approx(4.80, abs=0.01)
+    assert summary['fixed_charge_cost'] == pytest.approx(1.10, abs=0.01)
+    assert summary['tax_cost'] == pytest.approx(0.58, abs=0.01)
+    assert summary['total_cost'] == pytest.approx(6.38, abs=0.01)
+    # 30-day forecast: 24 kWh/day * 30 = 720 kWh -> 144 energy + 30 fixed = 174 * 1.1 = 191.40
+    assert summary['forecast']['projected_30d_cost'] == pytest.approx(191.40, abs=0.1)
+
+    # Test .env default seeding when tariff row does not yet exist
+    with main.Session.begin() as db:
+        db.execute(text("DELETE FROM tariff_settings WHERE id = 'default'"))
+    monkeypatch.setenv('TARIFF_PRESET', 'eu_flat')
+    monkeypatch.setenv('TARIFF_CURRENCY', 'CHF')
+    monkeypatch.setenv('TARIFF_FLAT_RATE', '0.28')
+    monkeypatch.setenv('TARIFF_TAX_RATE_PCT', '8.1')
+
+    seeded = client.get('/api/energy/tariff').json()
+    assert seeded['tariff_mode'] == 'flat'
+    assert seeded['currency'] == 'CHF'
+    assert seeded['flat_rate'] == pytest.approx(0.28)
+    assert seeded['tax_rate_pct'] == pytest.approx(8.1)
+    assert seeded['fixed_monthly_charge'] == pytest.approx(12.5)  # inherited from eu_flat preset

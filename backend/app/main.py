@@ -13,10 +13,30 @@ from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import and_, or_, func, inspect, select, text
 from sqlalchemy.dialects.postgresql import insert
 from .db import Session, engine
-from .models import ElectricityBill, Event, HardwareEvent, Job, JobArtifact, McpToken, Node, SchedulerDecision, SchedulerPolicy, now
+from .models import (
+    DEFAULT_TIERED_RATES,
+    DEFAULT_TOU_SCHEDULE,
+    ElectricityBill,
+    Event,
+    HardwareEvent,
+    Job,
+    JobArtifact,
+    McpToken,
+    Node,
+    SchedulerDecision,
+    SchedulerPolicy,
+    now,
+)
 from .artifacts import delete_artifact_file, load_artifact_bytes, store_artifact_file
 from .webhooks import schedule_webhook_delivery
-from .energy import compute_energy_analytics, export_energy_csv, get_or_create_tariff, record_power_sample
+from .energy import (
+    TARIFF_PRESETS,
+    compute_energy_analytics,
+    export_energy_csv,
+    get_or_create_tariff,
+    list_tariff_presets,
+    record_power_sample,
+)
 from .hardware_history import compute_hardware_analytics, export_hardware_csv, record_hardware_sample
 from .scheduler import (
     POLICY_PRESETS,
@@ -90,7 +110,7 @@ def node_dict(node, request: Request | None = None):
     data['auth_unlocked'] = expires_at is not None
     data['auth_unlock_expires_at'] = expires_at
     data['status'] = 'offline' if node.last_seen < now() - timedelta(seconds=20) else ('maintenance' if node.maintenance else 'online')
-    if node.connection_host and not any(node.metrics.get(p, {}).get('status') == 'online' for p in ('lmstudio', 'ollama', 'comfyui')):
+    if node.connection_host and not any(node.metrics.get(p, {}).get('status') == 'online' for p in ('lmstudio', 'ollama', 'comfyui', 'vllm', 'llamacpp')):
         data['status'] = 'offline'
     return data
 
@@ -274,7 +294,7 @@ class SchedulerSimulateInput(BaseModel):
 class ModelSpec(BaseModel):
     id: str = Field(min_length=1, max_length=100)
     name: str = Field(min_length=1, max_length=100)
-    runtime: Literal['ollama', 'lmstudio', 'comfyui']
+    runtime: Literal['ollama', 'lmstudio', 'comfyui', 'vllm', 'llamacpp']
     model_type: str = Field(default='llm', max_length=30)
     runtime_model: str = Field(min_length=1, max_length=90)
     capability: str = Field(min_length=1, max_length=100)
@@ -296,7 +316,7 @@ class Maintenance(BaseModel):
 
 
 class RuntimePreference(BaseModel):
-    runtime: Literal['lmstudio', 'ollama']
+    runtime: Literal['lmstudio', 'ollama', 'vllm', 'llamacpp']
 
 
 class ModelAliasUpdate(BaseModel):
@@ -340,17 +360,65 @@ class Report(BaseModel):
     runtime_state: dict | None = None
 
 
+def _normalize_currency_code(code: str) -> str:
+    cleaned = (code or '').strip().upper()
+    if len(cleaned) != 3 or not cleaned.isalpha():
+        raise ValueError('currency must be a 3-letter ISO-4217 code (e.g. USD, TWD, EUR, JPY)')
+    return cleaned
+
+
+class TouWindowInput(BaseModel):
+    start: int = Field(ge=0, le=23)
+    end: int = Field(ge=1, le=24)
+    tier: Literal['peak', 'mid_peak', 'off_peak'] = 'peak'
+
+    @model_validator(mode='after')
+    def check_bounds(self):
+        if self.start == self.end:
+            raise ValueError('TOU window start and end hours must differ')
+        return self
+
+
+class TouScheduleInput(BaseModel):
+    weekday: list[TouWindowInput] = Field(default_factory=list, max_length=12)
+    saturday: list[TouWindowInput] = Field(default_factory=list, max_length=12)
+    sunday: list[TouWindowInput] = Field(default_factory=list, max_length=12)
+
+
+class TieredRateBracketInput(BaseModel):
+    up_to_kwh: float | None = Field(default=None, gt=0, le=1000000)
+    rate: float = Field(ge=0, le=1000)
+    non_summer_rate: float | None = Field(default=None, ge=0, le=1000)
+
+
 class TariffUpdate(BaseModel):
-    currency: Literal['TWD', 'USD', 'EUR', 'JPY', 'CNY'] = 'TWD'
-    tariff_mode: Literal['flat', 'tou_tw', 'tou_custom'] = 'tou_tw'
+    apply_preset: str | None = Field(default=None, max_length=40)
+    currency: str = Field(default='TWD', min_length=3, max_length=8)
+    tariff_mode: Literal['flat', 'tiered', 'tou_tw', 'tou_custom', 'tou_3tier'] = 'tou_tw'
+    use_seasonal_rates: bool = True
     flat_rate: float = Field(default=3.85, ge=0, le=1000)
     peak_rate: float = Field(default=5.06, ge=0, le=1000)
+    mid_peak_rate: float = Field(default=4.46, ge=0, le=1000)
     off_peak_rate: float = Field(default=2.06, ge=0, le=1000)
     non_summer_peak_rate: float = Field(default=4.86, ge=0, le=1000)
+    non_summer_mid_peak_rate: float = Field(default=4.06, ge=0, le=1000)
     non_summer_off_peak_rate: float = Field(default=1.99, ge=0, le=1000)
     peak_start_hour: int = Field(default=9, ge=0, le=23)
     peak_end_hour: int = Field(default=24, ge=1, le=24)
     weekend_off_peak: bool = True
+    tou_schedule: TouScheduleInput = Field(
+        default_factory=lambda: TouScheduleInput.model_validate(DEFAULT_TOU_SCHEDULE)
+    )
+    non_summer_tou_schedule: TouScheduleInput | None = None
+    billing_cycle_months: Literal[1, 2] = 1
+    tiered_baseline_kwh: float = Field(default=0.0, ge=0.0, le=100000.0)
+    tiered_rates: list[TieredRateBracketInput] = Field(
+        default_factory=lambda: [TieredRateBracketInput.model_validate(r) for r in DEFAULT_TIERED_RATES],
+        min_length=1,
+        max_length=12,
+    )
+    fixed_monthly_charge: float = Field(default=0.0, ge=0.0, le=1000000.0)
+    tax_rate_pct: float = Field(default=0.0, ge=0.0, le=100.0)
     summer_months: list[int] = Field(default_factory=lambda: [6, 7, 8, 9], max_length=12)
     timezone_offset_hours: float = Field(default=8.0, ge=-12.0, le=14.0)
     pue_factor: float = Field(default=1.12, ge=1.0, le=3.0)
@@ -359,11 +427,20 @@ class TariffUpdate(BaseModel):
     monthly_budget: float | None = Field(default=3000.0, ge=0.0, le=10000000.0)
 
     @model_validator(mode='after')
-    def check_months(self):
+    def check_tariff(self):
+        self.currency = _normalize_currency_code(self.currency)
+        if self.apply_preset is not None and self.apply_preset not in TARIFF_PRESETS:
+            raise ValueError(f'Unknown tariff preset: {self.apply_preset}')
         cleaned = sorted({int(m) for m in self.summer_months if 1 <= int(m) <= 12})
         if len(cleaned) != len(self.summer_months):
             raise ValueError('summer_months must contain unique integers between 1 and 12')
         self.summer_months = cleaned
+        finite_caps = [b.up_to_kwh for b in self.tiered_rates if b.up_to_kwh is not None]
+        if len(set(finite_caps)) != len(finite_caps):
+            raise ValueError('tiered_rates upper bounds (up_to_kwh) must be unique')
+        unbounded_count = sum(1 for b in self.tiered_rates if b.up_to_kwh is None)
+        if unbounded_count > 1:
+            raise ValueError('tiered_rates can contain at most one unbounded top tier')
         return self
 
 
@@ -376,13 +453,14 @@ class BillInput(BaseModel):
     node_id: str | None = Field(default=None, max_length=100)
     kwh: float = Field(gt=0, le=10000000)
     cost: float = Field(ge=0, le=100000000)
-    currency: Literal['TWD', 'USD', 'EUR', 'JPY', 'CNY'] = 'TWD'
+    currency: str = Field(default='TWD', min_length=3, max_length=8)
     peak_kwh: float | None = Field(default=None, ge=0, le=10000000)
     off_peak_kwh: float | None = Field(default=None, ge=0, le=10000000)
     notes: str | None = Field(default=None, max_length=1000)
 
     @model_validator(mode='after')
     def validate_dates(self):
+        self.currency = _normalize_currency_code(self.currency)
         try:
             date.fromisoformat(self.billing_date)
             d_start = date.fromisoformat(self.period_start)
@@ -541,11 +619,15 @@ async def add_connection(body: AddConnectionInput, request: Request):
             if db.get(Node, body.name) or db.scalar(select(Node.id).where(Node.connection_host == host)):
                 raise HTTPException(409, '此主機名稱或位址已加入。')
             password_hash = hash_password(body.password) if body.password else None
+            default_rt = next(
+                (p for p in ('lmstudio', 'ollama', 'vllm', 'llamacpp') if p in services),
+                'lmstudio',
+            )
             node = Node(id=body.name, name=body.name, mode='host', connection_host=host,
                         connection_services=services,
                         auth_password_hash=password_hash,
                         auth_version=1 if password_hash else 0,
-                        default_runtime='ollama' if 'ollama' in services and 'lmstudio' not in services else 'lmstudio',
+                        default_runtime=default_rt,
                         capabilities=[], model_catalog=[], metrics={'remote': True, 'simulated': False, 'gpus': []})
             db.add(node)
             db.flush()
@@ -643,7 +725,7 @@ def default_runtime(node_id: str, body: RuntimePreference, request: Request):
 @app.patch('/api/nodes/{node_id}/model-aliases')
 def update_model_alias(node_id: str, body: ModelAliasUpdate, request: Request):
     provider = body.model.split(':', 1)[0] if ':' in body.model else ''
-    if provider not in ('ollama', 'lmstudio', 'comfyui') or not body.model.split(':', 1)[1].strip():
+    if provider not in ('ollama', 'lmstudio', 'comfyui', 'vllm', 'llamacpp') or not body.model.split(':', 1)[1].strip():
         raise HTTPException(422, 'Unsupported model identifier')
     with Session.begin() as db:
         node = db.get(Node, node_id, with_for_update=True)
@@ -665,7 +747,7 @@ def update_hidden_models(node_id: str, body: HiddenModelsUpdate, request: Reques
         if not isinstance(mid, str) or len(mid) > 100 or ':' not in mid:
             return False
         provider, rest = mid.split(':', 1)
-        return provider in ('ollama', 'lmstudio', 'comfyui') and bool(rest.strip())
+        return provider in ('ollama', 'lmstudio', 'comfyui', 'vllm', 'llamacpp') and bool(rest.strip())
 
     if any(not valid_model_id(m) for m in body.hide + body.unhide):
         raise HTTPException(422, 'Unsupported model identifier')
@@ -703,6 +785,11 @@ def model_action(node_id: str, body: ModelAction, request: Request):
                 headers={'X-Host-Auth-Required': 'true'},
             )
         provider = body.model.split(':', 1)[0]
+        if provider in ('vllm', 'llamacpp'):
+            raise HTTPException(
+                400,
+                'vLLM and llama-server manage model lifecycle at server startup; dynamic load/unload is not supported (vLLM 與 llama-server 於啟動時管理模型，不支援動態載入/卸載)。',
+            )
         if provider not in ('ollama', 'lmstudio', 'comfyui'):
             raise HTTPException(422, 'Unsupported runtime')
         if node.mode != 'host' or provider + '.model_control' not in node.capabilities:
@@ -816,6 +903,8 @@ def create_job(body: JobInput):
     else:
         if body.model not in catalog:
             raise HTTPException(422, 'Unknown model; select one from /api/models')
+        if catalog[body.model].get('runtime') not in ('demo', 'ollama', 'lmstudio', 'vllm', 'llamacpp'):
+            raise HTTPException(422, 'Unsupported runtime for text inference')
         if catalog[body.model].get('model_type', 'llm') != 'llm':
             raise HTTPException(422, '此模型不支援文字推論，僅提供載入與卸載。')
         if body.model != 'demo.progress' and not body.prompt.strip():
@@ -1066,6 +1155,11 @@ def energy_analytics(
         return compute_energy_analytics(db, range_key=range, node_id=node_id or None, include_simulated=include_simulated)
 
 
+@app.get('/api/energy/presets')
+def get_energy_presets():
+    return {'presets': list_tariff_presets()}
+
+
 @app.get('/api/energy/tariff')
 def get_energy_tariff():
     with Session.begin() as db:
@@ -1076,7 +1170,11 @@ def get_energy_tariff():
 def update_energy_tariff(body: TariffUpdate):
     with Session.begin() as db:
         tariff = get_or_create_tariff(db)
-        for field, value in body.model_dump().items():
+        if body.apply_preset:
+            for field, value in TARIFF_PRESETS[body.apply_preset]['settings'].items():
+                setattr(tariff, field, value)
+        updates = body.model_dump(exclude_unset=True, exclude={'apply_preset'})
+        for field, value in updates.items():
             setattr(tariff, field, value)
         tariff.updated_at = now()
         db.flush()

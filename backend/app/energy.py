@@ -11,7 +11,16 @@ from typing import Any
 
 from sqlalchemy import desc, func, inspect, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from .models import ElectricityBill, Job, Node, PowerSample, TariffSetting, now
+from .models import (
+    DEFAULT_TIERED_RATES,
+    DEFAULT_TOU_SCHEDULE,
+    ElectricityBill,
+    Job,
+    Node,
+    PowerSample,
+    TariffSetting,
+    now,
+)
 
 RANGE_SPECS: dict[str, tuple[timedelta | None, int]] = {
     # range_key: (lookback_delta, bucket_seconds)
@@ -27,6 +36,334 @@ RANGE_SPECS: dict[str, tuple[timedelta | None, int]] = {
 MAX_SAMPLE_INTERVAL_S = 30.0
 DEFAULT_SAMPLE_INTERVAL_S = 4.0
 IDLE_UTIL_THRESHOLD = 5.0
+
+TIER_SEVERITY = {'off_peak': 0, 'mid_peak': 1, 'peak': 2}
+
+VALID_TARIFF_MODES = frozenset({'flat', 'tiered', 'tou_tw', 'tou_custom', 'tou_3tier'})
+
+TARIFF_PRESETS: dict[str, dict[str, Any]] = {
+    'tw_tiered': {
+        'id': 'tw_tiered',
+        'region': 'TW',
+        'name_zh': '台灣・台電住宅累進',
+        'name_en': 'Taiwan · Taipower Tiered',
+        'description_zh': '一般非時間電價 6 級距累進（含夏月 6–9 月、雙月計費）',
+        'description_en': '6-tier progressive residential tariff (summer Jun–Sep, bi-monthly)',
+        'settings': {
+            'currency': 'TWD',
+            'tariff_mode': 'tiered',
+            'use_seasonal_rates': True,
+            'flat_rate': 3.85,
+            'summer_months': [6, 7, 8, 9],
+            'billing_cycle_months': 2,
+            'tiered_baseline_kwh': 0.0,
+            'tiered_rates': [dict(r) for r in DEFAULT_TIERED_RATES],
+            'fixed_monthly_charge': 0.0,
+            'tax_rate_pct': 0.0,
+            'timezone_offset_hours': 8.0,
+            'co2_kg_per_kwh': 0.494,
+        },
+    },
+    'tw_tou_2tier': {
+        'id': 'tw_tou_2tier',
+        'region': 'TW',
+        'name_zh': '台灣・台電二段式時間電價',
+        'name_en': 'Taiwan · Taipower 2-Tier TOU',
+        'description_zh': '夏月/非夏月二段式（平日 09:00–24:00 尖峰，週末離峰）',
+        'description_en': 'Seasonal 2-tier TOU (weekdays 09:00–24:00 peak, weekends off-peak)',
+        'settings': {
+            'currency': 'TWD',
+            'tariff_mode': 'tou_tw',
+            'use_seasonal_rates': True,
+            'flat_rate': 3.85,
+            'peak_rate': 5.06,
+            'off_peak_rate': 2.06,
+            'non_summer_peak_rate': 4.86,
+            'non_summer_off_peak_rate': 1.99,
+            'peak_start_hour': 9,
+            'peak_end_hour': 24,
+            'weekend_off_peak': True,
+            'summer_months': [6, 7, 8, 9],
+            'fixed_monthly_charge': 75.0,
+            'tax_rate_pct': 0.0,
+            'timezone_offset_hours': 8.0,
+            'co2_kg_per_kwh': 0.494,
+        },
+    },
+    'tw_tou_3tier': {
+        'id': 'tw_tou_3tier',
+        'region': 'TW',
+        'name_zh': '台灣・台電三段式時間電價',
+        'name_en': 'Taiwan · Taipower 3-Tier TOU',
+        'description_zh': '夏月 16–22 尖峰 / 09–16 & 22–24 半尖峰 / 週六半尖峰，非夏月兩段半尖峰',
+        'description_en': 'Summer 16–22 peak + shoulder windows; non-summer morning/evening shoulder',
+        'settings': {
+            'currency': 'TWD',
+            'tariff_mode': 'tou_3tier',
+            'use_seasonal_rates': True,
+            'flat_rate': 3.85,
+            'peak_rate': 7.01,
+            'mid_peak_rate': 4.46,
+            'off_peak_rate': 1.96,
+            'non_summer_peak_rate': 4.06,
+            'non_summer_mid_peak_rate': 4.06,
+            'non_summer_off_peak_rate': 1.89,
+            'summer_months': [6, 7, 8, 9],
+            'tou_schedule': {
+                'weekday': [
+                    {'start': 16, 'end': 22, 'tier': 'peak'},
+                    {'start': 9, 'end': 16, 'tier': 'mid_peak'},
+                    {'start': 22, 'end': 24, 'tier': 'mid_peak'},
+                ],
+                'saturday': [
+                    {'start': 9, 'end': 24, 'tier': 'mid_peak'},
+                ],
+                'sunday': [],
+            },
+            'non_summer_tou_schedule': {
+                'weekday': [
+                    {'start': 6, 'end': 11, 'tier': 'mid_peak'},
+                    {'start': 14, 'end': 24, 'tier': 'mid_peak'},
+                ],
+                'saturday': [
+                    {'start': 6, 'end': 11, 'tier': 'mid_peak'},
+                    {'start': 14, 'end': 24, 'tier': 'mid_peak'},
+                ],
+                'sunday': [],
+            },
+            'fixed_monthly_charge': 75.0,
+            'tax_rate_pct': 0.0,
+            'timezone_offset_hours': 8.0,
+            'co2_kg_per_kwh': 0.494,
+        },
+    },
+    'tw_flat': {
+        'id': 'tw_flat',
+        'region': 'TW',
+        'name_zh': '台灣・單一固定電價',
+        'name_en': 'Taiwan · Flat Rate',
+        'description_zh': '以平均每度 NT$ 3.85 單一費率估算（適用租屋或均價計算）',
+        'description_en': 'Simple flat NT$ 3.85/kWh estimate',
+        'settings': {
+            'currency': 'TWD',
+            'tariff_mode': 'flat',
+            'use_seasonal_rates': False,
+            'flat_rate': 3.85,
+            'fixed_monthly_charge': 0.0,
+            'tax_rate_pct': 0.0,
+            'timezone_offset_hours': 8.0,
+            'co2_kg_per_kwh': 0.494,
+        },
+    },
+    'us_flat': {
+        'id': 'us_flat',
+        'region': 'US',
+        'name_zh': '美國・固定電價 ($0.17)',
+        'name_en': 'US · Residential Flat ($0.17)',
+        'description_zh': '美國住宅平均固定電價（$0.17/kWh，無季節差異）',
+        'description_en': 'US residential average flat rate ($0.17/kWh)',
+        'settings': {
+            'currency': 'USD',
+            'tariff_mode': 'flat',
+            'use_seasonal_rates': False,
+            'flat_rate': 0.17,
+            'fixed_monthly_charge': 12.0,
+            'tax_rate_pct': 0.0,
+            'co2_kg_per_kwh': 0.386,
+        },
+    },
+    'us_tou_3tier': {
+        'id': 'us_tou_3tier',
+        'region': 'US',
+        'name_zh': '美國・加州 TOU (16–21 尖峰)',
+        'name_en': 'US · California TOU (4–9 PM Peak)',
+        'description_zh': '夏月 6–9 月、16:00–21:00 尖峰，其餘時段離峰/半尖峰',
+        'description_en': '4–9 PM peak schedule with summer Jun–Sep rates',
+        'settings': {
+            'currency': 'USD',
+            'tariff_mode': 'tou_3tier',
+            'use_seasonal_rates': True,
+            'flat_rate': 0.35,
+            'peak_rate': 0.54,
+            'mid_peak_rate': 0.42,
+            'off_peak_rate': 0.31,
+            'non_summer_peak_rate': 0.45,
+            'non_summer_mid_peak_rate': 0.38,
+            'non_summer_off_peak_rate': 0.29,
+            'summer_months': [6, 7, 8, 9],
+            'tou_schedule': {
+                'weekday': [
+                    {'start': 16, 'end': 21, 'tier': 'peak'},
+                    {'start': 14, 'end': 16, 'tier': 'mid_peak'},
+                    {'start': 21, 'end': 23, 'tier': 'mid_peak'},
+                ],
+                'saturday': [
+                    {'start': 16, 'end': 21, 'tier': 'mid_peak'},
+                ],
+                'sunday': [
+                    {'start': 16, 'end': 21, 'tier': 'mid_peak'},
+                ],
+            },
+            'non_summer_tou_schedule': None,
+            'fixed_monthly_charge': 15.0,
+            'tax_rate_pct': 0.0,
+            'co2_kg_per_kwh': 0.23,
+        },
+    },
+    'eu_flat': {
+        'id': 'eu_flat',
+        'region': 'EU',
+        'name_zh': '歐洲・固定電價 (€0.30 + 稅)',
+        'name_en': 'Europe · Flat (€0.30 + VAT)',
+        'description_zh': '歐盟典型固定電價範例（含月基本費與 19% VAT，可自由修改）',
+        'description_en': 'Typical EU flat tariff with monthly base fee and 19% VAT',
+        'settings': {
+            'currency': 'EUR',
+            'tariff_mode': 'flat',
+            'use_seasonal_rates': False,
+            'flat_rate': 0.30,
+            'fixed_monthly_charge': 12.5,
+            'tax_rate_pct': 19.0,
+            'co2_kg_per_kwh': 0.251,
+        },
+    },
+    'uk_tou': {
+        'id': 'uk_tou',
+        'region': 'UK',
+        'name_zh': '英國・尖離峰 + 基本費 (£)',
+        'name_en': 'UK · TOU + Standing Charge (£)',
+        'description_zh': '07:00–24:00 尖峰 / 00:00–07:00 離峰 + 月基本費與 5% VAT',
+        'description_en': 'Economy 7 style TOU with monthly standing charge & 5% VAT',
+        'settings': {
+            'currency': 'GBP',
+            'tariff_mode': 'tou_custom',
+            'use_seasonal_rates': False,
+            'flat_rate': 0.24,
+            'peak_rate': 0.29,
+            'off_peak_rate': 0.13,
+            'non_summer_peak_rate': 0.29,
+            'non_summer_off_peak_rate': 0.13,
+            'peak_start_hour': 7,
+            'peak_end_hour': 24,
+            'weekend_off_peak': False,
+            'fixed_monthly_charge': 18.0,
+            'tax_rate_pct': 5.0,
+            'co2_kg_per_kwh': 0.207,
+        },
+    },
+    'jp_tiered': {
+        'id': 'jp_tiered',
+        'region': 'JP',
+        'name_zh': '日本・東京電力 従量電灯 累進 (¥)',
+        'name_en': 'Japan · TEPCO Tiered (¥)',
+        'description_zh': '日本 3 級距累進電價（120 / 300 / 300+ kWh）＋基本月費',
+        'description_en': '3-tier progressive tariff (120 / 300 / 300+ kWh) + base fee',
+        'settings': {
+            'currency': 'JPY',
+            'tariff_mode': 'tiered',
+            'use_seasonal_rates': False,
+            'flat_rate': 36.4,
+            'billing_cycle_months': 1,
+            'tiered_baseline_kwh': 0.0,
+            'tiered_rates': [
+                {'up_to_kwh': 120, 'rate': 29.8, 'non_summer_rate': 29.8},
+                {'up_to_kwh': 300, 'rate': 36.4, 'non_summer_rate': 36.4},
+                {'up_to_kwh': None, 'rate': 40.49, 'non_summer_rate': 40.49},
+            ],
+            'fixed_monthly_charge': 1247.0,
+            'tax_rate_pct': 0.0,
+            'timezone_offset_hours': 9.0,
+            'co2_kg_per_kwh': 0.457,
+        },
+    },
+    'cn_tiered': {
+        'id': 'cn_tiered',
+        'region': 'CN',
+        'name_zh': '中國・居民階梯電價 (¥)',
+        'name_en': 'China · Residential Tiered (¥)',
+        'description_zh': '3 級距居民階梯電價（240 / 400 / 400+ kWh）',
+        'description_en': '3-tier progressive residential tariff (240 / 400 / 400+ kWh)',
+        'settings': {
+            'currency': 'CNY',
+            'tariff_mode': 'tiered',
+            'use_seasonal_rates': False,
+            'flat_rate': 0.62,
+            'billing_cycle_months': 1,
+            'tiered_baseline_kwh': 0.0,
+            'tiered_rates': [
+                {'up_to_kwh': 240, 'rate': 0.55, 'non_summer_rate': 0.55},
+                {'up_to_kwh': 400, 'rate': 0.60, 'non_summer_rate': 0.60},
+                {'up_to_kwh': None, 'rate': 0.85, 'non_summer_rate': 0.85},
+            ],
+            'fixed_monthly_charge': 0.0,
+            'tax_rate_pct': 0.0,
+            'timezone_offset_hours': 8.0,
+            'co2_kg_per_kwh': 0.570,
+        },
+    },
+}
+
+
+def list_tariff_presets() -> list[dict[str, Any]]:
+    return [dict(v) for v in TARIFF_PRESETS.values()]
+
+
+def _env_float(name: str, lo: float, hi: float) -> float | None:
+    raw = os.getenv(name, '').strip()
+    if not raw:
+        return None
+    try:
+        val = float(raw)
+    except ValueError:
+        return None
+    if not math.isfinite(val) or val < lo or val > hi:
+        return None
+    return val
+
+
+def _env_bool(name: str) -> bool | None:
+    raw = os.getenv(name, '').strip().lower()
+    if raw in ('1', 'true', 'yes', 'on'):
+        return True
+    if raw in ('0', 'false', 'no', 'off'):
+        return False
+    return None
+
+
+def _default_tariff_values_from_env() -> dict[str, Any]:
+    """Build initial TariffSetting column overrides from TARIFF_* environment variables."""
+    values: dict[str, Any] = {'id': 'default', 'updated_at': now()}
+    preset_id = os.getenv('TARIFF_PRESET', '').strip().lower()
+    if preset_id and preset_id in TARIFF_PRESETS:
+        values.update(TARIFF_PRESETS[preset_id]['settings'])
+
+    cur = os.getenv('TARIFF_CURRENCY', '').strip().upper()
+    if len(cur) == 3 and cur.isalpha():
+        values['currency'] = cur
+
+    mode = os.getenv('TARIFF_MODE', '').strip().lower()
+    if mode in VALID_TARIFF_MODES:
+        values['tariff_mode'] = mode
+
+    use_seasonal = _env_bool('TARIFF_USE_SEASONAL')
+    if use_seasonal is not None:
+        values['use_seasonal_rates'] = use_seasonal
+
+    for env_key, col, lo, hi in (
+        ('TARIFF_FLAT_RATE', 'flat_rate', 0.0, 1000.0),
+        ('TARIFF_TIMEZONE_OFFSET', 'timezone_offset_hours', -12.0, 14.0),
+        ('TARIFF_CO2_KG_PER_KWH', 'co2_kg_per_kwh', 0.0, 5.0),
+        ('TARIFF_PUE_FACTOR', 'pue_factor', 1.0, 3.0),
+        ('TARIFF_BASE_HOST_WATTS', 'base_host_watts', 0.0, 5000.0),
+        ('TARIFF_MONTHLY_BUDGET', 'monthly_budget', 0.0, 10000000.0),
+        ('TARIFF_FIXED_MONTHLY_CHARGE', 'fixed_monthly_charge', 0.0, 1000000.0),
+        ('TARIFF_TAX_RATE_PCT', 'tax_rate_pct', 0.0, 100.0),
+    ):
+        val = _env_float(env_key, lo, hi)
+        if val is not None:
+            values[col] = val
+
+    return values
 
 
 def _encode(obj) -> dict[str, Any]:
@@ -45,7 +382,7 @@ def get_or_create_tariff(db) -> TariffSetting:
     if setting is None:
         db.execute(
             pg_insert(TariffSetting)
-            .values(id='default', updated_at=now())
+            .values(**_default_tariff_values_from_env())
             .on_conflict_do_nothing(index_elements=['id'])
         )
         setting = db.get(TariffSetting, 'default')
@@ -59,28 +396,220 @@ def _local_datetime(ts: datetime, offset_hours: float) -> datetime:
     return ts.astimezone(tz)
 
 
+def _tax_multiplier(tariff: TariffSetting) -> float:
+    tax = float(tariff.tax_rate_pct or 0.0)
+    return 1.0 + max(0.0, tax) / 100.0
+
+
+def tariff_uses_seasonal(tariff: TariffSetting) -> bool:
+    if tariff.use_seasonal_rates is None:
+        return tariff.tariff_mode == 'tou_tw'
+    return bool(tariff.use_seasonal_rates)
+
+
+def _hour_in_window(hour: int, start: int, end: int) -> bool:
+    if start == end:
+        return False
+    if start < end:
+        return start <= hour < end
+    return hour >= start or hour < end
+
+
 def is_peak_hour(local_dt: datetime, tariff: TariffSetting) -> bool:
     if tariff.weekend_off_peak and local_dt.weekday() >= 5:
         return False
     h = local_dt.hour
     start = int(tariff.peak_start_hour)
     end = int(tariff.peak_end_hour)
-    if start == end:
-        return False
-    if start < end:
-        return start <= h < end
-    return h >= start or h < end
+    return _hour_in_window(h, start, end)
 
 
-def rate_at_timestamp(ts: datetime, tariff: TariffSetting) -> tuple[float, str, bool]:
-    """Return (unit_rate, tier, is_summer) for a UTC timestamp under the configured tariff."""
+def schedule_tier_at(local_dt: datetime, tariff: TariffSetting, is_summer: bool) -> str:
+    """Resolve 'peak', 'mid_peak', or 'off_peak' for a local datetime under tou_3tier schedule."""
+    use_seasonal = tariff_uses_seasonal(tariff)
+    schedule = (
+        tariff.non_summer_tou_schedule
+        if (use_seasonal and not is_summer and isinstance(tariff.non_summer_tou_schedule, dict))
+        else tariff.tou_schedule
+    )
+    if not isinstance(schedule, dict):
+        schedule = DEFAULT_TOU_SCHEDULE
+
+    wd = local_dt.weekday()
+    day_key = 'weekday' if wd < 5 else ('saturday' if wd == 5 else 'sunday')
+    windows = schedule.get(day_key) or []
+    h = local_dt.hour
+    best = 'off_peak'
+    for w in windows:
+        if not isinstance(w, dict):
+            continue
+        try:
+            start = int(w.get('start', 0))
+            end = int(w.get('end', 0))
+        except (TypeError, ValueError):
+            continue
+        tier = str(w.get('tier') or 'off_peak')
+        if tier not in TIER_SEVERITY:
+            continue
+        if _hour_in_window(h, start, end) and TIER_SEVERITY[tier] > TIER_SEVERITY[best]:
+            best = tier
+    return best
+
+
+def normalize_tiered_rates(raw_tiers: Any) -> list[dict[str, float | None]]:
+    """Return sorted progressive tiers with optional unbounded final tier."""
+    cleaned: list[dict[str, float | None]] = []
+    if isinstance(raw_tiers, list):
+        for item in raw_tiers:
+            if not isinstance(item, dict):
+                continue
+            rate = _finite_number(item.get('rate'))
+            if rate is None or rate < 0:
+                continue
+            ns_rate = _finite_number(item.get('non_summer_rate'))
+            if ns_rate is None or ns_rate < 0:
+                ns_rate = rate
+            up_to_raw = item.get('up_to_kwh')
+            if up_to_raw is None or up_to_raw == '':
+                up_to = None
+            else:
+                up_to = _finite_number(up_to_raw)
+                if up_to is None or up_to <= 0:
+                    continue
+            cleaned.append({'up_to_kwh': up_to, 'rate': rate, 'non_summer_rate': ns_rate})
+    if not cleaned:
+        cleaned = [dict(r) for r in DEFAULT_TIERED_RATES]
+    bounded = sorted([t for t in cleaned if t['up_to_kwh'] is not None], key=lambda t: float(t['up_to_kwh'] or 0.0))
+    unbounded = [t for t in cleaned if t['up_to_kwh'] is None]
+    if unbounded:
+        bounded.append(unbounded[-1])
+    else:
+        last = bounded[-1]
+        bounded.append({'up_to_kwh': None, 'rate': last['rate'], 'non_summer_rate': last['non_summer_rate']})
+    return bounded
+
+
+def _tier_unit_rate(tier_row: dict[str, float | None], use_seasonal: bool, is_summer: bool) -> float:
+    if use_seasonal and not is_summer and tier_row.get('non_summer_rate') is not None:
+        return float(tier_row['non_summer_rate'])
+    return float(tier_row['rate'])
+
+
+def tiered_marginal_rate(
+    cum_kwh: float,
+    tariff: TariffSetting,
+    is_summer: bool,
+    cycle_scale: float = 1.0,
+) -> tuple[float, int]:
+    """Return (marginal_rate, 1-based tier index) at cumulative kWh within the billing cycle."""
+    tiers = normalize_tiered_rates(tariff.tiered_rates)
+    use_seasonal = tariff_uses_seasonal(tariff)
+    scale = max(1.0, float(cycle_scale))
+    pos = max(0.0, float(cum_kwh))
+    for idx, row in enumerate(tiers, start=1):
+        cap = row['up_to_kwh']
+        if cap is None or pos < float(cap) * scale:
+            return _tier_unit_rate(row, use_seasonal, is_summer), idx
+    return _tier_unit_rate(tiers[-1], use_seasonal, is_summer), len(tiers)
+
+
+def tiered_incremental_cost(
+    start_kwh: float,
+    delta_kwh: float,
+    tariff: TariffSetting,
+    is_summer: bool,
+    cycle_scale: float = 1.0,
+) -> tuple[float, float, int]:
+    """Compute exact progressive cost for consuming delta_kwh starting from start_kwh.
+
+    Returns (cost, effective_unit_rate, ending_1based_tier_index).
+    """
+    tiers = normalize_tiered_rates(tariff.tiered_rates)
+    use_seasonal = tariff_uses_seasonal(tariff)
+    scale = max(1.0, float(cycle_scale))
+    start = max(0.0, float(start_kwh))
+    rem = max(0.0, float(delta_kwh))
+    if rem <= 0.0:
+        rate, tier_idx = tiered_marginal_rate(start, tariff, is_summer, scale)
+        return 0.0, rate, tier_idx
+
+    cost = 0.0
+    cursor = start
+    end_tier_idx = len(tiers)
+    prev_cap = 0.0
+    for idx, row in enumerate(tiers, start=1):
+        cap_raw = row['up_to_kwh']
+        cap = float(cap_raw) * scale if cap_raw is not None else None
+        unit_rate = _tier_unit_rate(row, use_seasonal, is_summer)
+        if cap is not None and cursor >= cap:
+            prev_cap = cap
+            continue
+        if cap is None:
+            cost += rem * unit_rate
+            cursor += rem
+            rem = 0.0
+            end_tier_idx = idx
+            break
+        room = max(0.0, cap - max(cursor, prev_cap))
+        take = min(rem, room)
+        cost += take * unit_rate
+        cursor += take
+        rem -= take
+        end_tier_idx = idx
+        prev_cap = cap
+        if rem <= 1e-12:
+            break
+    return cost, (cost / delta_kwh if delta_kwh > 0 else 0.0), end_tier_idx
+
+
+def rate_at_timestamp(
+    ts: datetime,
+    tariff: TariffSetting,
+    cumulative_kwh: float | None = None,
+) -> tuple[float, str, bool]:
+    """Return (pre_tax_unit_rate, tier, is_summer) for a UTC timestamp under the configured tariff."""
     local_dt = _local_datetime(ts, tariff.timezone_offset_hours)
     summer_months = set(int(m) for m in (tariff.summer_months or [6, 7, 8, 9]))
     is_summer = local_dt.month in summer_months
+    use_seasonal = tariff_uses_seasonal(tariff)
+
     if tariff.tariff_mode == 'flat':
         return float(tariff.flat_rate), 'flat', is_summer
+
+    if tariff.tariff_mode == 'tiered':
+        cycle_scale = float(int(tariff.billing_cycle_months or 1))
+        base_pos = (
+            float(cumulative_kwh)
+            if cumulative_kwh is not None
+            else float(tariff.tiered_baseline_kwh or 0.0) * cycle_scale
+        )
+        rate, _ = tiered_marginal_rate(base_pos, tariff, is_summer, cycle_scale=cycle_scale)
+        return rate, 'tiered', is_summer
+
+    if tariff.tariff_mode == 'tou_3tier':
+        tier = schedule_tier_at(local_dt, tariff, is_summer)
+        mid_summer = float(tariff.mid_peak_rate if tariff.mid_peak_rate is not None else tariff.peak_rate)
+        mid_non_summer = float(
+            tariff.non_summer_mid_peak_rate
+            if tariff.non_summer_mid_peak_rate is not None
+            else tariff.non_summer_peak_rate
+        )
+        if use_seasonal and not is_summer:
+            rate = float(
+                tariff.non_summer_peak_rate
+                if tier == 'peak'
+                else (mid_non_summer if tier == 'mid_peak' else tariff.non_summer_off_peak_rate)
+            )
+        else:
+            rate = float(
+                tariff.peak_rate
+                if tier == 'peak'
+                else (mid_summer if tier == 'mid_peak' else tariff.off_peak_rate)
+            )
+        return rate, tier, is_summer
+
     peak = is_peak_hour(local_dt, tariff)
-    if tariff.tariff_mode == 'tou_tw' and not is_summer:
+    if use_seasonal and not is_summer:
         rate = float(tariff.non_summer_peak_rate if peak else tariff.non_summer_off_peak_rate)
     else:
         rate = float(tariff.peak_rate if peak else tariff.off_peak_rate)
@@ -92,10 +621,48 @@ def tou_rate_at_timestamp(ts: datetime, tariff: TariffSetting) -> tuple[float, b
     local_dt = _local_datetime(ts, tariff.timezone_offset_hours)
     summer_months = set(int(m) for m in (tariff.summer_months or [6, 7, 8, 9]))
     is_summer = local_dt.month in summer_months
+    use_seasonal = tariff_uses_seasonal(tariff)
+
+    if tariff.tariff_mode == 'tou_3tier':
+        tier = schedule_tier_at(local_dt, tariff, is_summer)
+        mid_summer = float(tariff.mid_peak_rate if tariff.mid_peak_rate is not None else tariff.peak_rate)
+        mid_non_summer = float(
+            tariff.non_summer_mid_peak_rate
+            if tariff.non_summer_mid_peak_rate is not None
+            else tariff.non_summer_peak_rate
+        )
+        if use_seasonal and not is_summer:
+            rate = float(
+                tariff.non_summer_peak_rate
+                if tier == 'peak'
+                else (mid_non_summer if tier == 'mid_peak' else tariff.non_summer_off_peak_rate)
+            )
+        else:
+            rate = float(
+                tariff.peak_rate
+                if tier == 'peak'
+                else (mid_summer if tier == 'mid_peak' else tariff.off_peak_rate)
+            )
+        return rate, tier == 'peak'
+
     peak = is_peak_hour(local_dt, tariff)
-    if not is_summer:
+    if use_seasonal and not is_summer:
         return float(tariff.non_summer_peak_rate if peak else tariff.non_summer_off_peak_rate), peak
     return float(tariff.peak_rate if peak else tariff.off_peak_rate), peak
+
+
+def _off_peak_hint(tariff: TariffSetting) -> tuple[str, str]:
+    """Return dynamic (zh, en) description of off-peak hours for insights."""
+    if tariff.tariff_mode == 'tou_3tier':
+        return ('離峰時段或週末', 'off-peak hours or weekends')
+    start = int(tariff.peak_start_hour)
+    end = int(tariff.peak_end_hour)
+    if start == end:
+        return ('離峰時段', 'off-peak hours')
+    window = f'{end % 24:02d}:00–{start % 24:02d}:00'
+    if tariff.weekend_off_peak:
+        return (f'{window} 或週末', f'{window} or weekends')
+    return (window, window)
 
 
 def record_power_sample(
@@ -221,7 +788,26 @@ def _parse_iso_date(val: str) -> date | None:
         return None
 
 
-def _compute_live_power(db, tariff: TariffSetting, node_id: str | None, include_simulated: bool) -> dict[str, Any]:
+def _billing_cycle_key(local_dt: datetime, cycle_months: int) -> tuple[int, int]:
+    cm = 2 if cycle_months == 2 else 1
+    return (local_dt.year, (local_dt.month - 1) // cm)
+
+
+def _billing_cycle_start_utc(local_dt: datetime, cycle_months: int, offset_hours: float) -> datetime:
+    cm = 2 if cycle_months == 2 else 1
+    start_month = ((local_dt.month - 1) // cm) * cm + 1
+    tz = timezone(timedelta(hours=offset_hours))
+    cycle_local_start = datetime(local_dt.year, start_month, 1, 0, 0, 0, tzinfo=tz)
+    return cycle_local_start.astimezone(timezone.utc)
+
+
+def _compute_live_power(
+    db,
+    tariff: TariffSetting,
+    node_id: str | None,
+    include_simulated: bool,
+    current_cycle_kwh: float | None = None,
+) -> dict[str, Any]:
     cutoff = now() - timedelta(seconds=20)
     stmt = select(Node).where(Node.last_seen >= cutoff).order_by(Node.name)
     if node_id:
@@ -274,12 +860,39 @@ def _compute_live_power(db, tariff: TariffSetting, node_id: str | None, include_
     total_w = subtotal_w * float(tariff.pue_factor)
     psu_loss_w = max(0.0, total_w - subtotal_w)
 
-    current_rate, current_tier, is_summer = rate_at_timestamp(now(), tariff)
+    tax_mult = _tax_multiplier(tariff)
+    fixed_monthly = float(tariff.fixed_monthly_charge or 0.0)
+    cycle_months = int(tariff.billing_cycle_months or 1)
+    baseline_monthly = float(tariff.tiered_baseline_kwh or 0.0)
+    cycle_pos = (
+        current_cycle_kwh
+        if current_cycle_kwh is not None
+        else baseline_monthly * cycle_months
+    )
+
+    current_rate, current_tier, is_summer = rate_at_timestamp(now(), tariff, cumulative_kwh=cycle_pos)
+    current_tier_index: int | None = None
+    if tariff.tariff_mode == 'tiered':
+        _, current_tier_index = tiered_marginal_rate(cycle_pos, tariff, is_summer, cycle_scale=cycle_months)
+
     kw = total_w / 1000.0
-    cost_per_hour = kw * current_rate
-    # Project 24h using actual hourly TOU schedule at constant current load
-    ref_utc = now().replace(minute=0, second=0, microsecond=0)
-    cost_per_day = sum(kw * rate_at_timestamp(ref_utc + timedelta(hours=h), tariff)[0] for h in range(24))
+    cost_per_hour = kw * current_rate * tax_mult
+    if tariff.tariff_mode == 'tiered':
+        day_energy_cost, _, _ = tiered_incremental_cost(
+            cycle_pos, kw * 24.0, tariff, is_summer, cycle_scale=cycle_months
+        )
+        cost_per_day = day_energy_cost * tax_mult
+        month_energy_cost, _, _ = tiered_incremental_cost(
+            baseline_monthly, kw * 24.0 * 30.0, tariff, is_summer, cycle_scale=1.0
+        )
+        projected_month_cost = (month_energy_cost + fixed_monthly) * tax_mult
+    else:
+        # Project 24h using actual hourly TOU schedule at constant current load
+        ref_utc = now().replace(minute=0, second=0, microsecond=0)
+        cost_per_day = (
+            sum(kw * rate_at_timestamp(ref_utc + timedelta(hours=h), tariff)[0] for h in range(24)) * tax_mult
+        )
+        projected_month_cost = cost_per_day * 30.0 + fixed_monthly * tax_mult
 
     return {
         'gpu_power_w': round(gpu_w, 2),
@@ -287,11 +900,13 @@ def _compute_live_power(db, tariff: TariffSetting, node_id: str | None, include_
         'psu_loss_w': round(psu_loss_w, 2),
         'total_power_w': round(total_w, 2),
         'current_rate': round(current_rate, 4),
+        'effective_current_rate': round(current_rate * tax_mult, 4),
         'current_tier': current_tier,
+        'current_tier_index': current_tier_index,
         'is_summer': is_summer,
         'cost_per_hour': round(cost_per_hour, 4),
         'cost_per_day': round(cost_per_day, 2),
-        'projected_month_cost_at_current': round(cost_per_day * 30.0, 2),
+        'projected_month_cost_at_current': round(projected_month_cost, 2),
         'active_nodes': active_nodes,
         'live_gpus': live_gpus,
     }
@@ -368,32 +983,47 @@ def _build_insights(
     cur = tariff.currency
 
     if summary['sample_count'] > 0:
-        # 1. TOU vs Flat tariff optimization insight
-        tou_diff = summary['flat_equivalent_cost'] - summary['tou_equivalent_cost']
-        if abs(tou_diff) >= 0.05:
-            if tou_diff > 0:
-                pct = (tou_diff / summary['flat_equivalent_cost'] * 100.0) if summary['flat_equivalent_cost'] > 0 else 0.0
-                insights.append({
-                    'id': 'tou_advantage',
-                    'severity': 'positive',
-                    'title_zh': '時間電價優於單一費率',
-                    'title_en': 'Time-of-Use outperforms Flat Rate',
-                    'body_zh': f"依目前用電時段分布，採用二段式時間電價較單一費率（{tariff.flat_rate:.2f} {cur}/kWh）節省約 {tou_diff:.2f} {cur}（-{pct:.1f}%）。",
-                    'body_en': f"Based on your load schedule, Time-of-Use saves ~{tou_diff:.2f} {cur} (-{pct:.1f}%) versus flat-rate ({tariff.flat_rate:.2f} {cur}/kWh).",
-                    'metric': f'-{pct:.1f}%',
-                })
-            else:
-                extra = abs(tou_diff)
-                pct = (extra / summary['tou_equivalent_cost'] * 100.0) if summary['tou_equivalent_cost'] > 0 else 0.0
-                insights.append({
-                    'id': 'peak_exposure',
-                    'severity': 'warning',
-                    'title_zh': '尖峰時段負載偏高，可透過離峰排程節費',
-                    'title_en': 'High peak-hour exposure — off-peak shifting recommended',
-                    'body_zh': f"目前尖峰用電佔比 {summary['peak_kwh_share_pct']:.1f}%。若將批次推論或訓練移至離峰時段（24:00–09:00 或週末），可降低約 {summary['shift_50_peak_savings']:.2f} {cur}；改用單一費率亦可少付 {extra:.2f} {cur}。",
-                    'body_en': f"{summary['peak_kwh_share_pct']:.1f}% of energy ran during peak hours. Shifting 50% of peak load to off-peak saves ~{summary['shift_50_peak_savings']:.2f} {cur}.",
-                    'metric': f"{summary['peak_kwh_share_pct']:.0f}% peak",
-                })
+        if tariff.tariff_mode == 'tiered' and live.get('current_tier_index'):
+            tier_idx = live['current_tier_index']
+            cycle_kwh = summary.get('current_cycle_kwh', 0.0)
+            cycle_zh = '雙月' if int(tariff.billing_cycle_months or 1) == 2 else '單月'
+            cycle_en = 'bi-monthly' if int(tariff.billing_cycle_months or 1) == 2 else 'monthly'
+            insights.append({
+                'id': 'tiered_bracket',
+                'severity': 'info',
+                'title_zh': f'累進電價目前位於第 {tier_idx} 級距',
+                'title_en': f'Currently in Progressive Tier {tier_idx}',
+                'body_zh': f"本{cycle_zh}週期累計約 {cycle_kwh:.1f} 度，目前邊際電價 {live['current_rate']:.2f} {cur}/kWh，區間平均有效單價 {summary['effective_rate']:.2f} {cur}/kWh。",
+                'body_en': f"Accumulated {cycle_kwh:.1f} kWh this {cycle_en} cycle — marginal rate {live['current_rate']:.2f} {cur}/kWh (effective avg {summary['effective_rate']:.2f}).",
+                'metric': f'Tier {tier_idx}',
+            })
+        else:
+            # 1. TOU vs Flat tariff optimization insight
+            tou_diff = summary['flat_equivalent_cost'] - summary['tou_equivalent_cost']
+            if abs(tou_diff) >= 0.05:
+                if tou_diff > 0:
+                    pct = (tou_diff / summary['flat_equivalent_cost'] * 100.0) if summary['flat_equivalent_cost'] > 0 else 0.0
+                    insights.append({
+                        'id': 'tou_advantage',
+                        'severity': 'positive',
+                        'title_zh': '時間電價優於單一費率',
+                        'title_en': 'Time-of-Use outperforms Flat Rate',
+                        'body_zh': f"依目前用電時段分布，採用時間電價較單一費率（{tariff.flat_rate:.2f} {cur}/kWh）節省約 {tou_diff:.2f} {cur}（-{pct:.1f}%）。",
+                        'body_en': f"Based on your load schedule, Time-of-Use saves ~{tou_diff:.2f} {cur} (-{pct:.1f}%) versus flat-rate ({tariff.flat_rate:.2f} {cur}/kWh).",
+                        'metric': f'-{pct:.1f}%',
+                    })
+                else:
+                    extra = abs(tou_diff)
+                    off_zh, off_en = _off_peak_hint(tariff)
+                    insights.append({
+                        'id': 'peak_exposure',
+                        'severity': 'warning',
+                        'title_zh': '尖峰時段負載偏高，可透過離峰排程節費',
+                        'title_en': 'High peak-hour exposure — off-peak shifting recommended',
+                        'body_zh': f"目前尖峰用電佔比 {summary['peak_kwh_share_pct']:.1f}%。若將批次推論或訓練移至離峰時段（{off_zh}），可降低約 {summary['shift_50_peak_savings']:.2f} {cur}；改用單一費率亦可少付 {extra:.2f} {cur}。",
+                        'body_en': f"{summary['peak_kwh_share_pct']:.1f}% of energy ran during peak hours. Shifting 50% of peak load to {off_en} saves ~{summary['shift_50_peak_savings']:.2f} {cur}.",
+                        'metric': f"{summary['peak_kwh_share_pct']:.0f}% peak",
+                    })
 
         # 2. Idle power waste insight
         total_idle_cost = sum(g['idle_cost'] for g in gpu_breakdown)
@@ -541,15 +1171,55 @@ def compute_energy_analytics(
     pue = float(tariff.pue_factor)
     base_w = float(tariff.base_host_watts)
     co2_factor = float(tariff.co2_kg_per_kwh)
+    tax_mult = _tax_multiplier(tariff)
+    fixed_monthly = float(tariff.fixed_monthly_charge or 0.0)
+    cycle_months = int(tariff.billing_cycle_months or 1)
+    baseline_monthly = float(tariff.tiered_baseline_kwh or 0.0)
+    cycle_baseline_kwh = baseline_monthly * cycle_months
+    summer_months = set(int(m) for m in (tariff.summer_months or [6, 7, 8, 9]))
+    use_seasonal = tariff_uses_seasonal(tariff)
+
+    # For tiered mode, pre-compute cycle-to-date prior kWh before start_utc (and current cycle total)
+    cycle_cum_kwh: dict[tuple[int, int], float] = {}
+    current_local = _local_datetime(current_utc, tariff.timezone_offset_hours)
+    current_cycle_key = _billing_cycle_key(current_local, cycle_months)
+    if tariff.tariff_mode == 'tiered':
+        def _query_window_kwh(w_start: datetime, w_end: datetime) -> float:
+            q = select(PowerSample.gpu_power_w, PowerSample.interval_s).where(
+                PowerSample.recorded_at >= w_start,
+                PowerSample.recorded_at < w_end,
+            )
+            if node_id:
+                q = q.where(PowerSample.node_id == node_id)
+            if not include_simulated:
+                q = q.where(PowerSample.simulated.is_(False))
+            acc = 0.0
+            for g_pw, iv_s in db.execute(q):
+                acc += ((max(0.0, float(g_pw)) + base_w) * pue * (float(iv_s) / 3600.0)) / 1000.0
+            return acc
+
+        if start_utc is not None:
+            start_local = _local_datetime(start_utc, tariff.timezone_offset_hours)
+            start_ckey = _billing_cycle_key(start_local, cycle_months)
+            start_cstart = _billing_cycle_start_utc(start_local, cycle_months, tariff.timezone_offset_hours)
+            prior_kwh = _query_window_kwh(start_cstart, start_utc) if start_utc > start_cstart else 0.0
+            cycle_cum_kwh[start_ckey] = cycle_baseline_kwh + prior_kwh
+            if current_cycle_key != start_ckey:
+                cycle_cum_kwh[current_cycle_key] = cycle_baseline_kwh
+        else:
+            cycle_cum_kwh[current_cycle_key] = cycle_baseline_kwh
 
     total_gpu_kwh = 0.0
     total_host_kwh = 0.0
     total_psu_kwh = 0.0
     total_kwh = 0.0
-    total_cost = 0.0
+    base_energy_cost = 0.0
+    total_energy_cost = 0.0
     peak_kwh = 0.0
+    mid_peak_kwh = 0.0
     off_peak_kwh = 0.0
     peak_cost = 0.0
+    mid_peak_cost = 0.0
     off_peak_cost = 0.0
     flat_equiv_cost = 0.0
     tou_equiv_cost = 0.0
@@ -592,27 +1262,45 @@ def compute_energy_analytics(
         s_psu_kwh = (psu_w * hours) / 1000.0
         s_total_kwh = (total_w * hours) / 1000.0
 
-        rate, tier, is_summer = rate_at_timestamp(ts, tariff)
-        s_cost = s_total_kwh * rate
-        s_flat_cost = s_total_kwh * float(tariff.flat_rate)
+        if tariff.tariff_mode == 'tiered':
+            ckey = _billing_cycle_key(local_dt, cycle_months)
+            cum_before = cycle_cum_kwh.get(ckey, cycle_baseline_kwh)
+            is_summer = local_dt.month in summer_months
+            s_base_cost, rate, _ = tiered_incremental_cost(
+                cum_before, s_total_kwh, tariff, is_summer, cycle_scale=cycle_months
+            )
+            cycle_cum_kwh[ckey] = cum_before + s_total_kwh
+            tier = 'tiered'
+        else:
+            rate, tier, is_summer = rate_at_timestamp(ts, tariff)
+            s_base_cost = s_total_kwh * rate
+
+        s_cost = s_base_cost * tax_mult
+        s_flat_cost = s_total_kwh * float(tariff.flat_rate) * tax_mult
         tou_rate, is_tou_peak = tou_rate_at_timestamp(ts, tariff)
-        s_tou_cost = s_total_kwh * tou_rate
+        s_tou_cost = s_total_kwh * tou_rate * tax_mult
 
         total_gpu_kwh += s_gpu_kwh
         total_host_kwh += s_host_kwh
         total_psu_kwh += s_psu_kwh
         total_kwh += s_total_kwh
-        total_cost += s_cost
+        base_energy_cost += s_base_cost
+        total_energy_cost += s_cost
         flat_equiv_cost += s_flat_cost
         tou_equiv_cost += s_tou_cost
         total_observed_s += dt_s
 
-        if tier == 'peak' or (tier == 'flat' and is_tou_peak):
+        if tier == 'peak' or (tier in ('flat', 'tiered') and is_tou_peak):
             peak_kwh += s_total_kwh
             peak_cost += s_cost
-            off_rate = float(tariff.off_peak_rate if is_summer else tariff.non_summer_off_peak_rate)
+            off_rate = float(
+                tariff.non_summer_off_peak_rate if (use_seasonal and not is_summer) else tariff.off_peak_rate
+            )
             if rate > off_rate:
-                shift_50_peak_savings += (s_total_kwh * 0.5) * (rate - off_rate)
+                shift_50_peak_savings += (s_total_kwh * 0.5) * (rate - off_rate) * tax_mult
+        elif tier == 'mid_peak':
+            mid_peak_kwh += s_total_kwh
+            mid_peak_cost += s_cost
         else:
             off_peak_kwh += s_total_kwh
             off_peak_cost += s_cost
@@ -645,6 +1333,7 @@ def compute_energy_analytics(
                 'kwh': 0.0,
                 'cost': 0.0,
                 'peak_kwh': 0.0,
+                'mid_peak_kwh': 0.0,
                 'off_peak_kwh': 0.0,
                 'util_sum': 0.0,
                 'util_n': 0,
@@ -664,6 +1353,8 @@ def compute_energy_analytics(
         b['cost'] += s_cost
         if tier == 'peak':
             b['peak_kwh'] += s_total_kwh
+        elif tier == 'mid_peak':
+            b['mid_peak_kwh'] += s_total_kwh
         else:
             b['off_peak_kwh'] += s_total_kwh
         if s.avg_utilization is not None:
@@ -740,7 +1431,7 @@ def compute_energy_analytics(
                 }
                 gpu_acc[g_key] = ga
             g_kwh = (g_pw * pue * hours) / 1000.0
-            g_cost = g_kwh * rate
+            g_cost = g_kwh * rate * tax_mult
             ga['kwh'] += g_kwh
             ga['cost'] += g_cost
             ga['w_sum'] += g_pw
@@ -804,24 +1495,49 @@ def compute_energy_analytics(
     std_w = math.sqrt(variance)
     load_factor = (mean_w / max_w) if max_w > 0 else 0.0
 
-    # Forecast (30-day projection from observed burn rate, or fallback to live burn rate)
-    live = _compute_live_power(db, tariff, node_id, include_simulated)
+    # Fixed monthly charge (prorated across observed window) + Tax accounting
     observed_hours = total_observed_s / 3600.0
+    prorated_fixed_pre_tax = (
+        fixed_monthly * (observed_hours / (30.0 * 24.0))
+        if (fixed_monthly > 0.0 and observed_hours > 0.0)
+        else 0.0
+    )
+    fixed_charge_cost = prorated_fixed_pre_tax * tax_mult
+    tax_cost = (base_energy_cost + prorated_fixed_pre_tax) * max(0.0, tax_mult - 1.0)
+    total_cost = total_energy_cost + fixed_charge_cost
+
+    # Forecast (30-day projection from observed burn rate, or fallback to live burn rate)
+    current_cycle_total_kwh = cycle_cum_kwh.get(current_cycle_key, cycle_baseline_kwh)
+    live = _compute_live_power(
+        db,
+        tariff,
+        node_id,
+        include_simulated,
+        current_cycle_kwh=current_cycle_total_kwh if tariff.tariff_mode == 'tiered' else None,
+    )
     if observed_hours >= 0.005:  # >= 18 seconds of telemetry
         daily_avg_kwh = (total_kwh / observed_hours) * 24.0
-        daily_avg_cost = (total_cost / observed_hours) * 24.0
+        energy_daily_cost = (total_energy_cost / observed_hours) * 24.0
     else:
         daily_avg_kwh = (live['total_power_w'] / 1000.0) * 24.0
-        daily_avg_cost = live['cost_per_day']
+        energy_daily_cost = live['cost_per_day']
     projected_30d_kwh = daily_avg_kwh * 30.0
-    projected_30d_cost = daily_avg_cost * 30.0
+    if tariff.tariff_mode == 'tiered':
+        month_energy_pre_tax, _, _ = tiered_incremental_cost(
+            baseline_monthly, projected_30d_kwh, tariff, live['is_summer'], cycle_scale=1.0
+        )
+        projected_30d_cost = (month_energy_pre_tax + fixed_monthly) * tax_mult
+        daily_avg_cost = projected_30d_cost / 30.0
+    else:
+        projected_30d_cost = energy_daily_cost * 30.0 + fixed_monthly * tax_mult
+        daily_avg_cost = projected_30d_cost / 30.0
     projected_30d_co2 = projected_30d_kwh * co2_factor
 
     budget = float(tariff.monthly_budget) if tariff.monthly_budget and tariff.monthly_budget > 0 else None
     budget_util_pct = round((projected_30d_cost / budget) * 100.0, 1) if budget else None
     days_to_budget = round(budget / daily_avg_cost, 1) if (budget and daily_avg_cost > 0) else None
 
-    effective_rate = (total_cost / total_kwh) if total_kwh > 0 else live['current_rate']
+    effective_rate = (total_cost / total_kwh) if total_kwh > 0 else live['effective_current_rate']
     peak_kwh_share_pct = (peak_kwh / total_kwh * 100.0) if total_kwh > 0 else 0.0
 
     # Format timeseries
@@ -830,8 +1546,13 @@ def compute_energy_analytics(
         b = buckets[k]
         cnt = max(1, b['samples'])
         tier = b['tier']
-        if tariff.tariff_mode != 'flat':
-            tier = 'peak' if b['peak_kwh'] >= b['off_peak_kwh'] else 'off_peak'
+        if tariff.tariff_mode in ('tou_tw', 'tou_custom', 'tou_3tier'):
+            tier_weights = [
+                ('peak', b['peak_kwh']),
+                ('mid_peak', b['mid_peak_kwh']),
+                ('off_peak', b['off_peak_kwh']),
+            ]
+            tier = max(tier_weights, key=lambda item: item[1])[0]
         timeseries.append({
             'ts': b['ts'],
             'label': b['label'],
@@ -859,13 +1580,20 @@ def compute_energy_analytics(
             if avg_hw > heatmap_max_w:
                 heatmap_max_w = avg_hw
             sample_local = ref_monday + timedelta(days=d_idx, hours=h_idx)
+            if tariff.tariff_mode in ('flat', 'tiered'):
+                cell_tier = tariff.tariff_mode
+            elif tariff.tariff_mode == 'tou_3tier':
+                cell_tier = schedule_tier_at(sample_local, tariff, live['is_summer'])
+            else:
+                cell_tier = 'peak' if is_peak_hour(sample_local, tariff) else 'off_peak'
             hours_out.append({
                 'hour': h_idx,
                 'avg_w': round(avg_hw, 1),
                 'kwh': round(c['kwh'], 4),
                 'cost': round(c['cost'], 4),
                 'samples': int(c['n']),
-                'is_peak': False if tariff.tariff_mode == 'flat' else is_peak_hour(sample_local, tariff),
+                'is_peak': cell_tier == 'peak',
+                'tier': cell_tier,
             })
         heatmap_days.append({'day': d_idx, 'hours': hours_out})
 
@@ -941,11 +1669,17 @@ def compute_energy_analytics(
         'gpu_kwh': round(total_gpu_kwh, 4),
         'host_overhead_kwh': round(total_host_kwh, 4),
         'psu_loss_kwh': round(total_psu_kwh, 4),
+        'base_energy_cost': round(base_energy_cost, 3),
+        'fixed_charge_cost': round(fixed_charge_cost, 3),
+        'tax_cost': round(tax_cost, 3),
         'total_cost': round(total_cost, 3),
+        'current_cycle_kwh': round(current_cycle_total_kwh, 3) if tariff.tariff_mode == 'tiered' else None,
         'peak_kwh': round(peak_kwh, 4),
+        'mid_peak_kwh': round(mid_peak_kwh, 4),
         'off_peak_kwh': round(off_peak_kwh, 4),
         'peak_kwh_share_pct': round(peak_kwh_share_pct, 1),
         'peak_cost': round(peak_cost, 3),
+        'mid_peak_cost': round(mid_peak_cost, 3),
         'off_peak_cost': round(off_peak_cost, 3),
         'effective_rate': round(effective_rate, 4),
         'flat_equivalent_cost': round(flat_equiv_cost, 3),
@@ -980,18 +1714,31 @@ def compute_energy_analytics(
         bill_count = int(db.scalar(select(func.count()).select_from(ElectricityBill)) or 0)
         if bill_count > 0:
             all_by_date: dict[str, dict[str, float]] = defaultdict(lambda: {'kwh': 0.0, 'cost': 0.0})
-            recon_q = select(PowerSample.recorded_at, PowerSample.interval_s, PowerSample.gpu_power_w)
+            recon_q = select(PowerSample.recorded_at, PowerSample.interval_s, PowerSample.gpu_power_w).order_by(
+                PowerSample.recorded_at.asc(), PowerSample.id.asc()
+            )
             if not include_simulated:
                 recon_q = recon_q.where(PowerSample.simulated.is_(False))
             if node_id:
                 recon_q = recon_q.where(PowerSample.node_id == node_id)
+            recon_cycle_cum: dict[tuple[int, int], float] = {}
             for rec_at, iv_s, g_pw in db.execute(recon_q):
                 ts = rec_at if rec_at.tzinfo else rec_at.replace(tzinfo=timezone.utc)
-                local_d = _local_datetime(ts, tariff.timezone_offset_hours).strftime('%Y-%m-%d')
+                local_dt = _local_datetime(ts, tariff.timezone_offset_hours)
+                local_d = local_dt.strftime('%Y-%m-%d')
                 s_kwh = ((max(0.0, float(g_pw)) + base_w) * pue * (float(iv_s) / 3600.0)) / 1000.0
-                r_unit, _, _ = rate_at_timestamp(ts, tariff)
+                if tariff.tariff_mode == 'tiered':
+                    ckey = _billing_cycle_key(local_dt, cycle_months)
+                    cum_before = recon_cycle_cum.get(ckey, cycle_baseline_kwh)
+                    r_cost, _, _ = tiered_incremental_cost(
+                        cum_before, s_kwh, tariff, local_dt.month in summer_months, cycle_scale=cycle_months
+                    )
+                    recon_cycle_cum[ckey] = cum_before + s_kwh
+                else:
+                    r_unit, _, _ = rate_at_timestamp(ts, tariff)
+                    r_cost = s_kwh * r_unit
                 all_by_date[local_d]['kwh'] += s_kwh
-                all_by_date[local_d]['cost'] += s_kwh * r_unit
+                all_by_date[local_d]['cost'] += r_cost * tax_mult
             telemetry_by_date = all_by_date
 
     bill_analytics = _compute_bill_analytics(db, tariff, node_id=node_id, telemetry_by_date=telemetry_by_date)

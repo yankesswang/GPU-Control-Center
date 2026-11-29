@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { ArrowRight, ArrowsLeftRight, CaretDown, CircleNotch, Cpu, Cube, Database, DesktopTower, DotsSixVertical, DownloadSimple, Eject, FlowArrow, Lightning, Pause, Play, Stack, Thermometer, Queue, CheckCircle, WarningCircle, X } from '@phosphor-icons/react';
-import { formatBytes, modelDisplayName, type GPU, type Job, type LoadedModel, type Node } from '../api';
+import { formatBytes, modelDisplayName, type GPU, type Job, type LlmRuntime, type LoadedModel, type Node } from '../api';
 import { useI18n } from '../i18n';
 import { Badge, Empty } from './ui';
 import {type ModelActionHandler, type ModelHiddenHandler, type ModelRenameHandler} from './ModelControls';
@@ -23,16 +23,57 @@ const formatMb = (value?: number | null) => !valid(value) ? '—' : value >= 102
 interface GpuResidentItem {
   id: string;
   rawName: string;
-  provider: 'lmstudio' | 'ollama';
+  provider: LlmRuntime;
   name: string;
   memory_used_mb: number | null;
   role: 'pinned' | 'auto' | 'context' | 'observed';
   loadedModel: LoadedModel;
 }
 
+interface HostRuntimeChip {
+  id: 'lmstudio' | 'ollama' | 'comfyui' | 'vllm' | 'llamacpp';
+  label: string;
+  count: number | null;
+}
+
+function hostOnlineRuntimes(node: Node): HostRuntimeChip[] {
+  if (node.mode === 'demo' || node.status === 'offline') return [];
+  const chips: HostRuntimeChip[] = [];
+  const lms = node.metrics.lmstudio;
+  if (lms?.status === 'online' || lms?.loaded_models_status === 'online') {
+    chips.push({ id: 'lmstudio', label: 'LM Studio', count: Array.isArray(lms.loaded_models) ? lms.loaded_models.length : (lms.models ?? null) });
+  }
+  const ollama = node.metrics.ollama;
+  if (ollama?.status === 'online' || ollama?.loaded_models_status === 'online') {
+    chips.push({ id: 'ollama', label: 'Ollama', count: Array.isArray(ollama.loaded_models) ? ollama.loaded_models.length : (ollama.models ?? null) });
+  }
+  const comfy = node.metrics.comfyui;
+  if (comfy?.status === 'online') {
+    chips.push({ id: 'comfyui', label: 'ComfyUI', count: comfy.active_models?.length ?? null });
+  }
+  const vllm = node.metrics.vllm;
+  if (vllm?.status === 'online' || vllm?.loaded_models_status === 'online') {
+    chips.push({ id: 'vllm', label: 'vLLM', count: Array.isArray(vllm.loaded_models) ? vllm.loaded_models.length : (vllm.models ?? null) });
+  }
+  const llamacpp = node.metrics.llamacpp;
+  if (llamacpp?.status === 'online' || llamacpp?.loaded_models_status === 'online') {
+    chips.push({ id: 'llamacpp', label: 'llama.cpp', count: Array.isArray(llamacpp.loaded_models) ? llamacpp.loaded_models.length : (llamacpp.models ?? null) });
+  }
+  return chips;
+}
+
+function runtimeProviderLabel(provider: LlmRuntime, directLlama = false, directLabel = 'Direct GGUF'): string {
+  switch (provider) {
+    case 'lmstudio': return directLlama ? directLabel : 'LM Studio';
+    case 'ollama': return 'Ollama';
+    case 'vllm': return 'vLLM';
+    case 'llamacpp': return 'llama.cpp';
+  }
+}
+
 function residentsOnGpu(node: Node, gpuIndex: number): GpuResidentItem[] {
   const items: GpuResidentItem[] = [];
-  for (const provider of ['lmstudio', 'ollama'] as const) {
+  for (const provider of ['lmstudio', 'ollama', 'vllm', 'llamacpp'] as const) {
     const models = node.metrics[provider]?.loaded_models || [];
     for (const model of models) {
       const obs = model.observed_gpus?.find(g => g.index === gpuIndex);
@@ -92,7 +133,8 @@ function GpuDevice({node,gpu,index,simulated,offline,residents,jobs,busy,onModel
   const totalOtherMb = otherComputeMb + (showSystemRow ? systemRemainderMb : 0);
 
   const activeJob = jobs.find(j => (j.node_id === node.id || j.parameters.target_node_id === node.id) && (['running', 'cancelling', 'unknown'].includes(j.status) || (j.status === 'queued' && !!j.parameters.model_action)));
-  const isProviderControlDisabled = (provider: 'lmstudio' | 'ollama' | 'comfyui') => {
+  const isProviderControlDisabled = (provider: LlmRuntime | 'comfyui') => {
+    if (provider === 'vllm' || provider === 'llamacpp') return true;
     const latest = jobs.find(j => j.model.startsWith(`${provider}:`) && j.parameters.model_action && j.parameters.target_node_id === node.id);
     const syncing = latest?.status === 'completed' && !!latest.finished_at && latest.finished_at > node.last_seen;
     const runtimeOnline = provider === 'comfyui'
@@ -117,7 +159,7 @@ function GpuDevice({node,gpu,index,simulated,offline,residents,jobs,busy,onModel
     activeJob.parameters.gpu_indices?.includes(gpuIndex),
   );
   const incomingLabel = isIncoming && activeJob
-    ? modelDisplayName(node, activeJob.model, activeJob.model.replace(/^(lmstudio|ollama|comfyui):/, ''))
+    ? modelDisplayName(node, activeJob.model, activeJob.model.replace(/^(lmstudio|ollama|comfyui|vllm|llamacpp):/, ''))
     : null;
   const hasDraggableResident = canDragLms && residents.some(r => r.provider === 'lmstudio');
 
@@ -231,6 +273,7 @@ function GpuDevice({node,gpu,index,simulated,offline,residents,jobs,busy,onModel
   const freeVramGb = valid(gpu.memory_total_mb) && valid(gpu.memory_used_mb)
     ? Math.max(0, (gpu.memory_total_mb - gpu.memory_used_mb) / 1024).toFixed(1)
     : null;
+  const isUnifiedMemory = gpu.unified_memory === true;
   const hasAnyUsage = residents.length > 0 || (isIncoming && !!incomingLabel) || otherProcesses.length > 0;
 
   return <section
@@ -254,17 +297,31 @@ function GpuDevice({node,gpu,index,simulated,offline,residents,jobs,busy,onModel
   >
     <div className="gcc-device-body">
       <div className="gcc-device-telemetry">
-        <div className="gcc-device-head"><div><span className="gcc-device-label">GPU {String(gpuIndex).padStart(2,'0')}</span><h4>{gpu.name.replace('NVIDIA GeForce ','')}</h4></div><span className={`gcc-device-state ${deviceStateClass}`}>{deviceStateText}</span></div>
+        <div className="gcc-device-head">
+          <div>
+            <div style={{display:'inline-flex',flexWrap:'wrap',alignItems:'center',gap:6}}>
+              <span className="gcc-device-label">GPU {String(gpuIndex).padStart(2,'0')}</span>
+              {isUnifiedMemory && (
+                <span className="gcc-gpu-section-tag">
+                  {t('統一記憶體', 'Unified Memory')}
+                  {valid(gpu.cores) ? t(` · ${gpu.cores} 核心`, ` · ${gpu.cores} cores`) : ''}
+                </span>
+              )}
+            </div>
+            <h4>{gpu.name.replace('NVIDIA GeForce ','')}</h4>
+          </div>
+          <span className={`gcc-device-state ${deviceStateClass}`}>{deviceStateText}</span>
+        </div>
         <GraphicsCard/>
         <div className="gcc-device-readings">
           <LoadRing value={gpu.utilization} label={t('運算負載', 'GPU Load')}/>
           <div className="gcc-memory-readout">
-            <span><Database size={15}/>{t('顯存容量', 'VRAM Usage')}{ratio !== null && <b className="gcc-memory-pct">{Math.round(ratio)}%</b>}</span>
+            <span><Database size={15}/>{isUnifiedMemory ? t('統一記憶體', 'Unified Memory') : t('顯存容量', 'VRAM Usage')}{ratio !== null && <b className="gcc-memory-pct">{Math.round(ratio)}%</b>}</span>
             <strong>{memory(gpu.memory_used_mb)}<small> / {memory(gpu.memory_total_mb)} GB</small></strong>
             <div
               className="gcc-memory-cells"
               role="meter"
-              aria-label={t(`GPU ${gpuIndex} 顯存使用率`, `GPU ${gpuIndex} VRAM utilization`)}
+              aria-label={isUnifiedMemory ? t(`GPU ${gpuIndex} 統一記憶體使用率`, `GPU ${gpuIndex} unified memory utilization`) : t(`GPU ${gpuIndex} 顯存使用率`, `GPU ${gpuIndex} VRAM utilization`)}
               aria-valuemin={0}
               aria-valuemax={100}
               aria-valuenow={ratio===null ? undefined : Math.round(ratio)}
@@ -272,7 +329,7 @@ function GpuDevice({node,gpu,index,simulated,offline,residents,jobs,busy,onModel
             >{Array.from({length:12},(_,i) => <span key={i}><i style={{transform:`scaleY(${ratio===null ? 0 : Math.max(0,Math.min(1,ratio/100*12-i))})`}}/></span>)}</div>
           </div>
         </div>
-        <div className="gcc-device-vitals"><div className={`gcc-vital--temp${tempClass}`}><Thermometer size={20}/><span>{t('溫度', 'Temp')}<strong>{gpu.temperature_c ?? '—'}<small>°C</small></strong></span></div><div className="gcc-vital--power"><Lightning size={20}/><span>{t('功耗', 'Power')}<strong>{valid(gpu.power_w) ? Math.round(gpu.power_w) : '—'}<small>W</small></strong></span></div></div>
+        <div className="gcc-device-vitals"><div className={`gcc-vital--temp${tempClass}`}><Thermometer size={20}/><span>{t('溫度', 'Temp')}<strong>{valid(gpu.temperature_c) ? Math.round(gpu.temperature_c) : '—'}{valid(gpu.temperature_c) && <small>°C</small>}</strong></span></div><div className="gcc-vital--power"><Lightning size={20}/><span>{t('功耗', 'Power')}<strong>{valid(gpu.power_w) ? Math.round(gpu.power_w) : '—'}{valid(gpu.power_w) && <small>W</small>}</strong></span></div></div>
       </div>
       {!simulated && <div className="gcc-device-workloads">
         {simple ? (
@@ -293,22 +350,27 @@ function GpuDevice({node,gpu,index,simulated,offline,residents,jobs,busy,onModel
               <div className="gcc-gpu-models">
                 {(residents.length > 0 || (isIncoming && incomingLabel)) && <ul>
                   {residents.map((item, i) => {
+                    const isServerManaged = item.provider === 'vllm' || item.provider === 'llamacpp';
                     const unloading = activeJob?.model === item.id && activeJob.parameters.model_action === 'unload';
-                    const unloadDisabled = isProviderControlDisabled(item.provider);
+                    const unloadDisabled = isServerManaged || isProviderControlDisabled(item.provider);
                     return <li key={`${item.id}-${i}`} className={`gcc-gpu-resident-row${item.role === 'pinned' ? ' is-pinned' : ''}`}>
                       <div className="gcc-gpu-model-left">
                         <span className="gcc-gpu-resident-dot" aria-hidden="true"/>
                         <div>
                           <strong>{item.name}</strong>
-                          <small>{item.provider === 'lmstudio' ? 'LM Studio' : 'Ollama'}</small>
+                          <small>{runtimeProviderLabel(item.provider)}</small>
                         </div>
                       </div>
                       <div className="gcc-gpu-model-right">
                         <code>{formatMb(item.memory_used_mb)}</code>
-                        <button type="button" className="gcc-button gcc-button--unload gcc-gpu-action-btn" disabled={unloadDisabled} onClick={() => onModelAction(node, item.id, 'unload')}>
-                          {unloading ? <CircleNotch size={13} className="gcc-spin"/> : <Eject size={13}/>}
-                          {unloading ? t('卸載中', 'Unloading') : t('卸載', 'Unload')}
-                        </button>
+                        {isServerManaged ? (
+                          <span className="gcc-gpu-section-tag">{t('伺服器常駐', 'Server-managed')}</span>
+                        ) : (
+                          <button type="button" className="gcc-button gcc-button--unload gcc-gpu-action-btn" disabled={unloadDisabled} onClick={() => onModelAction(node, item.id, 'unload')}>
+                            {unloading ? <CircleNotch size={13} className="gcc-spin"/> : <Eject size={13}/>}
+                            {unloading ? t('卸載中', 'Unloading') : t('卸載', 'Unload')}
+                          </button>
+                        )}
                       </div>
                     </li>;
                   })}
@@ -407,8 +469,9 @@ function GpuDevice({node,gpu,index,simulated,offline,residents,jobs,busy,onModel
         </div>
       )}
       {(residents.length > 0 || (isIncoming && incomingLabel)) ? <ul>{residents.map((item,i)=>{
+        const isServerManaged = item.provider === 'vllm' || item.provider === 'llamacpp';
         const unloading = activeJob?.model === item.id && activeJob.parameters.model_action === 'unload';
-        const unloadDisabled = isProviderControlDisabled(item.provider);
+        const unloadDisabled = isServerManaged || isProviderControlDisabled(item.provider);
         const draggable = item.provider === 'lmstudio' && canDragLms;
         const isSelfDragging = dragItem?.nodeId === node.id && dragItem.modelId === item.id;
         const isMovingOut = Boolean(
@@ -417,6 +480,7 @@ function GpuDevice({node,gpu,index,simulated,offline,residents,jobs,busy,onModel
           activeJob.parameters.model_action === 'load' &&
           !activeJob.parameters.gpu_indices?.includes(gpuIndex),
         );
+        const providerTitle = runtimeProviderLabel(item.provider, node.metrics.lmstudio?.backend==='direct_llama', t('GGUF 直載', 'Direct GGUF'));
         return <li
           key={`${item.id}-${i}`}
           draggable={draggable}
@@ -424,9 +488,11 @@ function GpuDevice({node,gpu,index,simulated,offline,residents,jobs,busy,onModel
           title={
             item.provider === 'ollama'
               ? t('Ollama 目前不支援逐模型指定 GPU 搬移', 'Ollama does not currently support per-model GPU pinning')
-              : draggable
-                ? t(`拖曳 ${item.name} 至另一張 GPU 卡片以搬移`, `Drag ${item.name} to another GPU card to relocate`)
-                : undefined
+              : isServerManaged
+                ? t(`${providerTitle} 由伺服器管理模型常駐`, `${providerTitle} manages model residency at the server level`)
+                : draggable
+                  ? t(`拖曳 ${item.name} 至另一張 GPU 卡片以搬移`, `Drag ${item.name} to another GPU card to relocate`)
+                  : undefined
           }
           onDragStart={e => {
             if (!draggable) return;
@@ -440,7 +506,7 @@ function GpuDevice({node,gpu,index,simulated,offline,residents,jobs,busy,onModel
             <div>
               <strong>{item.name}</strong>
               <small>
-                {item.provider==='lmstudio' ? (node.metrics.lmstudio?.backend==='direct_llama' ? t('GGUF 直載', 'Direct GGUF') : 'LM Studio') : 'Ollama'}
+                {providerTitle}
                 {item.role==='pinned' ? t(' · 指定此卡', ' · Pinned') : item.role==='auto' ? t(' · 自動分配', ' · Auto') : item.role==='context' ? t(' · 附帶顯存', ' · Context VRAM') : ''}
                 {item.provider==='ollama' && hostGpuCount > 1 ? t(' · 不支援拖移', ' · Drag unsupported') : ''}
                 {isMovingOut ? t(' · 正在移出…', ' · Relocating…') : ''}
@@ -449,17 +515,21 @@ function GpuDevice({node,gpu,index,simulated,offline,residents,jobs,busy,onModel
           </div>
           <div className="gcc-gpu-model-right">
             <code>{formatMb(item.memory_used_mb)}</code>
-            <button
-              type="button"
-              className="gcc-button gcc-button--unload gcc-gpu-action-btn"
-              disabled={unloadDisabled}
-              aria-label={t(`卸載 ${item.name}`, `Unload ${item.name}`)}
-              title={t(`從 ${item.provider==='lmstudio' ? 'LM Studio' : 'Ollama'} 卸載此模型`, `Unload this model from ${item.provider==='lmstudio' ? 'LM Studio' : 'Ollama'}`)}
-              onClick={() => onModelAction(node, item.id, 'unload')}
-            >
-              {unloading ? <CircleNotch size={13} className="gcc-spin"/> : <Eject size={13}/>}
-              {unloading ? t('卸載中', 'Unloading') : t('卸載', 'Unload')}
-            </button>
+            {isServerManaged ? (
+              <span className="gcc-gpu-section-tag">{t('伺服器常駐', 'Server-managed')}</span>
+            ) : (
+              <button
+                type="button"
+                className="gcc-button gcc-button--unload gcc-gpu-action-btn"
+                disabled={unloadDisabled}
+                aria-label={t(`卸載 ${item.name}`, `Unload ${item.name}`)}
+                title={t(`從 ${runtimeProviderLabel(item.provider)} 卸載此模型`, `Unload this model from ${runtimeProviderLabel(item.provider)}`)}
+                onClick={() => onModelAction(node, item.id, 'unload')}
+              >
+                {unloading ? <CircleNotch size={13} className="gcc-spin"/> : <Eject size={13}/>}
+                {unloading ? t('卸載中', 'Unloading') : t('卸載', 'Unload')}
+              </button>
+            )}
           </div>
         </li>;
       })}
@@ -706,6 +776,7 @@ export function HardwarePanel({nodes,jobs,busy,overviewMode=false,onMaintenance,
       const gpus = node.metrics.gpus || [];
       const isSingleGpu = gpus.length === 1;
       const comfy = node.metrics.comfyui;
+      const onlineRuntimes = hostOnlineRuntimes(node);
       if (overviewMode) {
         const comfyOnline = node.status !== 'offline' && comfy?.status === 'online';
         return <article className="gcc-host-clean" key={node.id}>
@@ -723,6 +794,13 @@ export function HardwarePanel({nodes,jobs,busy,overviewMode=false,onMaintenance,
           <div className="gcc-host-vitals-bar">
             <span className="gcc-host-vital-chip"><Cpu size={15}/><span>CPU</span><strong>{percent(node.metrics.cpu_percent)}</strong></span>
             <span className="gcc-host-vital-chip is-ram"><Database size={15}/><span>RAM</span><strong>{percent(node.metrics.ram_percent)}</strong>{node.metrics.ram_total_gb ? <span>/ {node.metrics.ram_total_gb} GB</span> : null}</span>
+            {onlineRuntimes.map(rt => (
+              <span className="gcc-gpu-section-tag" key={rt.id} style={{gap:5}}>
+                <span className="gcc-runtime-dot is-online" aria-hidden="true"/>
+                <span>{rt.label}</span>
+                {rt.count != null && rt.count > 0 && <strong>{rt.count}</strong>}
+              </span>
+            ))}
             <div className="gcc-host-vitals-right">
               {node.mode!=='demo' && onManageModels && <button type="button" className="gcc-button gcc-button--quiet gcc-btn-sm" onClick={() => onManageModels(comfyOnline && (comfy?.running?.length || 0) > 0 ? 'comfyui' : 'llm')}><Stack size={14}/>{t('管理模型', 'Manage Models')}<ArrowRight size={13}/></button>}
             </div>
@@ -741,6 +819,18 @@ export function HardwarePanel({nodes,jobs,busy,overviewMode=false,onMaintenance,
       {node.mode!=='demo' && <HostModelBanner node={node} jobs={jobs}/>}
       <div className={`gcc-device-grid${isSingleGpu ? ' is-single' : ''}`}>{gpus.length ? gpus.map((gpu,i)=><GpuDevice node={node} gpu={gpu} index={i} wide={isSingleGpu} simulated={node.mode==='demo'} offline={node.status==='offline'} residents={node.mode==='demo' ? [] : residentsOnGpu(node, gpu.index ?? i)} jobs={jobs} busy={busy} onModelAction={onModelAction} onManageModels={onManageModels} key={gpu.uuid || i}/>) : <p className="gcc-muted gcc-no-gpu">{node.connection_host ? t('硬體監測尚未連線；目前提供遠端模型服務。', 'Hardware telemetry unavailable; providing remote model services.') : t('尚未偵測到顯示卡。', 'No GPUs detected on this host.')}</p>}</div>
       <div className="gcc-system-resources"><div className="gcc-system-resource gcc-system-resource--cpu"><span className="gcc-chip-visual"><Cpu size={32}/><span>{Array.from({length:9},(_,i)=><i key={i} className={valid(node.metrics.cpu_percent) && i/9*100<node.metrics.cpu_percent ? 'is-filled' : ''}/>)}</span></span><div><span>{t('處理器 CPU', 'CPU Utilization')}</span><strong>{percent(node.metrics.cpu_percent)}<small>{t('使用中', 'in use')}</small></strong></div></div><div className="gcc-system-resource gcc-system-resource--ram"><span className="gcc-ram-visual" aria-hidden="true">{Array.from({length:5},(_,i)=><i key={i} className={valid(node.metrics.ram_percent) && i/5*100<node.metrics.ram_percent ? 'is-filled' : ''}/>)}</span><div><span>{t('系統記憶體', 'System RAM')}</span><strong>{percent(node.metrics.ram_percent)}<small>{node.metrics.ram_total_gb ? `/ ${node.metrics.ram_total_gb} GB` : t('使用中', 'in use')}</small></strong></div></div></div>
+      {onlineRuntimes.length > 0 && (
+        <div className="gcc-host-vitals-bar" aria-label={t('在線執行器', 'Online Runtimes')}>
+          <span>{t('在線執行器', 'Runtimes')}</span>
+          {onlineRuntimes.map(rt => (
+            <span className="gcc-gpu-section-tag" key={rt.id} style={{gap:5}}>
+              <span className="gcc-runtime-dot is-online" aria-hidden="true"/>
+              <span>{rt.label}</span>
+              {rt.count != null && rt.count > 0 && <strong>{rt.count}</strong>}
+            </span>
+          ))}
+        </div>
+      )}
       {node.mode!=='demo' && comfy && (
         <details className="gcc-host-comfy-details">
           <summary>
@@ -768,6 +858,6 @@ export function SlotPanel({nodes,jobs}:{nodes:Node[];jobs:Job[]}) {
   const active=jobs.filter(j=>['running','cancelling','unknown'].includes(j.status));
   return <section className="gcc-panel gcc-slots" aria-labelledby="slots-title"><div className="gcc-panel-head"><h2 id="slots-title">{t('工作分配', 'Execution Slots')}</h2></div><div className="gcc-flow" aria-hidden="true"><Queue size={25}/><span/><Cpu size={29}/><span/><CheckCircle size={25}/></div>{nodes.length ? nodes.map(node=>{
     const holders=active.filter(j=>j.node_id===node.id);
-    return <div className="gcc-slot" key={node.id}><div className="gcc-slot-label"><span>{node.name}</span><span className={holders.length ? 'gcc-accent-text' : 'gcc-muted'}>{holders.length ? t('工作中', 'Busy') : node.status==='online' ? t('待命中', 'Idle') : t('未接單', 'Unavailable')}</span></div>{holders.length ? holders.map(j=><div key={j.id} className="gcc-slot-job"><strong>{j.name}</strong><span>{j.source} · {j.model.replace('ollama:','')}</span><Badge value={j.status}/></div>) : <p className="gcc-slot-idle">{node.status==='online' ? t('空閒待命中', 'Idle — ready') : t('等待主機恢復在線', 'Waiting for host')}</p>}</div>;
+    return <div className="gcc-slot" key={node.id}><div className="gcc-slot-label"><span>{node.name}</span><span className={holders.length ? 'gcc-accent-text' : 'gcc-muted'}>{holders.length ? t('工作中', 'Busy') : node.status==='online' ? t('待命中', 'Idle') : t('未接單', 'Unavailable')}</span></div>{holders.length ? holders.map(j=><div key={j.id} className="gcc-slot-job"><strong>{j.name}</strong><span>{j.source} · {j.model.replace(/^(ollama|lmstudio|comfyui|vllm|llamacpp):/,'')}</span><Badge value={j.status}/></div>) : <p className="gcc-slot-idle">{node.status==='online' ? t('空閒待命中', 'Idle — ready') : t('等待主機恢復在線', 'Waiting for host')}</p>}</div>;
   }) : <p className="gcc-slot-idle">{t('尚無主機', 'No hosts')}</p>}<div className="gcc-slot-note"><span className="gcc-keyline"/>{t('每台主機單槽執行', 'One central job slot per host')}</div></section>;
 }

@@ -9,8 +9,14 @@ from pydantic import AnyHttpUrl, BaseModel, Field, field_validator
 
 from .host_auth import validate_new_password
 
-DEFAULT_PORTS = {'lmstudio': 1234, 'ollama': 11434, 'comfyui': 8188}
-PROBE_PATHS = {'lmstudio': '/api/v1/models', 'ollama': '/api/tags', 'comfyui': '/system_stats'}
+DEFAULT_PORTS = {'lmstudio': 1234, 'ollama': 11434, 'comfyui': 8188, 'vllm': 8000, 'llamacpp': 8080}
+PROBE_PATHS = {
+    'lmstudio': '/api/v1/models',
+    'ollama': '/api/tags',
+    'comfyui': '/system_stats',
+    'vllm': '/v1/models',
+    'llamacpp': '/v1/models',
+}
 
 
 class ConnectionInput(BaseModel):
@@ -69,8 +75,54 @@ async def probe_service(provider, origin):
         async with asyncio.timeout(4):
             async with httpx.AsyncClient(base_url=origin, timeout=3, follow_redirects=False, trust_env=False) as client:
                 data, status = await read_json(client, PROBE_PATHS[provider])
-        if status in (401, 403):
-            return {'provider': provider, 'ok': False, 'reason': '服務要求 API 認證'}
+                if status in (401, 403):
+                    return {'provider': provider, 'ok': False, 'reason': '服務要求 API 認證'}
+                if provider in ('vllm', 'llamacpp'):
+                    valid = (
+                        isinstance(data, dict)
+                        and isinstance(data.get('data'), list)
+                        and all(isinstance(m, dict) and isinstance(m.get('id'), str) for m in data['data'])
+                        and not any(
+                            str(m.get('owned_by', '')).lower() == 'gpu-control-center'
+                            for m in data['data']
+                        )
+                    )
+                    if valid and provider == 'vllm':
+                        has_sig = any(
+                            str(m.get('owned_by', '')).lower() == 'vllm'
+                            for m in data['data']
+                        )
+                        if not has_sig:
+                            ver_data, ver_status = await read_json(client, '/version')
+                            has_sig = (
+                                ver_status == 200
+                                and isinstance(ver_data, dict)
+                                and 'version' in ver_data
+                                and ver_data['version'] is not None
+                            )
+                        valid = has_sig
+                    elif valid and provider == 'llamacpp':
+                        has_sig = any(
+                            str(m.get('owned_by', '')).lower() == 'llamacpp'
+                            for m in data['data']
+                        )
+                        if not has_sig:
+                            props_data, props_status = await read_json(client, '/props')
+                            has_sig = (
+                                props_status == 200
+                                and isinstance(props_data, dict)
+                                and ('default_generation_settings' in props_data or 'total_slots' in props_data)
+                            )
+                        valid = has_sig
+                    if not valid:
+                        return {'provider': provider, 'ok': False, 'reason': '回應不符合此服務格式'}
+                    return {
+                        'provider': provider,
+                        'ok': True,
+                        'url': origin,
+                        'model_count': len(data.get('data', [])),
+                        'latency_ms': round((time.monotonic() - started) * 1000),
+                    }
         valid = isinstance(data, dict) and (
             isinstance(data.get('models'), list) if provider in ('lmstudio', 'ollama')
             else isinstance(data.get('system'), dict) and isinstance(data.get('devices'), list))

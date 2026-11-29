@@ -491,7 +491,15 @@ def remote_transport(monkeypatch):
             return httpx.Response(200, json={'models': [{'key': 'remote-model', 'type': 'llm', 'loaded_instances': []}]})
         if request.url.path == '/api/tags':
             return httpx.Response(200, json={'models': [{'name': 'remote-ollama'}]})
-        return httpx.Response(200, json={'system': {}, 'devices': []})
+        if request.url.path == '/v1/models':
+            if request.url.port == 8000:
+                return httpx.Response(200, json={'object': 'list', 'data': [{'id': 'remote-vllm', 'owned_by': 'vllm'}]})
+            if request.url.port == 8080:
+                return httpx.Response(200, json={'object': 'list', 'data': [{'id': 'remote-llama', 'owned_by': 'llamacpp'}]})
+            return httpx.Response(404)
+        if request.url.path == '/system_stats':
+            return httpx.Response(200, json={'system': {}, 'devices': []})
+        return httpx.Response(404)
     original = httpx.AsyncClient
     monkeypatch.setattr(connections.httpx, 'AsyncClient', lambda **kwargs: original(transport=httpx.MockTransport(respond), **kwargs))
     return calls, mode
@@ -502,9 +510,9 @@ def test_discovery_without_port_checks_runtime_apis(client, remote_transport):
     response = client.post('/api/connections/test', json={'url': '10.8.22.92'})
     assert response.status_code == 200
     data = response.json()
-    assert data['ok'] and len(data['services']) == 3
-    assert {r.url.port for r in calls} == {1234, 11434, 8188}
-    assert {r.url.path for r in calls} == {'/api/v1/models', '/api/tags', '/system_stats'}
+    assert data['ok'] and len(data['services']) == 5
+    assert {r.url.port for r in calls} == {1234, 11434, 8188, 8000, 8080}
+    assert {r.url.path for r in calls} == {'/api/v1/models', '/api/tags', '/system_stats', '/v1/models'}
     assert client.get('/api/nodes').json() == []
 
 
@@ -525,7 +533,7 @@ def test_discovery_failure_never_adds_host(client, remote_transport, scenario):
     _, mode = remote_transport
     mode['value'] = scenario
     data = client.post('/api/connections/test', json={'url': 'worker.test'}).json()
-    assert data['ok'] is False and len(data['checks']) == 3
+    assert data['ok'] is False and len(data['checks']) == 5
     assert all(c.get('reason') for c in data['checks'])
     assert client.post('/api/connections', json={'name': 'remote', 'url': 'worker.test'}).status_code == 422
     assert client.get('/api/nodes').json() == []

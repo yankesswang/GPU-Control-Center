@@ -204,7 +204,7 @@ export function CreateJobDialog({
     return Number(b.available) - Number(a.available);
   }), [getUsageCount, isAnyFavorite, models]);
 
-  const llmModels = useMemo(() => sortedModels.filter(m => m.runtime === 'lmstudio' || m.runtime === 'ollama'), [sortedModels]);
+  const llmModels = useMemo(() => sortedModels.filter(m => m.runtime === 'lmstudio' || m.runtime === 'ollama' || m.runtime === 'vllm' || m.runtime === 'llamacpp'), [sortedModels]);
   const comfyModels = useMemo(() => sortedModels.filter(m => m.runtime === 'comfyui'), [sortedModels]);
   const demoModels = useMemo(() => sortedModels.filter(m => m.runtime === 'demo'), [sortedModels]);
 
@@ -242,6 +242,9 @@ export function CreateJobDialog({
   const demo = model === 'demo.progress';
   const isLmStudio = model.startsWith('lmstudio:');
   const isOllama = model.startsWith('ollama:');
+  const isVllm = model.startsWith('vllm:');
+  const isLlamaCpp = model.startsWith('llamacpp:');
+  const isLlm = isLmStudio || isOllama || isVllm || isLlamaCpp;
   const isComfy = model.startsWith('comfyui:');
   const isComfyWorkflow = model === 'comfyui:workflow';
   const isComfySplitDiffusion = isComfy && !isComfyWorkflow && (
@@ -253,7 +256,7 @@ export function CreateJobDialog({
 
   const handleRuntimeFilter = (next: 'all' | 'llm' | 'comfyui') => {
     setRuntimeFilter(next);
-    if (next === 'llm' && !isLmStudio && !isOllama && llmModels.length > 0) {
+    if (next === 'llm' && !isLlm && llmModels.length > 0) {
       setModel(llmModels.find(m => m.available)?.id || llmModels[0].id);
     } else if (next === 'comfyui' && !isComfy && comfyModels.length > 0) {
       setModel(comfyModels.find(m => m.available)?.id || comfyModels[0].id);
@@ -586,7 +589,12 @@ export function CreateJobDialog({
 
   const renderModelOption = (m: Model) => {
     const uses = getUsageCount(null, m.id);
-    const rtLabel = m.runtime === 'lmstudio' ? 'LM Studio' : m.runtime === 'ollama' ? 'Ollama' : m.runtime === 'comfyui' ? 'ComfyUI' : 'Demo';
+    const rtLabel = m.runtime === 'lmstudio' ? 'LM Studio'
+      : m.runtime === 'ollama' ? 'Ollama'
+      : m.runtime === 'vllm' ? 'vLLM'
+      : m.runtime === 'llamacpp' ? 'llama.cpp'
+      : m.runtime === 'comfyui' ? 'ComfyUI'
+      : 'Demo';
     const typeHint = m.runtime === 'comfyui' && m.id !== 'comfyui:workflow'
       ? (m.model_type === 'diffusion' ? ' [Diffusion]' : m.model_type === 'diffusion_gguf' ? ' [GGUF]' : m.model_type === 'checkpoint' ? ' [Ckpt]' : '')
       : '';
@@ -616,7 +624,7 @@ export function CreateJobDialog({
           <div className="gcc-create-body">
             <h2 id="create-title">{isComfy ? t('建立 ComfyUI 推論任務', 'Create ComfyUI Generation Job') : t('建立推論任務', 'Create Inference Job')}</h2>
             <p className="gcc-create-description">
-              {t('選擇 LM Studio、Ollama 或 ComfyUI 模型並調整參數，由中央排程引擎安排執行。', 'Select an LM Studio, Ollama, or ComfyUI model, tune parameters, and dispatch via the central scheduler.')}
+              {t('選擇 LM Studio、Ollama、vLLM、llama.cpp 或 ComfyUI 模型並調整參數，由中央排程引擎安排執行。', 'Select an LM Studio, Ollama, vLLM, llama.cpp, or ComfyUI model, tune parameters, and dispatch via the central scheduler.')}
             </p>
 
             {llmModels.length > 0 && comfyModels.length > 0 && (
@@ -625,7 +633,7 @@ export function CreateJobDialog({
                   {t('全部模型', 'All Models')} ({sortedModels.length})
                 </button>
                 <button type="button" role="tab" aria-selected={runtimeFilter === 'llm'} className={`gcc-tri-btn${runtimeFilter === 'llm' ? ' is-active' : ''}`} onClick={() => handleRuntimeFilter('llm')} disabled={busy}>
-                  {t('文字推論 (LM Studio · Ollama)', 'Text LLM (LM Studio · Ollama)')} ({llmModels.length})
+                  {t('文字推論 (LLM)', 'Text LLMs')} ({llmModels.length})
                 </button>
                 <button type="button" role="tab" aria-selected={runtimeFilter === 'comfyui'} className={`gcc-tri-btn${runtimeFilter === 'comfyui' ? ' is-active' : ''}`} onClick={() => handleRuntimeFilter('comfyui')} disabled={busy}>
                   <FlowArrow size={13} style={{ verticalAlign: '-2px', marginInlineEnd: 4 }} />
@@ -639,7 +647,7 @@ export function CreateJobDialog({
               <select value={model} onChange={e => setModel(e.target.value)} required disabled={busy}>
                 <option value="" disabled>{t('選擇已安裝模型', 'Select an installed model')}</option>
                 {runtimeFilter !== 'comfyui' && llmModels.length > 0 && (
-                  <optgroup label={t('文字模型（LM Studio / Ollama）', 'Text LLMs (LM Studio / Ollama)')}>
+                  <optgroup label={t('文字模型（LM Studio / Ollama / vLLM / llama.cpp）', 'Text LLMs (LM Studio / Ollama / vLLM / llama.cpp)')}>
                     {llmModels.map(renderModelOption)}
                   </optgroup>
                 )}
@@ -1047,7 +1055,7 @@ export function CreateJobDialog({
               </>
             )}
 
-            {/* ================= LLM (LM STUDIO / OLLAMA) ================= */}
+            {/* ================= LLM (LM STUDIO / OLLAMA / VLLM / LLAMA.CPP) ================= */}
             {!demo && !isComfy && (
               <>
                 <label className="gcc-field">
@@ -1087,7 +1095,7 @@ export function CreateJobDialog({
                   <div className="gcc-param-panel-head">
                     <div>
                       <h3><SlidersHorizontal size={15} />{t('模型推論參數', 'Model Parameters')}</h3>
-                      <p>{t('相容 LM Studio / Ollama 取樣控制，未設定項目使用模型預設值。', 'LM Studio & Ollama sampling controls. Blank fields use runtime defaults.')}</p>
+                      <p>{t('相容 LM Studio / Ollama / vLLM / llama.cpp 取樣控制，未設定項目使用模型預設值。', 'Sampling controls for LM Studio, Ollama, vLLM, and llama.cpp. Blank fields use runtime defaults.')}</p>
                     </div>
                     <button type="button" className="gcc-button gcc-button--quiet gcc-btn-sm" onClick={resetLlmParams} disabled={busy}>
                       <ArrowCounterClockwise size={14} />{t('重設', 'Reset')}

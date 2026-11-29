@@ -9,8 +9,19 @@ const CURRENCY_PREFIX: Record<CurrencyCode | string, string> = {
   TWD: 'NT$',
   USD: '$',
   EUR: '€',
+  GBP: '£',
   JPY: '¥',
   CNY: '¥',
+  KRW: '₩',
+  CAD: 'CA$',
+  AUD: 'A$',
+  SGD: 'S$',
+  HKD: 'HK$',
+  CHF: 'CHF ',
+  INR: '₹',
+  MYR: 'RM ',
+  THB: '฿',
+  VND: '₫',
 };
 
 export function formatMoney(amount: number, currency: string, decimals = 2): string {
@@ -160,11 +171,18 @@ export function PowerCostTrendChart({ points, currency, mode }: TrendProps) {
   const flipLeft = tooltipLeftPct > 62;
 
   const hasPeak = points.some(p => p.tariff_tier === 'peak');
+  const hasMidPeak = points.some(p => p.tariff_tier === 'mid_peak');
   const hasOffPeak = points.some(p => p.tariff_tier === 'off_peak');
+  const hasTiered = points.some(p => p.tariff_tier === 'tiered');
   const hasFlat = points.some(p => p.tariff_tier === 'flat');
 
-  const tierText = (tier: string) =>
-    tier === 'peak' ? t('尖峰', 'Peak') : tier === 'off_peak' ? t('離峰', 'Off-Peak') : t('固定', 'Flat');
+  const tierText = (tier: string) => {
+    if (tier === 'peak') return t('尖峰', 'Peak');
+    if (tier === 'mid_peak') return t('半尖峰', 'Mid-Peak');
+    if (tier === 'off_peak') return t('離峰', 'Off-Peak');
+    if (tier === 'tiered') return t('累進', 'Tiered');
+    return t('固定', 'Flat');
+  };
 
   return (
     <div className="gcc-chart-wrap">
@@ -235,9 +253,11 @@ export function PowerCostTrendChart({ points, currency, mode }: TrendProps) {
               const fill =
                 p.tariff_tier === 'peak'
                   ? 'var(--color-warning)'
-                  : p.tariff_tier === 'off_peak'
-                    ? 'var(--color-accent)'
-                    : 'var(--color-info)';
+                  : p.tariff_tier === 'mid_peak'
+                    ? 'var(--color-purple)'
+                    : p.tariff_tier === 'off_peak'
+                      ? 'var(--color-accent)'
+                      : 'var(--color-info)';
               return (
                 <rect
                   key={`bar-${i}`}
@@ -341,7 +361,9 @@ export function PowerCostTrendChart({ points, currency, mode }: TrendProps) {
           ) : (
             <>
               {hasPeak && <span><i style={{ background: 'var(--color-warning)' }} />{t('尖峰電費', 'Peak')}</span>}
+              {hasMidPeak && <span><i style={{ background: 'var(--color-purple)' }} />{t('半尖峰電費', 'Mid-Peak')}</span>}
               {hasOffPeak && <span><i style={{ background: 'var(--color-accent)' }} />{t('離峰電費', 'Off-Peak')}</span>}
+              {hasTiered && <span><i style={{ background: 'var(--color-info)' }} />{t('累進電費', 'Tiered')}</span>}
               {hasFlat && <span><i style={{ background: 'var(--color-info)' }} />{t('固定電費', 'Flat')}</span>}
             </>
           )}

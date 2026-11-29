@@ -2,7 +2,7 @@
 
 # GPU Control Center
 
-**The Self-Hosted Control Plane for Local GPUs — Unified OpenAI & MCP Gateway, Fair-Share Scheduler, and Power Cost Dashboard for Ollama, LM Studio, and ComfyUI.**
+**The Self-Hosted Control Plane for Local GPUs — Unified OpenAI & MCP Gateway, Fair-Share Scheduler, and Power Cost Dashboard for Ollama, LM Studio, ComfyUI, vLLM, and llama.cpp across Linux, macOS Apple Silicon, and Windows.**
 
 [![CI](https://github.com/yankesswang/GPU-Control-Center/actions/workflows/ci.yml/badge.svg)](https://github.com/yankesswang/GPU-Control-Center/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -38,10 +38,10 @@
 
 ## Why GPU Control Center?
 
-If you run 1–3 local GPU workstations with **Ollama**, **LM Studio**, and **ComfyUI**, everything works fine — until multiple apps and AI coding agents start hitting them at once:
+If you run 1–3+ local GPU workstations or hybrid fleets (e.g., an **RTX Linux/Windows box + Mac Studio**) with **Ollama**, **LM Studio**, **ComfyUI**, **vLLM**, and **llama.cpp**, everything works fine — until multiple apps and AI coding agents start hitting them at once:
 
-- **No more GPU collisions or silent queue starvation** — Route chatbots, batch image workflows, and coding agents (Claude Code, Cursor, Codex) through **one PostgreSQL-backed central queue** with SLA tiers, Fair-Share app weights, and safe lease handoffs instead of letting background jobs stall interactive requests.
-- **Keep your existing runtimes & model folders** — Connects directly to the **Ollama**, **LM Studio**, and **ComfyUI** instances you already run (locally or over LAN). No proprietary model format, no moving weights, and no Docker socket mounting required.
+- **No more GPU collisions or silent queue starvation** — Route chatbots, batch image workflows, and coding agents (Claude Code, Cursor, Codex) through **one PostgreSQL-backed central queue** with SLA tiers, Fair-Share app weights, safe lease handoffs, and opt-in **Cooperative VRAM Handoff (`AUTO_VRAM_HANDOFF=true`)** instead of letting background jobs stall interactive requests.
+- **Keep your existing runtimes & model folders** — Connects directly to the **Ollama**, **LM Studio**, **ComfyUI**, **vLLM**, and **llama.cpp (`llama-server`)** instances you already run (locally or over LAN, across Linux, macOS Apple Silicon, and Windows). No proprietary model format, no moving weights, and no Docker socket mounting required.
 - **Built for both Apps (`/v1`) and AI Agents (`/mcp`)** — Give backend apps an OpenAI-compatible API (+ native ComfyUI workflow & webhook endpoints) and give coding agents **17 RBAC-scoped MCP tools**, all governed by the exact same scheduler and visible in one live UI.
 - **Know what your GPUs are actually costing you** — Track real-time wattage, Time-of-Use (TOU) electricity bills, per-GPU / per-model cost attribution, thermal anomalies, and export live metrics straight to Prometheus & Grafana via `/metrics`.
 
@@ -67,13 +67,15 @@ If you run 1–3 local GPU workstations with **Ollama**, **LM Studio**, and **Co
 - **Explainable by design**: Run **Dry-Run dispatch simulations** (`simulate_dispatch`) and inspect `/api/jobs/{id}/explain` to see exact host rankings, slot holders, and blocking reasons without fabricating fake ETAs.
 - **Safe lease & cancel semantics**: Unreachable/ambiguous jobs transition to `unknown` while holding the slot (no blind double-dispatch); running cancellations wait for generation boundaries and model release verification.
 
-### 4. Multi-Host & Multi-Runtime Workbench
-- **Supported runtimes**: **Ollama**, **LM Studio**, and **ComfyUI** — automatic installed & loaded model discovery, aliases, hide/unhide, default runtime switching, and **per-GPU load/unload targeting (`gpu_indices`)** for LM Studio & ComfyUI.
-- **Two onboarding modes**: Install the **Native Host Agent** (`systemd --user`, full NVIDIA GPU telemetry + local execution) or use **zero-install LAN auto-discovery** (enter a host IP in the GUI to probe ports `1234` / `11434` / `8188` in parallel).
+### 4. Multi-Host, Cross-Platform & Multi-Runtime Workbench
+- **5 Supported Runtimes**: **Ollama**, **LM Studio**, **ComfyUI**, **vLLM**, and **llama.cpp (`llama-server`)** — automatic installed & loaded model discovery, aliases, hide/unhide, default runtime switching, and **per-GPU load/unload targeting (`gpu_indices`)** for LM Studio & ComfyUI (while vLLM and llama.cpp appear cleanly as server-managed endpoints).
+- **Cross-Platform Native Host Agent**: Run full local telemetry and execution on **Linux** (NVIDIA + `systemd --user`), **macOS Apple Silicon** (`./scripts/install-host-agent-macos.sh` via LaunchAgent with unified memory telemetry), and **Windows** (`scripts/install-host-agent-windows.ps1` via PowerShell / Scheduled Task) — ideal for hybrid fleets like a Mac Studio + RTX workstation.
+- **Zero-install LAN Auto-Discovery**: Enter a host IP in the GUI to probe ports `1234` (LM Studio), `11434` (Ollama), `8188` (ComfyUI), `8000` (vLLM), and `8080` (llama.cpp) in parallel.
+- **Opt-In Cooperative VRAM Handoff (`AUTO_VRAM_HANDOFF=true`)**: Automatically unloads idle Ollama models before running a ComfyUI job and frees idle ComfyUI VRAM cache before LLM inference on the same host (never interrupts an active ComfyUI queue; explicitly cooperative idle eviction rather than hard VRAM reservation).
 - **Per-host operation password**: Protect model load/unload on sensitive workstations with `scrypt`-hashed host passwords, signed `HttpOnly` sessions, and brute-force rate limiting.
 
 ### 5. Electricity Cost Accounting, Hardware History & Prometheus `/metrics`
-- **Power & TOU tariff analytics**: Calculates kWh, electricity cost, and CO₂ from live GPU power draw + PUE + host idle baseline across Summer/Non-Summer & Peak/Off-Peak schedules, with **7×24 heatmaps**, per-GPU / per-model cost attribution, real utility bill reconciliation, and CSV export.
+- **Flexible electricity tariff engine**: Supports **Flat Rate**, **Progressive Tiered / Block Rates** (monthly or bi-monthly cycles with optional household baseline kWh), and **2-Tier / 3-Tier Multi-Window Time-of-Use (TOU)** (weekday / Saturday / Sunday schedules, customizable summer months, optional separate non-summer schedules), plus **fixed monthly standing charges**, **VAT / tax rates**, any **ISO-4217 currency**, one-click **regional presets** (`TW / US / EU / UK / JP / CN`), and `.env` initial defaults (`TARIFF_PRESET`, `TARIFF_CURRENCY`, etc.). Calculates kWh, cost, and CO₂ from live GPU power draw + PUE + host idle baseline, with **7×24 heatmaps**, per-GPU / per-model cost attribution, real utility bill reconciliation, and CSV export.
 - **Long-term hardware history**: Tracks GPU temperature, fan, VRAM, clocks, power, and host CPU/RAM trends with automatic anomaly detection (over-temp / high VRAM) and ops event logs.
 - **Prometheus `/metrics`**: Built-in Prometheus exposition endpoint (`GET /metrics`, optionally guarded by `METRICS_API_KEY`) ready for homelab Grafana dashboards and Alertmanager.
 
@@ -85,13 +87,13 @@ Every tool in the local GPU ecosystem optimizes for a different layer. Here is a
 
 | Project | Primary Focus | Local Runtimes | OpenAI `/v1` + ComfyUI API | Built-in MCP Server (RBAC) | Fair-Share Queue & Dry-Run Explain | Power / TOU Cost & Prometheus |
 | --- | --- | --- | --- | --- | --- | --- |
-| **GPU Control Center** | Multi-app & multi-agent control plane for 1–3+ local GPU hosts | Ollama, LM Studio, ComfyUI *(existing installs)* | OpenAI `/v1` + Native ComfyUI workflows & webhooks | 17 tools, 3 resources, `read`/`infer`/`admin` + `uvx` bridge | Central PG queue, SLA tiers, Fair-Share, warm affinity, dry-run *(1 slot/host)* | Built-in TOU billing, heatmaps & `/metrics` |
+| **GPU Control Center** | Multi-app & multi-agent control plane for 1–3+ local/hybrid GPU hosts (Linux, macOS, Windows) | Ollama, LM Studio, ComfyUI, vLLM, llama.cpp *(existing installs)* | OpenAI `/v1` + Native ComfyUI workflows & webhooks | 17 tools, 3 resources, `read`/`infer`/`admin` + `uvx` bridge | Central PG queue, SLA tiers, Fair-Share, warm affinity, opt-in idle VRAM handoff, dry-run *(1 slot/host)* | Built-in TOU billing, heatmaps & `/metrics` |
 | **llama-swap** | Lightweight on-demand process switcher / proxy | llama.cpp, Ollama, ComfyUI, arbitrary CLI servers | OpenAI proxy for configured backends | — | Model swap / TTL / groups (no multi-host Fair-Share queue) | — |
 | **LiteLLM** | Multi-provider LLM API gateway & spend proxy | Cloud APIs + local OpenAI-compatible endpoints | Extensive LLM API gateway (not a local GPU/ComfyUI host manager) | MCP gateway features | Rate limits / routing / fallbacks (no physical GPU lease/thermals) | Token spend tracking & Prometheus |
 | **GPUStack** | Full GPU cluster & model deployment platform | Managed vLLM, llama-box, VoxBox, etc. | OpenAI-compatible API | — | Multi-node placement & autoscaling (heavier cluster footprint) | Cluster GPU monitoring |
 | **gpuq** | Linux multi-GPU VRAM lease & HTTP gate | Ollama, vLLM, ComfyUI via HTTP gate / lease API | Passes through to native services | — | Per-GPU VRAM accounting, priority classes & cooperative yield | — |
 
-> **When to pick GPU Control Center**: You already run Ollama, LM Studio, and/or ComfyUI on 1–3+ machines, want a single OpenAI + MCP + ComfyUI gateway with transparent Fair-Share queueing, and want homelab-grade observability (power bills, thermal history, Prometheus) without migrating your models into a heavy cluster orchestrator.
+> **When to pick GPU Control Center**: You already run Ollama, LM Studio, ComfyUI, vLLM, and/or llama.cpp on 1–3+ machines (including hybrid Mac Studio + RTX Linux/Windows setups), want a single OpenAI + MCP + ComfyUI gateway with transparent Fair-Share queueing, and want homelab-grade observability (power bills, thermal history, Prometheus) without migrating your models into a heavy cluster orchestrator.
 
 ---
 
@@ -121,13 +123,14 @@ Every tool in the local GPU ecosystem optimizes for a different layer. Here is a
                                                         │ Heartbeat / Claim / Report (X-Agent-Token)
                                        ┌────────────────┴────────────────┐
                                        ▼                                 ▼
-                       ┌───────────────────────────┐     ┌───────────────────────────┐
-                       │  Local Native Host Agent  │     │  Remote / LAN Hosts       │
-                       │  (systemd --user svc)     │     │  (LAN Auto-Discovery or   │
-                       │  NVIDIA Telemetry +       │     │   SSH Tunnel Agent)       │
-                       │  Ollama / LM Studio /     │     │  Ollama / LM Studio /     │
-                       │  ComfyUI                  │     │  ComfyUI                  │
-                       └───────────────────────────┘     └───────────────────────────┘
+                       ┌──────────────────────────────────┐     ┌──────────────────────────────────┐
+                       │  Cross-Platform Native Agent     │     │  Remote / LAN Hosts              │
+                       │  Linux (systemd + NVIDIA)        │     │  Zero-install LAN Discovery      │
+                       │  macOS Apple Silicon (LaunchAgent│     │  (:1234/:11434/:8188/:8000/:8080)│
+                       │  + Unified Memory) · Windows PS1 │     │  or SSH Tunnel Native Agent      │
+                       │  Ollama / LM Studio / ComfyUI /  │     │  Ollama / LM Studio / ComfyUI /  │
+                       │  vLLM / llama.cpp                │     │  vLLM / llama.cpp                │
+                       └──────────────────────────────────┘     └──────────────────────────────────┘
 ```
 
 ---
@@ -155,7 +158,7 @@ Open **`http://localhost:5180`**.
 #### Requirements
 - Docker & Docker Compose v2+
 - Python 3.10+ & [uv](https://docs.astral.sh/uv/) (for the native host agent or `uvx` MCP bridge)
-- At least one reachable **Ollama**, **LM Studio**, or **ComfyUI** instance (models remain managed by your runtimes)
+- At least one reachable **Ollama**, **LM Studio**, **ComfyUI**, **vLLM**, or **llama.cpp (`llama-server`)** instance (models remain managed by your runtimes)
 - No host Node.js required (frontend builds inside Docker Node 22)
 
 #### Option A — Build from Source (Recommended for development)
@@ -187,26 +190,42 @@ First startup automatically creates a `chmod 600` `.env` with random database an
 | **Prometheus Metrics** | `http://localhost:8088/metrics` or `:5180/metrics` | Prometheus exposition format |
 | **PostgreSQL** | `127.0.0.1:5440` | Credentials stored in local `.env` |
 
-#### Install the Local Native Host Agent
+#### Install the Native Host Agent (Linux, macOS Apple Silicon, Windows)
 
-Confirm your local runtime URLs in `.env`:
+Confirm your local runtime URLs (and optional cooperative VRAM handoff) in `.env`:
 
 ```dotenv
 OLLAMA_URL=http://127.0.0.1:11434
 LMSTUDIO_URL=http://127.0.0.1:1234
 # LMSTUDIO_API_TOKEN=set-if-auth-enabled
 COMFYUI_URL=http://127.0.0.1:8188
+# Optional vLLM & llama.cpp (llama-server) runtimes
+# VLLM_URL=http://127.0.0.1:8000
+# VLLM_API_KEY=optional-vllm-api-key
+# LLAMACPP_URL=http://127.0.0.1:8080
+# LLAMACPP_API_KEY=optional-llamacpp-api-key
+# Opt-in cooperative idle VRAM handoff (Ollama <-> ComfyUI)
+# AUTO_VRAM_HANDOFF=false
 ```
 
-Then install and start the user-level systemd service (reads NVIDIA telemetry and local runtimes directly without mounting the Docker socket):
+Then install and start the native host agent for your OS (reads hardware telemetry and local runtimes directly without mounting the Docker socket):
 
 ```bash
+# Linux (NVIDIA + systemd --user)
 ./scripts/install-host-agent.sh
+
+# macOS Apple Silicon (LaunchAgent + unified memory telemetry)
+./scripts/install-host-agent-macos.sh
+```
+
+```powershell
+# Windows (PowerShell + Scheduled Task + NVIDIA telemetry)
+.\scripts\install-host-agent-windows.ps1
 ```
 
 #### Add Additional Compute Hosts
-- **Zero-install LAN discovery (fastest)**: In the Web Console → **Compute Hosts → Add Host**, enter a name and IP (e.g., `10.8.22.92`). The backend probes `1234` / `11434` / `8188` in parallel and brings the host under central scheduling immediately.
-- **Remote Native Host Agent (full GPU/power telemetry)**: Forward port `8088` over SSH (or Tailscale) and run:
+- **Zero-install LAN discovery (fastest)**: In the Web Console → **Compute Hosts → Add Host**, enter a name and IP (e.g., `10.8.22.92`). The backend probes ports `1234` (LM Studio), `11434` (Ollama), `8188` (ComfyUI), `8000` (vLLM), and `8080` (llama.cpp) in parallel and brings the host under central scheduling immediately.
+- **Hybrid & Remote Native Host Agent (full GPU/unified-memory/power telemetry)**: Forward port `8088` over SSH (or Tailscale) and run the native agent on any Linux, macOS Apple Silicon (e.g., Mac Studio), or Windows RTX workstation:
   ```bash
   ssh -N -L 8088:127.0.0.1:8088 user@central-host
   ./scripts/connect-host.sh http://127.0.0.1:8088 gpu-worker-02
@@ -328,7 +347,9 @@ WEB_AUTH_TTL_SECONDS=43200
 We believe self-hosted infrastructure tools should be upfront about what they do — and don't do:
 
 - **One managed slot per host**: The scheduler currently grants **1 active slot per compute host** to guarantee clean mutual exclusion around model load/unload and inference. We do **not** claim hard VRAM reservation or multi-slot GPU packing.
-- **Runtime GPU targeting**: **LM Studio** and **ComfyUI** support explicit per-GPU load targeting (`gpu_indices`). **Ollama** manages its own GPU allocation internally.
+- **Opt-in Cooperative VRAM Handoff (`AUTO_VRAM_HANDOFF=true`)**: Disabled by default. When enabled, the host agent best-effort unloads idle Ollama models before running a ComfyUI job and frees idle ComfyUI VRAM cache before LLM inference. It **never** interrupts an active ComfyUI queue and is explicitly cooperative idle eviction — **not** hard VRAM reservation.
+- **Runtime GPU targeting & server-managed endpoints**: **LM Studio** and **ComfyUI** support explicit per-GPU load targeting (`gpu_indices`). **Ollama** manages its own GPU allocation internally; **vLLM** and **llama.cpp (`llama-server`)** are server-managed (models stay loaded as configured by the server rather than loaded/unloaded dynamically via the UI).
+- **Apple Silicon unified memory telemetry**: On macOS Apple Silicon hosts, the agent reports unified memory capacity/usage and GPU core count; temperature, wattage, and per-process utilization display `—` where macOS does not expose unprivileged sensors.
 - **Unmanaged external traffic**: GPU Control Center only serializes requests sent through its central API or MCP endpoints. If an external app hits Ollama or ComfyUI directly, the dynamic scheduler detects GPU pressure and ComfyUI queue activity to back off, but will never forcibly kill unmanaged processes.
 - **Ollama residency semantics**: Standard inference uses `keep_alive=0`; models loaded explicitly through GPU Control Center stay resident with `keep_alive=-1` until unloaded, and `/api/ps` is checked before releasing the host slot.
 - **Simulated Demo Mode**: `ENABLE_DEMO=false` by default. Demo mode (`./scripts/demo.sh`) always marks simulated nodes, metrics, and job runs with `simulated: true`.
@@ -366,9 +387,12 @@ backend/app/external_api.py     OpenAI-compatible (/v1/*) and Native REST (/api/
 backend/app/scheduler.py        Dynamic Fair-Share scheduler (SLA, aging, SJF, warm affinity, dry-run)
 backend/app/mcp_server.py       MCP Server (17 Tools, 3 Resources, 2 Prompts, RBAC auth middleware)
 backend/app/mcp_auth.py         Scoped API/MCP token issuance, SHA-256 verification, tool catalog
-backend/app/agent.py            Native host hardware telemetry, model discovery, lease & execution loop
+backend/app/agent.py            Cross-platform native host telemetry (Linux/macOS/Windows), model discovery & lease loop
 backend/app/runtimes.py         Ollama streaming inference, model control, and residency verification
 backend/app/services.py         LM Studio inference/model control & ComfyUI execution/cache control
+backend/app/openai_runtimes.py  vLLM & llama.cpp (llama-server) OpenAI-compatible runtime adapters
+backend/app/platform_telemetry.py Cross-platform GPU & Apple Silicon unified memory telemetry collectors
+backend/app/vram_handoff.py     Opt-in cooperative idle VRAM handoff (Ollama <-> ComfyUI)
 backend/app/artifacts.py        Generated image artifact storage & authenticated download serving
 backend/app/webhooks.py         Async job webhooks with HMAC-SHA256 signing & optional SSRF guard
 backend/app/placement.py        NVIDIA per-GPU process VRAM observation & model placement normalization
@@ -380,7 +404,7 @@ backend/migrations/             Alembic PostgreSQL migrations (0001–0013)
 backend/tests/                  Isolated PostgreSQL integration tests & live MCP smoke test
 mcp-package/                    Standalone stdio↔HTTP MCP bridge CLI (`gpu-control-center-mcp` for `uvx`)
 integrations/comfyui/           Optional ComfyUI internal VRAM telemetry extension
-scripts/                        Start/stop/demo, native & remote agent installers, contention benchmark
+scripts/                        Start/stop/demo, Linux/macOS/Windows host agent installers, contention benchmark
 docs/                           External API & MCP guides (English & Traditional Chinese)
 compose.yaml / compose.ghcr.yaml Local-build and pre-built GHCR Docker Compose definitions
 ```

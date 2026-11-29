@@ -9,12 +9,11 @@ import json
 import os
 import signal
 import socket
-import subprocess
+import sys
 import threading
 import time
 
 import httpx
-import psutil
 from .local_runtime import (
     LocalLlamaManager,
     control_direct_llama,
@@ -22,7 +21,13 @@ from .local_runtime import (
     discover_disk_lmstudio_models,
     generate_direct_llama,
 )
+from .openai_runtimes import (
+    generate_openai_compat,
+    llamacpp_inventory,
+    vllm_inventory,
+)
 from .placement import attach_gpu_other_processes, collect_gpu_processes, merge_comfyui_active_models
+from .platform_telemetry import collect_host_metrics
 from .runtimes import discover_ollama, resident_ollama, control_ollama, generate_ollama, ExecutionUncertain
 from .services import (
     lmstudio_inventory,
@@ -35,83 +40,12 @@ from .services import (
     control_comfyui,
     generate_comfyui,
 )
+from .vram_handoff import maybe_handoff_vram
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
 log = logging.getLogger('agent')
 
-
-def host_metrics():
-    memory = psutil.virtual_memory()
-    gpus = []
-    def number(value):
-        try:
-            return float(value)
-        except (ValueError, TypeError):
-            return None
-    try:
-        query = (
-            'index,uuid,name,utilization.gpu,memory.used,memory.total,temperature.gpu,'
-            'power.draw,power.limit,fan.speed,clocks.current.graphics,clocks.current.memory,pstate'
-        )
-        result = subprocess.run(
-            ['nvidia-smi', f'--query-gpu={query}', '--format=csv,noheader,nounits'],
-            capture_output=True, text=True, timeout=4, check=True,
-        )
-        for line in result.stdout.strip().splitlines():
-            parts = [p.strip() for p in line.split(',')]
-            if len(parts) < 8:
-                continue
-            index, uuid, name, util, used, total, temp, power = parts[:8]
-            gpu_entry = dict(
-                index=int(index), uuid=uuid, name=name,
-                utilization=number(util), memory_used_mb=number(used),
-                memory_total_mb=number(total), temperature_c=number(temp),
-                power_w=number(power),
-            )
-            if len(parts) >= 13:
-                gpu_entry.update(
-                    power_limit_w=number(parts[8]),
-                    fan_speed_pct=number(parts[9]),
-                    clock_sm_mhz=number(parts[10]),
-                    clock_mem_mhz=number(parts[11]),
-                    pstate=parts[12] if parts[12] and not parts[12].startswith('[') else None,
-                )
-            gpus.append(gpu_entry)
-    except (OSError, ValueError, subprocess.SubprocessError):
-        pass
-    cpu_temp_c = None
-    try:
-        temps = psutil.sensors_temperatures() or {}
-        for key in ('k10temp', 'coretemp', 'zenpower', 'acpitz'):
-            entries = temps.get(key)
-            if entries:
-                vals = [e.current for e in entries if getattr(e, 'current', None) is not None]
-                if vals:
-                    cpu_temp_c = round(max(vals), 1)
-                    break
-    except (AttributeError, OSError):
-        pass
-    load_avg_1m = None
-    try:
-        load_avg_1m = round(os.getloadavg()[0], 2)
-    except OSError:
-        pass
-    disk_percent = None
-    try:
-        disk_percent = round(psutil.disk_usage('/').percent, 1)
-    except OSError:
-        pass
-    return dict(
-        cpu_percent=psutil.cpu_percent(),
-        cpu_temp_c=cpu_temp_c,
-        load_avg_1m=load_avg_1m,
-        ram_percent=memory.percent,
-        ram_used_gb=round(memory.used / 1024**3, 1),
-        ram_total_gb=round(memory.total / 1024**3, 1),
-        disk_percent=disk_percent,
-        gpus=gpus,
-        simulated=False,
-    )
+host_metrics = collect_host_metrics
 
 
 def main():
@@ -132,7 +66,11 @@ def main():
 
     lmstudio_url = os.getenv('LMSTUDIO_URL', 'http://127.0.0.1:1234').rstrip('/')
     comfyui_url = os.getenv('COMFYUI_URL', 'http://127.0.0.1:8188').rstrip('/')
+    vllm_url = os.getenv('VLLM_URL', 'http://127.0.0.1:8000').rstrip('/')
+    llamacpp_url = os.getenv('LLAMACPP_URL', 'http://127.0.0.1:8080').rstrip('/')
     lm_headers = {'Authorization': 'Bearer ' + os.environ['LMSTUDIO_API_TOKEN']} if os.getenv('LMSTUDIO_API_TOKEN') else {}
+    vllm_headers = {'Authorization': 'Bearer ' + os.environ['VLLM_API_KEY']} if os.getenv('VLLM_API_KEY') else {}
+    llamacpp_headers = {'Authorization': 'Bearer ' + os.environ['LLAMACPP_API_KEY']} if os.getenv('LLAMACPP_API_KEY') else {}
     llama_manager = LocalLlamaManager()
     atexit.register(llama_manager.shutdown_all)
 
@@ -143,7 +81,7 @@ def main():
     for sig in (signal.SIGTERM, signal.SIGINT):
         try:
             signal.signal(sig, _handle_signal)
-        except ValueError:
+        except (ValueError, OSError, AttributeError):
             pass
 
     def _lmstudio_app_online(studio_client: httpx.Client) -> bool:
@@ -160,7 +98,9 @@ def main():
             runtime = stack.enter_context(httpx.Client(base_url=ollama_url, timeout=3, trust_env=not remote))
             studio = stack.enter_context(httpx.Client(base_url=lmstudio_url, headers=lm_headers, timeout=3, trust_env=not remote))
             comfy = stack.enter_context(httpx.Client(base_url=comfyui_url, timeout=2, trust_env=not remote))
-            pool = stack.enter_context(ThreadPoolExecutor(max_workers=3))
+            vllm_client = stack.enter_context(httpx.Client(base_url=vllm_url, headers=vllm_headers, timeout=3, trust_env=not remote))
+            llamacpp_client = stack.enter_context(httpx.Client(base_url=llamacpp_url, headers=llamacpp_headers, timeout=3, trust_env=not remote))
+            pool = stack.enter_context(ThreadPoolExecutor(max_workers=5))
             ollama_blob_cache = {}
             comfy_gpu_select_cache = {'checked': False, 'supported': False}
             def ollama_info(gpu_processes, matched_pids):
@@ -244,6 +184,28 @@ def main():
                         snap = discover_disk_comfyui_snapshot()
                     snap['loaded_models_telemetry'] = 'unavailable'
                 return comfyui_catalog_from_snapshot(snap), snap
+            def vllm_info():
+                try:
+                    return vllm_inventory(vllm_client)
+                except (httpx.HTTPError, ValueError, KeyError, TypeError):
+                    return [], {
+                        'status': 'offline',
+                        'models': 0,
+                        'gpu_placement_supported': False,
+                        'loaded_models_status': 'unavailable',
+                        'loaded_models': None,
+                    }
+            def llamacpp_info():
+                try:
+                    return llamacpp_inventory(llamacpp_client)
+                except (httpx.HTTPError, ValueError, KeyError, TypeError):
+                    return [], {
+                        'status': 'offline',
+                        'models': 0,
+                        'gpu_placement_supported': False,
+                        'loaded_models_status': 'unavailable',
+                        'loaded_models': None,
+                    }
             while not stop.is_set():
                 try:
                     catalog = []
@@ -253,15 +215,20 @@ def main():
                     else:
                         metrics = {'remote': True, 'simulated': False, 'gpus': []} if remote else host_metrics()
                         gpu_indices = [g['index'] for g in metrics['gpus'] if isinstance(g.get('index'), int)]
-                        gpu_processes = collect_gpu_processes(metrics['gpus'])
+                        nvidia_gpus = [g for g in metrics['gpus'] if g.get('vendor', 'nvidia') == 'nvidia']
+                        gpu_processes = collect_gpu_processes(nvidia_gpus) if (sys.platform == 'linux' and nvidia_gpus) else {}
                         ollama_matched = set()
                         studio_matched = set()
                         ollama_future = pool.submit(ollama_info, gpu_processes, ollama_matched)
                         studio_future = pool.submit(studio_info, gpu_indices, gpu_processes, studio_matched)
                         comfy_future = pool.submit(comfy_info)
+                        vllm_future = pool.submit(vllm_info)
+                        llamacpp_future = pool.submit(llamacpp_info)
                         ollama_catalog, metrics['ollama'] = ollama_future.result()
                         studio_catalog, metrics['lmstudio'] = studio_future.result()
                         comfy_catalog, metrics['comfyui'] = comfy_future.result()
+                        vllm_catalog, metrics['vllm'] = vllm_future.result()
+                        llamacpp_catalog, metrics['llamacpp'] = llamacpp_future.result()
                         if not remote:
                             merge_comfyui_active_models(metrics['comfyui'], gpu_processes, comfyui_url=comfyui_url)
                         attach_gpu_other_processes(
@@ -273,11 +240,13 @@ def main():
                         )
                         if remote:
                             metrics['comfyui']['gpu_placement_supported'] = False
-                        catalog = ollama_catalog + studio_catalog + comfy_catalog
+                        catalog = ollama_catalog + studio_catalog + comfy_catalog + vllm_catalog + llamacpp_catalog
                         capabilities = [
                             m['id'] for m in catalog
                             if m.get('model_type', 'llm') == 'llm'
                             and (m['runtime'] != 'lmstudio' or metrics['lmstudio'].get('status') == 'online')
+                            and (m['runtime'] != 'vllm' or metrics['vllm'].get('status') == 'online')
+                            and (m['runtime'] != 'llamacpp' or metrics['llamacpp'].get('status') == 'online')
                         ] + ['ollama.model_control']
                         if remote and metrics['ollama'].get('status') != 'online':
                             capabilities.remove('ollama.model_control')
@@ -353,6 +322,7 @@ def main():
                                 if job.get('parameters', {}).get('model_action'):
                                     control_ollama(runtime, job, report)
                                 else:
+                                    maybe_handoff_vram('ollama', ollama_url=ollama_url, comfyui_url=comfyui_url, remote=remote, report=report)
                                     generate_ollama(runtime, job, report)
                         elif args.mode == 'host' and job['model'].startswith('lmstudio:'):
                             model_name = job['model'].split(':', 1)[1]
@@ -372,6 +342,7 @@ def main():
                                         _, disk_index, _ = discover_disk_lmstudio_models()
                                         control_direct_llama(llama_manager, disk_index, job, report, available_gpu_indices=gpu_indices)
                                 else:
+                                    maybe_handoff_vram('lmstudio', ollama_url=ollama_url, comfyui_url=comfyui_url, remote=remote, report=report)
                                     if remote:
                                         generate_lmstudio(studio, job, report)
                                     elif llama_manager.has_instance(model_name):
@@ -381,11 +352,20 @@ def main():
                                     else:
                                         _, disk_index, _ = discover_disk_lmstudio_models()
                                         generate_direct_llama(llama_manager, disk_index, job, report, available_gpu_indices=gpu_indices)
+                        elif args.mode == 'host' and job['model'].startswith('vllm:'):
+                            maybe_handoff_vram('vllm', ollama_url=ollama_url, comfyui_url=comfyui_url, remote=remote, report=report)
+                            with httpx.Client(base_url=vllm_url, headers=vllm_headers, timeout=httpx.Timeout(180, connect=5), trust_env=not remote) as vllm_runtime:
+                                generate_openai_compat(vllm_runtime, job, report, runtime_name='vllm')
+                        elif args.mode == 'host' and job['model'].startswith('llamacpp:'):
+                            maybe_handoff_vram('llamacpp', ollama_url=ollama_url, comfyui_url=comfyui_url, remote=remote, report=report)
+                            with httpx.Client(base_url=llamacpp_url, headers=llamacpp_headers, timeout=httpx.Timeout(180, connect=5), trust_env=not remote) as llamacpp_runtime:
+                                generate_openai_compat(llamacpp_runtime, job, report, runtime_name='llamacpp')
                         elif args.mode == 'host' and job['model'].startswith('comfyui:'):
                             with httpx.Client(base_url=comfyui_url, timeout=httpx.Timeout(180, connect=5), trust_env=not remote) as comfy:
                                 if job.get('parameters', {}).get('model_action'):
                                     control_comfyui(comfy, job, report)
                                 else:
+                                    maybe_handoff_vram('comfyui', ollama_url=ollama_url, comfyui_url=comfyui_url, remote=remote, report=report)
                                     def upload_artifact(raw_bytes: bytes, filename: str, mime_type: str) -> dict:
                                         res = central.post(
                                             f"/api/agent/jobs/{job['id']}/artifacts",

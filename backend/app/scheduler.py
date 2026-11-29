@@ -227,7 +227,7 @@ def extract_warm_models(metrics: dict[str, Any] | None) -> set[str]:
     warm: set[str] = set()
     if not isinstance(metrics, dict):
         return warm
-    for runtime in ('ollama', 'lmstudio'):
+    for runtime in ('ollama', 'lmstudio', 'vllm', 'llamacpp'):
         info = metrics.get(runtime)
         if not isinstance(info, dict):
             continue
@@ -254,7 +254,7 @@ def evaluate_node_state(
     online = last_seen >= now_ts - timedelta(seconds=20)
     if node.connection_host and not any(
         isinstance(metrics.get(p), dict) and metrics[p].get('status') == 'online'
-        for p in ('lmstudio', 'ollama', 'comfyui')
+        for p in ('lmstudio', 'ollama', 'comfyui', 'vllm', 'llamacpp')
     ):
         online = False
 

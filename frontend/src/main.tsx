@@ -53,7 +53,7 @@ function App() {
   const [query,setQuery] = useState('');
   const [busy,setBusy] = useState(false);
   const [manualRefresh,setManualRefresh] = useState(false);
-  const [modelTabByNode, setModelTabByNode] = useState<Record<string, 'lmstudio' | 'ollama' | 'comfyui'>>({});
+  const [modelTabByNode, setModelTabByNode] = useState<Record<string, 'lmstudio' | 'ollama' | 'comfyui' | 'vllm' | 'llamacpp'>>({});
   const [jobsTab, setJobsTab] = useState<'queue' | 'scheduler'>('queue');
   const [monitorTab, setMonitorTab] = useState<'history' | 'energy'>('history');
   const [connectTab, setConnectTab] = useState<'hosts' | 'mcp'>('hosts');
@@ -361,7 +361,7 @@ function App() {
                 <CircleNotch size={18} className="gcc-spin"/>
                 <div>
                   <strong>{t('正在執行推論', 'Running Inference')}: {activeJobs[0].name}</strong>
-                  <div><span>{activeJobs[0].model.replace(/^(ollama|lmstudio|comfyui):/,'')}</span></div>
+                  <div><span>{activeJobs[0].model.replace(/^(ollama|lmstudio|comfyui|vllm|llamacpp):/,'')}</span></div>
                 </div>
               </div>
               <button type="button" className="gcc-button gcc-btn-sm" onClick={() => openJob(activeJobs[0].id)}>{t('查看輸出', 'Inspect')}<ArrowRight size={13}/></button>
@@ -382,20 +382,24 @@ function App() {
               const totalVramGb = totalVramMb > 0 ? (totalVramMb / 1024).toFixed(0) : null;
               const lmsModels = node.metrics.lmstudio?.loaded_models || [];
               const ollamaModels = node.metrics.ollama?.loaded_models || [];
+              const vllmModels = node.metrics.vllm?.loaded_models || [];
+              const llamacppModels = node.metrics.llamacpp?.loaded_models || [];
+              const hasVllm = node.metrics.vllm?.status === 'online' || (node.model_catalog || []).some(m => m.runtime === 'vllm');
+              const hasLlamacpp = node.metrics.llamacpp?.status === 'online' || (node.model_catalog || []).some(m => m.runtime === 'llamacpp');
               const comfyActive = node.metrics.comfyui?.active_models || [];
               const comfyActiveCount = comfyActive.length + (node.metrics.comfyui?.running?.length || 0);
-              const defaultRt = (node.default_runtime === 'ollama' ? 'ollama' : 'lmstudio') as 'lmstudio' | 'ollama';
+              const defaultRt = (['ollama', 'lmstudio', 'vllm', 'llamacpp'].includes(node.default_runtime) ? node.default_runtime : 'lmstudio') as 'lmstudio' | 'ollama' | 'vllm' | 'llamacpp';
               const activeRuntimeTab = modelTabByNode[node.id] || defaultRt;
-              const handleRuntimeTab = (next: 'lmstudio' | 'ollama' | 'comfyui') => {
+              const handleRuntimeTab = (next: 'lmstudio' | 'ollama' | 'comfyui' | 'vllm' | 'llamacpp') => {
                 setModelTabByNode(prev => ({ ...prev, [node.id]: next }));
-                if ((next === 'lmstudio' || next === 'ollama') && node.default_runtime !== next) {
+                if (next !== 'comfyui' && node.default_runtime !== next) {
                   void action(`/nodes/${node.id}/default-runtime`, 'PATCH', { runtime: next });
                 }
               };
               const runtimePanel = activeRuntimeTab === 'comfyui' && node.mode !== 'demo' ? (
                 <ComfyPanel node={node} jobs={data.jobs} busy={busy} onAction={triggerModelAction} onRename={renameModel} onHiddenChange={updateHiddenModels}/>
               ) : (
-                <ModelControls node={node} providerOverride={activeRuntimeTab === 'ollama' ? 'ollama' : 'lmstudio'} hideRuntimeSwitch jobs={data.jobs} busy={busy} onAction={triggerModelAction} onPreference={(n,runtime)=>void action(`/nodes/${n.id}/default-runtime`,'PATCH',{runtime})} onRename={renameModel} onHiddenChange={updateHiddenModels} onUnlockHost={n => setUnlockTarget({node: n})}/>
+                <ModelControls node={node} providerOverride={activeRuntimeTab === 'comfyui' ? defaultRt : activeRuntimeTab} hideRuntimeSwitch jobs={data.jobs} busy={busy} onAction={triggerModelAction} onPreference={(n,runtime)=>void action(`/nodes/${n.id}/default-runtime`,'PATCH',{runtime})} onRename={renameModel} onHiddenChange={updateHiddenModels} onUnlockHost={n => setUnlockTarget({node: n})}/>
               );
               const runtimeTabs = node.mode !== 'demo' ? (
                 <SubTabs
@@ -417,6 +421,20 @@ function App() {
                       badge: ollamaModels.length > 0 ? ollamaModels.length : null,
                       badgeTone: 'accent',
                     },
+                    ...(hasVllm ? [{
+                      id: 'vllm' as const,
+                      label: 'vLLM',
+                      icon: <Stack size={15} />,
+                      badge: vllmModels.length > 0 ? vllmModels.length : (node.metrics.vllm?.status === 'online' ? t('在線', 'ON') : null),
+                      badgeTone: 'accent' as const,
+                    }] : []),
+                    ...(hasLlamacpp ? [{
+                      id: 'llamacpp' as const,
+                      label: 'llama.cpp',
+                      icon: <Stack size={15} />,
+                      badge: llamacppModels.length > 0 ? llamacppModels.length : (node.metrics.llamacpp?.status === 'online' ? t('在線', 'ON') : null),
+                      badgeTone: 'accent' as const,
+                    }] : []),
                     {
                       id: 'comfyui',
                       label: 'ComfyUI',

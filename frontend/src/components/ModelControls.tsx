@@ -1,14 +1,14 @@
-import {useMemo, useState} from 'react';
+import {useEffect, useMemo, useState} from 'react';
 import {
   CheckSquare, CircleNotch, Database, DotsSixVertical, DownloadSimple, Eject, Eye, EyeSlash, FunnelSimple, LockSimple, MagnifyingGlass, SlidersHorizontal, Star, WarningCircle, X,
 } from '@phosphor-icons/react';
-import { estimateModelVram, modelDisplayName, useFavoriteModels, useModelMemory, type ComfyLoadOptions, type ConfiguredPlacement, type Job, type LmStudioLoadConfig, type LoadedModel, type Node } from '../api';
+import { estimateModelVram, modelDisplayName, useFavoriteModels, useModelMemory, type ComfyLoadOptions, type ConfiguredPlacement, type Job, type LlmRuntime, type LmStudioLoadConfig, type LoadedModel, type Node } from '../api';
 import { useI18n } from '../i18n';
 import { EditableModelName } from './ui';
 import { buildLmStudioDragPayload, useModelDrag } from './modelDrag';
 import { formatLoadConfigSummary, LmStudioLoadDialog } from './LmStudioLoadDialog';
 
-export type RuntimeHandler = (node:Node, runtime:'lmstudio'|'ollama')=>void;
+export type RuntimeHandler = (node:Node, runtime:LlmRuntime)=>void;
 export type ModelActionHandler = (node:Node, model:string, action:'load'|'unload', gpuIndices?:number[]|null, replace?:boolean, loadConfig?:LmStudioLoadConfig|null, comfyOpts?:ComfyLoadOptions|null)=>void;
 export type ModelRenameHandler = (node:Node, model:string, alias:string)=>void;
 export type ModelHiddenHandler = (node:Node, hide:string[], unhide:string[])=>void;
@@ -47,8 +47,9 @@ interface CatalogEntry {
   maxContextLength?: number | null;
 }
 
-export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onHiddenChange,onUnlockHost,compact=false,providerOverride,hideRuntimeSwitch=false}:{node:Node;jobs:Job[];busy:boolean;onAction:ModelActionHandler;onPreference:RuntimeHandler;onRename:ModelRenameHandler;onHiddenChange:ModelHiddenHandler;onUnlockHost?:(node:Node)=>void;compact?:boolean;providerOverride?:'lmstudio'|'ollama';hideRuntimeSwitch?:boolean}) {
+export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onHiddenChange,onUnlockHost,compact=false,providerOverride,hideRuntimeSwitch=false}:{node:Node;jobs:Job[];busy:boolean;onAction:ModelActionHandler;onPreference:RuntimeHandler;onRename:ModelRenameHandler;onHiddenChange:ModelHiddenHandler;onUnlockHost?:(node:Node)=>void;compact?:boolean;providerOverride?:LlmRuntime;hideRuntimeSwitch?:boolean}) {
   const { t, translateApiText } = useI18n();
+  const [localProvider,setLocalProvider]=useState<LlmRuntime|null>(null);
   const [selection,setSelection]=useState('');
   const [search,setSearch]=useState('');
   const [statusFilter,setStatusFilter]=useState<'all'|'loaded'|'unloaded'|'hidden'>('all');
@@ -81,12 +82,26 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
     return t('等待觀測', 'Pending observation');
   };
 
-  const provider=providerOverride || node.default_runtime || 'lmstudio';
+  useEffect(() => {
+    setLocalProvider(null);
+  }, [providerOverride, node.id]);
+
+  const baseProvider: LlmRuntime = providerOverride || (node.default_runtime as LlmRuntime) || 'lmstudio';
+  const provider: LlmRuntime = localProvider || baseProvider;
   const runtime=node.metrics[provider];
+  const isServerManaged = provider === 'vllm' || provider === 'llamacpp';
   const isDirectLlama = provider==='lmstudio' && runtime?.backend==='direct_llama';
   const isDiskOnly = provider==='lmstudio' && runtime?.backend==='disk_only';
-  const providerName=provider==='lmstudio' ? (isDirectLlama ? t('LM Studio（直載）', 'LM Studio (Direct)') : 'LM Studio') : 'Ollama';
-  const known=runtime?.loaded_models_status==='online' && Array.isArray(runtime.loaded_models);
+  const providerName = provider==='lmstudio'
+    ? (isDirectLlama ? t('LM Studio（直載）', 'LM Studio (Direct)') : 'LM Studio')
+    : provider==='ollama'
+      ? 'Ollama'
+      : provider==='vllm'
+        ? 'vLLM'
+        : 'llama.cpp';
+  const known = isServerManaged
+    ? (runtime?.status === 'online' || runtime?.loaded_models_status === 'online')
+    : (runtime?.loaded_models_status === 'online' && Array.isArray(runtime.loaded_models));
   const residents=runtime?.loaded_models || [];
   const gpus=(node.metrics.gpus || []).filter((g): g is typeof g & {index:number} => typeof g.index==='number');
   const canPickGpu=provider==='lmstudio' && gpus.length>1 && runtime?.gpu_placement_supported!==false;
@@ -137,8 +152,10 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
     return map;
   }, [residents]);
 
+  const isModelLoaded = (name: string) => residentMap.has(name) || (isServerManaged && known);
+
   const hiddenModelsList = useMemo(() => allModels.filter(m => m.hidden), [allModels]);
-  const activeModelsList = useMemo(() => allModels.filter(m => !m.hidden || residentMap.has(m.name)), [allModels, residentMap]);
+  const activeModelsList = useMemo(() => allModels.filter(m => !m.hidden || residentMap.has(m.name) || (isServerManaged && known)), [allModels, isServerManaged, known, residentMap]);
   const effectiveStatusFilter = statusFilter==='hidden' && hiddenModelsList.length===0 ? 'all' : statusFilter;
   const effectiveTypeFilter = typeFilter==='all' || availableTypes.includes(typeFilter) ? typeFilter : 'all';
   const normalizedSearch = search.trim().toLowerCase();
@@ -146,7 +163,7 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
   const filteredModels = useMemo(() => {
     if (compact) return activeModelsList;
     return allModels.filter(m => {
-      const isLoaded = residentMap.has(m.name);
+      const isLoaded = residentMap.has(m.name) || (isServerManaged && known);
       if (effectiveStatusFilter==='hidden') {
         if (!m.hidden) return false;
       } else {
@@ -159,15 +176,15 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
       if (normalizedSearch && !m.name.toLowerCase().includes(normalizedSearch) && !m.displayName.toLowerCase().includes(normalizedSearch)) return false;
       return true;
     });
-  }, [activeModelsList, allModels, compact, effectiveStatusFilter, effectiveTypeFilter, isFavorite, node.id, normalizedSearch, onlyFavorites, residentMap]);
+  }, [activeModelsList, allModels, compact, effectiveStatusFilter, effectiveTypeFilter, isFavorite, isServerManaged, known, node.id, normalizedSearch, onlyFavorites, residentMap]);
 
-  const selected=models.get(selection) && (!models.get(selection)!.hidden || residentMap.has(models.get(selection)!.name))
+  const selected=models.get(selection) && (!models.get(selection)!.hidden || isModelLoaded(models.get(selection)!.name))
     ? models.get(selection)
     : models.get(`${provider}:${residents[0]?.name}`) || activeModelsList[0];
   const visibleModels=compact ? (selected ? [selected] : []) : filteredModels;
-  const loadedVisible = compact || effectiveStatusFilter==='hidden' ? [] : visibleModels.filter(m => residentMap.has(m.name));
-  const favoriteUnloadedVisible = compact || effectiveStatusFilter==='hidden' ? [] : visibleModels.filter(m => !residentMap.has(m.name) && isFavorite(node.id, m.id));
-  const unloadedVisible = compact || effectiveStatusFilter==='hidden' ? [] : visibleModels.filter(m => !residentMap.has(m.name) && !isFavorite(node.id, m.id));
+  const loadedVisible = compact || effectiveStatusFilter==='hidden' ? [] : visibleModels.filter(m => isModelLoaded(m.name));
+  const favoriteUnloadedVisible = compact || effectiveStatusFilter==='hidden' ? [] : visibleModels.filter(m => !isModelLoaded(m.name) && isFavorite(node.id, m.id));
+  const unloadedVisible = compact || effectiveStatusFilter==='hidden' ? [] : visibleModels.filter(m => !isModelLoaded(m.name) && !isFavorite(node.id, m.id));
   const favoriteCount = useMemo(() => activeModelsList.filter(m => isFavorite(node.id, m.id)).length, [activeModelsList, isFavorite, node.id]);
 
   const visibleIdSet = useMemo(() => new Set(visibleModels.map(m => m.id)), [visibleModels]);
@@ -196,11 +213,28 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
   const disabled=busy || !!active || syncing || node.status!=='online' || !known || !node.capabilities.includes(`${provider}.model_control`);
 
   const hasFilters = !compact && (normalizedSearch!=='' || effectiveStatusFilter!=='all' || effectiveTypeFilter!=='all' || onlyFavorites);
-  const loadedCount = activeModelsList.filter(m => residentMap.has(m.name)).length;
+  const loadedCount = activeModelsList.filter(m => isModelLoaded(m.name)).length;
   const unloadedCount = activeModelsList.length - loadedCount;
   const hiddenCount = hiddenModelsList.length;
 
-  const runtimes: {id:'lmstudio'|'ollama'; label:string; online:boolean; loaded:number | null}[] = [
+  const vllmOnline = node.metrics.vllm?.status === 'online' || node.metrics.vllm?.loaded_models_status === 'online';
+  const llamacppOnline = node.metrics.llamacpp?.status === 'online' || node.metrics.llamacpp?.loaded_models_status === 'online';
+  const vllmCatalogCount = (node.model_catalog || []).filter(m => m.runtime === 'vllm').length;
+  const llamacppCatalogCount = (node.model_catalog || []).filter(m => m.runtime === 'llamacpp').length;
+  const vllmLoadedCount = vllmOnline
+    ? (Array.isArray(node.metrics.vllm?.loaded_models) && node.metrics.vllm.loaded_models.length > 0
+      ? node.metrics.vllm.loaded_models.length
+      : (vllmCatalogCount || node.metrics.vllm?.models || 0))
+    : null;
+  const llamacppLoadedCount = llamacppOnline
+    ? (Array.isArray(node.metrics.llamacpp?.loaded_models) && node.metrics.llamacpp.loaded_models.length > 0
+      ? node.metrics.llamacpp.loaded_models.length
+      : (llamacppCatalogCount || node.metrics.llamacpp?.models || 0))
+    : null;
+  const hasVllm = vllmOnline || vllmCatalogCount > 0 || provider === 'vllm';
+  const hasLlamaCpp = llamacppOnline || llamacppCatalogCount > 0 || provider === 'llamacpp';
+
+  const runtimes: {id:LlmRuntime; label:string; online:boolean; loaded:number | null; serverManaged?:boolean}[] = [
     {
       id: 'lmstudio',
       label: 'LM Studio',
@@ -215,6 +249,20 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
       loaded: node.metrics.ollama?.loaded_models_status === 'online' && Array.isArray(node.metrics.ollama.loaded_models)
         ? node.metrics.ollama.loaded_models.length : null,
     },
+    ...(hasVllm ? [{
+      id: 'vllm' as const,
+      label: 'vLLM',
+      online: vllmOnline,
+      loaded: vllmLoadedCount,
+      serverManaged: true,
+    }] : []),
+    ...(hasLlamaCpp ? [{
+      id: 'llamacpp' as const,
+      label: 'llama.cpp',
+      online: llamacppOnline,
+      loaded: llamacppLoadedCount,
+      serverManaged: true,
+    }] : []),
   ];
 
   const statusBanner = active
@@ -236,6 +284,7 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
 
   const renderModelRow = (model: CatalogEntry) => {
     const resident=residentMap.get(model.name);
+    const isLoaded = isModelLoaded(model.name);
     const operation=active?.model===model.id ? active.parameters.model_action : undefined;
     const activeTargetKey=active?.model===model.id && operation==='load'
       ? (active.parameters.gpu_indices?.length ? [...active.parameters.gpu_indices].sort((a,b)=>a-b).join(',') : 'auto')
@@ -278,7 +327,7 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
     return <li
       key={model.id}
       draggable={canDrag}
-      className={`gcc-clean-row${resident ? ' is-resident' : ''}${isBusyRow ? ' is-busy' : ''}${isChecked ? ' is-checked' : ''}${canDrag ? ' is-draggable-row' : ''}${isSelfDragging ? ' is-dragging' : ''}`}
+      className={`gcc-clean-row${isLoaded ? ' is-resident' : ''}${isBusyRow ? ' is-busy' : ''}${isChecked ? ' is-checked' : ''}${canDrag ? ' is-draggable-row' : ''}${isSelfDragging ? ' is-dragging' : ''}`}
       title={canDrag ? t(`拖曳 ${model.displayName} 至右側 GPU 卡片即可指定載入或搬移`, `Drag ${model.displayName} to a GPU card on the right to load or move`) : undefined}
       onDragStart={e => {
         if (!canDrag) return;
@@ -299,7 +348,7 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
           title={starred ? t('取消常用', 'Remove from favorites') : t('設為常用', 'Set as favorite')}
           onClick={e => { e.stopPropagation(); toggleFavorite(node.id, model.id); }}
         ><Star size={15} weight={starred ? 'fill' : 'regular'}/></button>}
-        <span className={`gcc-model-dot${resident ? ' is-loaded' : ''}`} style={{marginBlockStart: 0}} aria-hidden="true"/>
+        <span className={`gcc-model-dot${isLoaded ? ' is-loaded' : ''}`} style={{marginBlockStart: 0}} aria-hidden="true"/>
         <div className="gcc-clean-row-copy">
           <div className="gcc-clean-row-head">
             <EditableModelName
@@ -311,7 +360,12 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
             {typeTag && availableTypes.length > 1 && <span className="gcc-model-type-tag">{typeTag}</span>}
             {useCount > 0 && <span className="gcc-usage-badge" title={t(`累計載入／推論 ${useCount} 次`, `Used ${useCount} times`)}>{t(`已用 ${useCount} 次`, `${useCount}×`)}</span>}
           </div>
-          {resident ? (
+          {isServerManaged && known ? (
+            <div className="gcc-clean-row-sub">
+              <span className="is-live">{t('伺服器常駐中', 'Loaded (server-managed)')}</span>
+              {resident?.observed_gpus?.length ? <span>{formatObserved(resident)}</span> : null}
+            </div>
+          ) : resident ? (
             <div className="gcc-clean-row-sub">
               <span className="is-live">{t('已載入', 'Loaded')}</span>
               <span>{formatObserved(resident)}</span>
@@ -357,6 +411,13 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
             disabled={busy}
             onClick={()=>onHiddenChange(node, [], [model.id])}
           ><Eye size={14}/>{t('恢復顯示', 'Unhide')}</button>
+        ) : isServerManaged ? (
+          <span
+            className="gcc-gpu-section-tag"
+            title={t('此模型由伺服器常駐管理，不支援透過介面動態載入／卸載', 'Served directly by the inference server; dynamic load/unload is not supported')}
+          >
+            {t('伺服器常駐', 'Server-managed')}
+          </span>
         ) : canPickGpu ? <>
           <div className="gcc-gpu-seg" role="group" aria-label={t(`${model.displayName} 目標 GPU`, `Target GPU for ${model.displayName}`)}>
             <button
@@ -417,8 +478,12 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
     <div className="gcc-model-card-bar">
       <div className="gcc-model-card-title">
         <h4>{providerName}</h4>
-        <span className={`gcc-model-card-count${known && residents.length > 0 ? ' is-active' : ''}`}>
-          {known ? t(`${residents.length} / ${activeModelsList.length} 已載入`, `${residents.length} / ${activeModelsList.length} loaded`) : t('離線', 'Offline')}
+        <span className={`gcc-model-card-count${known && (isServerManaged ? activeModelsList.length > 0 : residents.length > 0) ? ' is-active' : ''}`}>
+          {known
+            ? isServerManaged
+              ? t(`${activeModelsList.length} 伺服器常駐`, `${activeModelsList.length} server-managed`)
+              : t(`${residents.length} / ${activeModelsList.length} 已載入`, `${residents.length} / ${activeModelsList.length} loaded`)
+            : t('離線', 'Offline')}
         </span>
       </div>
       {node.mode!=='demo' && !compact && allModels.length > 0 && (
@@ -468,14 +533,39 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
               aria-checked={activeRt}
               disabled={busy}
               className={`gcc-runtime-option${activeRt ? ' is-selected' : ''}`}
-              onClick={()=>{ if (!activeRt) { setCheckedIds([]); onPreference(node, rt.id); } }}
+              onClick={()=>{ if (!activeRt) { setCheckedIds([]); setLocalProvider(null); onPreference(node, rt.id); } }}
             >
               <span className={`gcc-runtime-dot${rt.online ? ' is-online' : ''}`} aria-hidden="true"/>
               <span className="gcc-runtime-name">{rt.label}</span>
-              <span className="gcc-runtime-count">{rt.loaded !== null ? t(`${rt.loaded} 載入`, `${rt.loaded} loaded`) : t('離線', 'Offline')}</span>
+              <span className="gcc-runtime-count">
+                {rt.loaded !== null
+                  ? rt.serverManaged
+                    ? t(`${rt.loaded} 常駐`, `${rt.loaded} active`)
+                    : t(`${rt.loaded} 載入`, `${rt.loaded} loaded`)
+                  : t('離線', 'Offline')}
+              </span>
             </button>;
           })}
         </div>
+      </div>
+    )}
+
+    {node.mode!=='demo' && hideRuntimeSwitch && !compact && (hasVllm || hasLlamaCpp) && (
+      <div className="gcc-model-filter-drawer" role="group" aria-label={t('檢視其他執行器模型', 'Inspect additional runtimes')}>
+        {runtimes.filter(rt => rt.id === baseProvider || rt.id === 'vllm' || rt.id === 'llamacpp').map(rt => {
+          const activeRt = provider === rt.id;
+          return <button
+            key={rt.id}
+            type="button"
+            aria-pressed={activeRt}
+            className={`gcc-filter-pill${activeRt ? ' is-active' : ''}`}
+            onClick={() => { setCheckedIds([]); setLocalProvider(rt.id === baseProvider ? null : rt.id); }}
+          >
+            <span className={`gcc-runtime-dot${rt.online ? ' is-online' : ''}`} aria-hidden="true"/>
+            {rt.label}
+            {rt.loaded !== null && <span>{rt.loaded}</span>}
+          </button>;
+        })}
       </div>
     )}
 
@@ -547,7 +637,7 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
         </div>
       ) : null}
 
-      {!known && !models.size && <p className="gcc-comfy-empty-pad">{runtime?.loaded_models_status==='unavailable' ? t(`${providerName} 目前未連線或尚未啟動。`, `${providerName} is currently offline or not running.`) : t('等待 Agent 回報模型清單。', 'Waiting for host agent to report models.')}</p>}
+      {!known && !models.size && <p className="gcc-comfy-empty-pad">{runtime?.loaded_models_status==='unavailable' || runtime?.status==='unavailable' || runtime?.status==='offline' ? t(`${providerName} 目前未連線或尚未啟動。`, `${providerName} is currently offline or not running.`) : t('等待 Agent 回報模型清單。', 'Waiting for host agent to report models.')}</p>}
 
       {compact ? (
         <ul className="gcc-clean-list">{visibleModels.map(renderModelRow)}</ul>

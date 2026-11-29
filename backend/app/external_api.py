@@ -49,6 +49,15 @@ router = APIRouter()
 
 TERMINAL_STATUSES = frozenset({'completed', 'failed', 'cancelled', 'unknown'})
 VALID_SLA_CLASSES = frozenset({'realtime', 'interactive', 'standard', 'batch', 'background'})
+TEXT_RUNTIMES = frozenset({'lmstudio', 'ollama', 'vllm', 'llamacpp'})
+RUNTIME_SORT_ORDER: dict[str, int] = {
+    'lmstudio': 0,
+    'ollama': 1,
+    'vllm': 2,
+    'llamacpp': 3,
+    'comfyui': 4,
+    'demo': 5,
+}
 _SIZE_RE = re.compile(r'^\s*(\d{2,4})\s*[xX]\s*(\d{2,4})\s*$')
 
 SlaClass = Literal['realtime', 'interactive', 'standard', 'batch', 'background']
@@ -250,7 +259,7 @@ def _online_nodes_snapshot() -> tuple[list[Node], dict[str, str]]:
         metrics = n.metrics if isinstance(n.metrics, dict) else {}
         if n.connection_host and not any(
             isinstance(metrics.get(p), dict) and metrics[p].get('status') == 'online'
-            for p in ('lmstudio', 'ollama', 'comfyui')
+            for p in ('lmstudio', 'ollama', 'comfyui', 'vllm', 'llamacpp')
         ):
             continue
         online_nodes.append(n)
@@ -263,9 +272,14 @@ def _resolve_llm_model(requested: str | None) -> str:
     catalog = main.models()
     _, preferred_runtimes = _online_nodes_snapshot()
 
-    def sort_key(m: dict[str, Any]) -> tuple[int, int, str]:
+    def sort_key(m: dict[str, Any]) -> tuple[int, int, int, str]:
         matches_pref = any(preferred_runtimes.get(nid) == m.get('runtime') for nid in (m.get('nodes') or []))
-        return (0 if m.get('available') else 1, 0 if matches_pref else 1, m['id'])
+        return (
+            0 if m.get('available') else 1,
+            0 if matches_pref else 1,
+            RUNTIME_SORT_ORDER.get(str(m.get('runtime') or ''), 99),
+            m['id'],
+        )
 
     req = (requested or '').strip()
     if not req or req.lower() == 'auto':
@@ -274,6 +288,7 @@ def _resolve_llm_model(requested: str | None) -> str:
             if m.get('available')
             and not m.get('hidden')
             and m.get('id') != 'demo.progress'
+            and m.get('runtime') in TEXT_RUNTIMES
             and m.get('model_type', 'llm') == 'llm'
         ]
         if not candidates:
@@ -601,11 +616,12 @@ async def _stream_openai_chat(job_id: str, model_label: str, timeout_seconds: fl
         status = snap.get('status')
         if status == 'completed':
             result = snap.get('result') if isinstance(snap.get('result'), dict) else {}
-            completion_tokens = int(result.get('tokens_generated') or 0)
+            prompt_tokens = int(result.get('prompt_tokens') or 0)
+            completion_tokens = int(result.get('completion_tokens') or result.get('tokens_generated') or 0)
             usage = {
-                'prompt_tokens': 0,
+                'prompt_tokens': prompt_tokens,
                 'completion_tokens': completion_tokens,
-                'total_tokens': completion_tokens,
+                'total_tokens': prompt_tokens + completion_tokens,
             }
             yield _chunk({}, finish_reason='stop', usage=usage)
             yield 'data: [DONE]\n\n'
@@ -1023,12 +1039,16 @@ def openai_list_models(_caller: ApiCaller = Depends(require_api_role('read'))):
     data: list[dict[str, Any]] = []
 
     has_available_llm = False
-    for m in catalog:
+    ordered_catalog = sorted(
+        catalog,
+        key=lambda m: (RUNTIME_SORT_ORDER.get(str(m.get('runtime') or ''), 99), str(m.get('id') or '')),
+    )
+    for m in ordered_catalog:
         if m.get('hidden'):
             continue
         if m.get('id') == 'demo.progress':
             continue
-        if m.get('available') and m.get('model_type', 'llm') == 'llm':
+        if m.get('available') and m.get('runtime') in TEXT_RUNTIMES and m.get('model_type', 'llm') == 'llm':
             has_available_llm = True
         data.append({
             'id': m['id'],
@@ -1229,7 +1249,8 @@ async def openai_chat_completions(
 
     result = final_job.get('result') if isinstance(final_job.get('result'), dict) else {}
     text, thinking = _extract_text_and_thinking(final_job)
-    completion_tokens = int(result.get('tokens_generated') or 0)
+    prompt_tokens = int(result.get('prompt_tokens') or 0)
+    completion_tokens = int(result.get('completion_tokens') or result.get('tokens_generated') or 0)
     message_obj: dict[str, Any] = {'role': 'assistant', 'content': text}
     if thinking:
         message_obj['reasoning_content'] = thinking
@@ -1247,9 +1268,9 @@ async def openai_chat_completions(
             }
         ],
         'usage': {
-            'prompt_tokens': 0,
+            'prompt_tokens': prompt_tokens,
             'completion_tokens': completion_tokens,
-            'total_tokens': completion_tokens,
+            'total_tokens': prompt_tokens + completion_tokens,
         },
         'gcc': {
             'job_id': final_job['id'],
@@ -1461,7 +1482,7 @@ def api_v1_info(caller: ApiCaller = Depends(require_api_role('read'))):
 
 @router.get('/api/v1/models', tags=['External API v1'])
 def api_v1_models(
-    runtime: Literal['ollama', 'lmstudio', 'comfyui', 'demo'] | None = None,
+    runtime: Literal['ollama', 'lmstudio', 'comfyui', 'vllm', 'llamacpp', 'demo'] | None = None,
     model_type: str | None = None,
     only_available: bool = False,
     include_hidden: bool = False,
@@ -1615,7 +1636,11 @@ async def api_v1_text_generate(
         'source': final_job.get('source'),
         'text': text,
         'thinking': thinking,
-        'tokens_generated': result.get('tokens_generated') if result else None,
+        'tokens_generated': (
+            result.get('tokens_generated')
+            if result and result.get('tokens_generated') is not None
+            else (result.get('completion_tokens') if result else None)
+        ),
         'tokens_per_second': result.get('tokens_per_second') if result else None,
         'result': result,
         'error': final_job.get('error'),

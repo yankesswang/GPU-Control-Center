@@ -90,19 +90,59 @@ class PowerSample(Base):
     simulated: Mapped[bool] = mapped_column(Boolean, default=False, server_default='false')
 
 
+DEFAULT_TOU_SCHEDULE = {
+    'weekday': [
+        {'start': 16, 'end': 22, 'tier': 'peak'},
+        {'start': 9, 'end': 16, 'tier': 'mid_peak'},
+        {'start': 22, 'end': 24, 'tier': 'mid_peak'},
+    ],
+    'saturday': [
+        {'start': 9, 'end': 24, 'tier': 'mid_peak'},
+    ],
+    'sunday': [],
+}
+
+DEFAULT_TIERED_RATES = [
+    {'up_to_kwh': 120, 'rate': 1.68, 'non_summer_rate': 1.68},
+    {'up_to_kwh': 330, 'rate': 2.45, 'non_summer_rate': 2.16},
+    {'up_to_kwh': 500, 'rate': 3.70, 'non_summer_rate': 3.03},
+    {'up_to_kwh': 700, 'rate': 5.04, 'non_summer_rate': 4.14},
+    {'up_to_kwh': 1000, 'rate': 6.24, 'non_summer_rate': 5.07},
+    {'up_to_kwh': None, 'rate': 8.46, 'non_summer_rate': 6.63},
+]
+
+
 class TariffSetting(Base):
     __tablename__ = 'tariff_settings'
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default='default')
     currency: Mapped[str] = mapped_column(String(8), default='TWD', server_default='TWD')
     tariff_mode: Mapped[str] = mapped_column(String(20), default='tou_tw', server_default='tou_tw')
+    use_seasonal_rates: Mapped[bool] = mapped_column(Boolean, default=True, server_default='true')
     flat_rate: Mapped[float] = mapped_column(Float, default=3.85)
     peak_rate: Mapped[float] = mapped_column(Float, default=5.06)
+    mid_peak_rate: Mapped[float] = mapped_column(Float, default=4.46, server_default='4.46')
     off_peak_rate: Mapped[float] = mapped_column(Float, default=2.06)
     non_summer_peak_rate: Mapped[float] = mapped_column(Float, default=4.86)
+    non_summer_mid_peak_rate: Mapped[float] = mapped_column(Float, default=4.06, server_default='4.06')
     non_summer_off_peak_rate: Mapped[float] = mapped_column(Float, default=1.99)
     peak_start_hour: Mapped[int] = mapped_column(Integer, default=9)
     peak_end_hour: Mapped[int] = mapped_column(Integer, default=24)
     weekend_off_peak: Mapped[bool] = mapped_column(Boolean, default=True, server_default='true')
+    tou_schedule: Mapped[dict] = mapped_column(
+        JSON,
+        default=lambda: {k: [dict(w) for w in v] for k, v in DEFAULT_TOU_SCHEDULE.items()},
+        server_default='{"weekday": [{"start": 16, "end": 22, "tier": "peak"}, {"start": 9, "end": 16, "tier": "mid_peak"}, {"start": 22, "end": 24, "tier": "mid_peak"}], "saturday": [{"start": 9, "end": 24, "tier": "mid_peak"}], "sunday": []}',
+    )
+    non_summer_tou_schedule: Mapped[dict | None] = mapped_column(JSON, nullable=True, default=None)
+    billing_cycle_months: Mapped[int] = mapped_column(Integer, default=1, server_default='1')
+    tiered_baseline_kwh: Mapped[float] = mapped_column(Float, default=0.0, server_default='0.0')
+    tiered_rates: Mapped[list] = mapped_column(
+        JSON,
+        default=lambda: [dict(r) for r in DEFAULT_TIERED_RATES],
+        server_default='[{"up_to_kwh": 120, "rate": 1.68, "non_summer_rate": 1.68}, {"up_to_kwh": 330, "rate": 2.45, "non_summer_rate": 2.16}, {"up_to_kwh": 500, "rate": 3.7, "non_summer_rate": 3.03}, {"up_to_kwh": 700, "rate": 5.04, "non_summer_rate": 4.14}, {"up_to_kwh": 1000, "rate": 6.24, "non_summer_rate": 5.07}, {"up_to_kwh": null, "rate": 8.46, "non_summer_rate": 6.63}]',
+    )
+    fixed_monthly_charge: Mapped[float] = mapped_column(Float, default=0.0, server_default='0.0')
+    tax_rate_pct: Mapped[float] = mapped_column(Float, default=0.0, server_default='0.0')
     summer_months: Mapped[list] = mapped_column(JSON, default=lambda: [6, 7, 8, 9], server_default='[6, 7, 8, 9]')
     timezone_offset_hours: Mapped[float] = mapped_column(Float, default=8.0)
     pue_factor: Mapped[float] = mapped_column(Float, default=1.12)

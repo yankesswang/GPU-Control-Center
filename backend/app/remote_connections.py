@@ -16,11 +16,20 @@ log = logging.getLogger(__name__)
 def worker_environment(node):
     env = dict(os.environ)
     # Do not forward credentials or local runtime settings to remote services.
-    for key in ('LMSTUDIO_API_TOKEN', 'LMSTUDIO_URL', 'OLLAMA_URL', 'COMFYUI_URL'):
+    for key in (
+        'LMSTUDIO_API_TOKEN',
+        'LMSTUDIO_URL',
+        'OLLAMA_URL',
+        'COMFYUI_URL',
+        'VLLM_API_KEY',
+        'VLLM_URL',
+        'LLAMACPP_API_KEY',
+        'LLAMACPP_URL',
+    ):
         env.pop(key, None)
     env.update(API_URL=os.getenv('REMOTE_WORKER_API_URL', 'http://127.0.0.1:8000'),
                NODE_ID=node.id, GCC_REMOTE_CONFIG=json.dumps({'name': node.name, 'services': node.connection_services}))
-    for provider in ('lmstudio', 'ollama', 'comfyui'):
+    for provider in ('lmstudio', 'ollama', 'comfyui', 'vllm', 'llamacpp'):
         env[provider.upper() + '_URL'] = node.connection_services.get(provider, 'http://127.0.0.1:1')
     return env
 
