@@ -3,12 +3,16 @@ import {createRoot} from 'react-dom/client';
 import {
   Pulse, IconContext, ArrowClockwise, ArrowRight, ArrowSquareOut, BookOpen, Check, CircleNotch, Copy, Cpu,
   DesktopTower, DownloadSimple, FlowArrow, Gauge, GitBranch, Image, Info, Lightning, ListBullets, PlugsConnected, Plus,
-  Queue, SlidersHorizontal, Stack, WarningCircle, X,
+  Queue, SignOut, SlidersHorizontal, Stack, WarningCircle, X,
 } from '@phosphor-icons/react';
 import '@fontsource-variable/inter';
 import '@fontsource-variable/jetbrains-mono';
 import '@fontsource-variable/noto-sans-tc';
-import {api, ApiError, formatBytes, modelDisplayName, recordModelUsage, syncModelObservations, type ComfyLoadOptions, type GeneratedImageArtifact, type Job, type LmStudioLoadConfig, type Model, type Node, type Overview, type Explanation} from './api';
+import {
+  api, ApiError, fetchWebAuthStatus, formatBytes, logoutWebAuth, modelDisplayName, recordModelUsage, syncModelObservations,
+  WEB_AUTH_REQUIRED_EVENT,
+  type ComfyLoadOptions, type GeneratedImageArtifact, type Job, type LmStudioLoadConfig, type Model, type Node, type Overview, type Explanation, type WebAuthStatus,
+} from './api';
 import {I18nProvider, useI18n} from './i18n';
 import {HardwarePanel} from './components/HardwarePanel';
 import {HardwareHistoryPanel} from './components/HardwareHistoryPanel';
@@ -23,6 +27,7 @@ import {CreateJobDialog} from './components/CreateJobDialog';
 import {formatLoadConfigSummary} from './components/LmStudioLoadDialog';
 import {HostAuthControl, HostPasswordSettingsDialog, HostUnlockDialog} from './components/HostAuthDialogs';
 import {JobsPanel, Progress} from './components/JobsPanel';
+import {WebAuthGate} from './components/WebAuthGate';
 import {Badge, Empty, Skeleton, SubTabs} from './components/ui';
 import './style.css';
 import '../../tokens.css';
@@ -30,6 +35,8 @@ import './console.css';
 
 function App() {
   const { locale, setLocale, t, formatTime, formatNowClock, blockerLabel, translateApiText } = useI18n();
+  const [webAuth, setWebAuth] = useState<WebAuthStatus | null>(null);
+  const [signingOut, setSigningOut] = useState(false);
   const [page, setPage] = useState('overview');
   const [data, setData] = useState<{nodes:Node[]; jobs:Job[]; models:Model[]; overview:Overview} | null>(null);
   const [error,setError] = useState('');
@@ -52,6 +59,35 @@ function App() {
   const [connectTab, setConnectTab] = useState<'hosts' | 'mcp'>('hosts');
   const refreshing = useRef(false);
 
+  const isAuthed = webAuth !== null && (!webAuth.enabled || webAuth.authenticated);
+
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      try {
+        const status = await fetchWebAuthStatus();
+        if (active) setWebAuth(status);
+      } catch {
+        if (active) setWebAuth({ enabled: false, authenticated: true, username: null });
+      }
+    })();
+    return () => { active = false; };
+  }, []);
+
+  useEffect(() => {
+    const onAuthRequired = () => {
+      setWebAuth(prev => ({
+        enabled: true,
+        authenticated: false,
+        username: prev?.username ?? null,
+      }));
+      setError('');
+      setActionError('');
+    };
+    window.addEventListener(WEB_AUTH_REQUIRED_EVENT, onAuthRequired);
+    return () => window.removeEventListener(WEB_AUTH_REQUIRED_EVENT, onAuthRequired);
+  }, []);
+
   const pages = [
     {id:'overview', title:t('運算總覽', 'Overview'), short:t('總覽', 'Overview'), icon:Gauge},
     {id:'models', title:t('模型管理', 'Models'), short:t('模型', 'Models'), icon:Stack},
@@ -68,31 +104,63 @@ function App() {
       syncModelObservations(nodes, jobs);
       setData({nodes,jobs,models,overview}); setError('');
       setUpdated(formatNowClock());
-    } catch(e) {setError(e instanceof Error ? translateApiText(e.message) : t('無法連線到中央服務', 'Unable to connect to the central API'));}
+    } catch(e) {
+      if (e instanceof ApiError && e.webAuthRequired) return;
+      setError(e instanceof Error ? translateApiText(e.message) : t('無法連線到中央服務', 'Unable to connect to the central API'));
+    }
     finally {refreshing.current = false;}
   },[formatNowClock, t, translateApiText]);
-  useEffect(() => {void refresh(); const id=setInterval(() => void refresh(),2000); return () => clearInterval(id);},[refresh]);
   useEffect(() => {
-    if(!selected) {setDetail(null); setExplanation(null); return;}
+    if(!isAuthed) return;
+    void refresh();
+    const id=setInterval(() => void refresh(),2000);
+    return () => clearInterval(id);
+  },[isAuthed, refresh]);
+  useEffect(() => {
+    if(!selected || !isAuthed) {setDetail(null); setExplanation(null); return;}
     let current=true;
     setDetail(null); setExplanation(null);
     const load=async () => {
       try {
         const [result,why]=await Promise.all([api<Job>(`/jobs/${selected}`),api<Explanation>(`/jobs/${selected}/explain`)]);
         if(current) {setDetail(result);setExplanation(why);}
-      } catch(e) {if(current) setActionError(e instanceof Error ? translateApiText(e.message) : t('讀取失敗', 'Failed to load job details'));}
+      } catch(e) {
+        if (e instanceof ApiError && e.webAuthRequired) return;
+        if(current) setActionError(e instanceof Error ? translateApiText(e.message) : t('讀取失敗', 'Failed to load job details'));
+      }
     };
     void load();const id=setInterval(() => void load(),2000);
     return () => {current=false;clearInterval(id);};
-  },[selected, t, translateApiText]);
+  },[selected, isAuthed, t, translateApiText]);
   async function action(path:string,method='POST',body?:unknown) {
     setBusy(true);setActionError('');
     try {
       const result=await api<Job>(path,method,body);await refresh();
       if(path.endsWith('/retry')) setSelected(result.id);
       else if(selected && path.startsWith(`/jobs/${selected}/`)) setDetail(await api<Job>(`/jobs/${selected}`));
-    } catch(e) {setActionError(e instanceof Error ? translateApiText(e.message) : t('操作失敗', 'Action failed'));}
+    } catch(e) {
+      if (e instanceof ApiError && e.webAuthRequired) return;
+      setActionError(e instanceof Error ? translateApiText(e.message) : t('操作失敗', 'Action failed'));
+    }
     finally {setBusy(false);}
+  }
+  async function handleSignOut() {
+    if (signingOut) return;
+    setSigningOut(true);
+    try {
+      const next = await logoutWebAuth();
+      setData(null);
+      setSelected(null);
+      setError('');
+      setActionError('');
+      setWebAuth(next);
+    } catch {
+      setData(null);
+      setSelected(null);
+      setWebAuth({ enabled: true, authenticated: false, username: null });
+    } finally {
+      setSigningOut(false);
+    }
   }
   const currentPage=pages.find(p => p.id===page)!;
   const counts=data?.overview.jobs || {};
@@ -135,6 +203,7 @@ function App() {
         if (operation === 'load') recordModelUsage(node.id, model, createdJob.id);
         await refresh();
       } catch (e) {
+        if (e instanceof ApiError && e.webAuthRequired) return;
         if (e instanceof ApiError && e.authRequired) {
           setUnlockTarget({node, pendingAction: {label, run: runAction}});
           return;
@@ -162,6 +231,33 @@ function App() {
   const connectedNodes = (data?.nodes || []).filter(n => n.status !== 'offline').length;
   const maintenanceNodes = (data?.nodes || []).filter(n => n.maintenance && n.status !== 'offline').length;
   const comfyRunningCount = (data?.nodes || []).reduce((sum, n) => sum + (n.metrics.comfyui?.running?.length || 0), 0);
+
+  if (webAuth === null) {
+    return (
+      <div
+        className="gcc"
+        data-locale={locale}
+        style={{ minHeight: '100dvh', display: 'grid', placeItems: 'center' }}
+        aria-label={t('正在載入控制台', 'Loading console')}
+      >
+        <CircleNotch size={26} className="gcc-spin" style={{ color: 'var(--color-accent)' }} />
+      </div>
+    );
+  }
+
+  if (webAuth.enabled && !webAuth.authenticated) {
+    return (
+      <WebAuthGate
+        initialUsername={webAuth.username || 'admin'}
+        onAuthenticated={status => {
+          setError('');
+          setActionError('');
+          setWebAuth(status);
+        }}
+      />
+    );
+  }
+
   return <ModelDragProvider jobs={data?.jobs || []} busy={busy} onModelAction={triggerModelAction}><div className="gcc gcc-shell" data-locale={locale}>
     <a className="gcc-skip" href="#main-content">{t('跳至主要內容', 'Skip to main content')}</a>
     <aside className="gcc-sidebar">
@@ -202,6 +298,19 @@ function App() {
           <span className={`gcc-live${error ? ' is-offline' : ''}`}><span aria-hidden="true" />{error ? t('連線中斷', 'Offline') : data ? t('即時同步', 'Live') : t('連線中', 'Syncing')}</span>
           <button className="gcc-icon-button" aria-label={t('重新整理資料', 'Refresh data')} title={t('重新整理', 'Refresh')} disabled={manualRefresh} onClick={async () => {setManualRefresh(true);await refresh();setManualRefresh(false);}}><ArrowClockwise size={18} className={manualRefresh ? 'gcc-spin' : ''} /></button>
           <a className="gcc-doc-link" href="/docs" target="_blank" rel="noreferrer"><BookOpen size={17} /><span>{t('API 文件', 'API Docs')}</span></a>
+          {webAuth.enabled && webAuth.authenticated && (
+            <button
+              type="button"
+              className="gcc-button gcc-button--quiet gcc-btn-sm"
+              disabled={signingOut}
+              title={webAuth.username ? t(`登出 (${webAuth.username})`, `Sign out (${webAuth.username})`) : t('登出', 'Sign out')}
+              aria-label={t('登出控制台', 'Sign out of console')}
+              onClick={() => void handleSignOut()}
+            >
+              {signingOut ? <CircleNotch size={15} className="gcc-spin" /> : <SignOut size={15} />}
+              <span>{t('登出', 'Sign out')}</span>
+            </button>
+          )}
         </div>
       </header>
       <main id="main-content" className="gcc-content" tabIndex={-1}>

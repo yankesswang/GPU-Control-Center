@@ -1,0 +1,50 @@
+name: Feature Request
+description: Propose a new scheduler policy, runtime integration, MCP tool, API capability, or UI improvement.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        We love hearing about real multi-app and multi-agent local GPU workflows! Tell us what problem you are trying to solve.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or workflow
+      description: Describe the friction or limitation you hit today (e.g., multiple apps contending for the same GPU, missing telemetry, client compatibility).
+      placeholder: "e.g., I run both an interactive coding assistant and overnight batch jobs on a dual-GPU rig and want..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: How should this work from the user, API, MCP, or scheduler perspective?
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Dynamic Scheduler & Fair-Share Policies
+        - Runtime Support (Ollama / LM Studio / ComfyUI / New Runtime)
+        - OpenAI / Native External API
+        - MCP Tools / Resources / Prompts
+        - Web Console UX & Visualization
+        - Observability (Prometheus / Energy / Hardware History)
+        - Security & Authentication
+        - Deployment & Packaging
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered or additional context
+      description: Any workarounds you currently use, or references to similar tools / standards.
+    validations:
+      required: false

@@ -32,6 +32,10 @@ services:
       EXTERNAL_API_KEY: ${EXTERNAL_API_KEY:-}
       EXTERNAL_API_REQUIRE_AUTH: ${EXTERNAL_API_REQUIRE_AUTH:-false}
       EXTERNAL_API_DEFAULT_ROLE: ${EXTERNAL_API_DEFAULT_ROLE:-admin}
+      WEB_AUTH_USERNAME: ${WEB_AUTH_USERNAME:-admin}
+      WEB_AUTH_PASSWORD: ${WEB_AUTH_PASSWORD:-}
+      WEB_AUTH_TTL_SECONDS: ${WEB_AUTH_TTL_SECONDS:-43200}
+      METRICS_API_KEY: ${METRICS_API_KEY:-}
       GCC_ARTIFACTS_DIR: /app/data/artifacts
     command: [sh, -c, "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"]
     ports:

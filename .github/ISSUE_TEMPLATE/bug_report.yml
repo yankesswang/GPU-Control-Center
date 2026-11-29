@@ -1,0 +1,71 @@
+name: Bug Report
+description: Report a bug, scheduling glitch, runtime error, or UI issue in GPU Control Center.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug! Please include enough detail to reproduce the issue.
+        **Do not paste `.env` secrets, API tokens, or passwords below.**
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear and concise description of the bug and what you expected to happen instead.
+      placeholder: "e.g., Submitting a ComfyUI txt2img job via /v1/images/generations stays queued even though the host slot is idle."
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Exact commands, API payloads, or Web Console clicks to reproduce the issue.
+      placeholder: |
+        1. Start the stack with `./scripts/start.sh`
+        2. Send request to `POST /v1/chat/completions` with ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected component
+      options:
+        - Central API / Scheduler
+        - OpenAI / Native External API (/v1, /api/v1)
+        - MCP Server / mcp-package (uvx)
+        - Native Host Agent / Remote LAN Discovery
+        - Runtime Integration (Ollama / LM Studio / ComfyUI)
+        - Web Console (Frontend)
+        - Energy Accounting / Hardware History / Prometheus Metrics
+        - Docker / Deployment / Scripts
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, GPU model(s), Docker version, and runtime versions (Ollama / LM Studio / ComfyUI).
+      placeholder: |
+        - OS: Ubuntu 24.04
+        - GPU(s): 1x RTX 4090 (24GB)
+        - Docker / Compose: Docker 27.x / Compose v2.x
+        - Runtimes: Ollama 0.x, LM Studio 0.3.x, ComfyUI ...
+        - Commit SHA / Image Tag:
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs or screenshots
+      description: Paste sanitized output from `make logs` or `journalctl --user -u gpu-control-center-agent.service -n 100`.
+      render: shell
+    validations:
+      required: false

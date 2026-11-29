@@ -391,14 +391,26 @@ export function comfyRoleLabel(role: string): string {
   }
 }
 export interface Overview {jobs: Record<string, number>; total: number; online_nodes: number}
+export interface WebAuthStatus {
+  enabled: boolean;
+  authenticated: boolean;
+  username: string | null;
+}
+
+export const WEB_AUTH_REQUIRED_EVENT = 'gcc:web-auth-required';
+
 export class ApiError extends Error {
   status: number;
   authRequired: boolean;
-  constructor(message: string, status: number, authRequired = false) {
+  webAuthRequired: boolean;
+  code?: string;
+  constructor(message: string, status: number, authRequired = false, webAuthRequired = false, code?: string) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.authRequired = authRequired;
+    this.webAuthRequired = webAuthRequired;
+    this.code = code;
   }
 }
 export async function api<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
@@ -410,12 +422,40 @@ export async function api<T>(path: string, method = 'GET', body?: unknown): Prom
     signal: AbortSignal.timeout(12000),
   });
   if (!response.ok) {
-    const error = await response.json().catch(() => ({}));
-    const message = typeof error.detail === 'string' ? error.detail : `Request failed (${response.status})`;
+    const error = await response.json().catch(() => ({} as Record<string, unknown>));
+    const detail = error && typeof error === 'object' ? (error as Record<string, unknown>).detail : undefined;
+    const topCode = error && typeof error === 'object' ? (error as Record<string, unknown>).code : undefined;
+    const detailCode = detail && typeof detail === 'object' ? (detail as Record<string, unknown>).code : undefined;
+    const code = typeof topCode === 'string' ? topCode : (typeof detailCode === 'string' ? detailCode : undefined);
+    const detailMessage = typeof detail === 'string'
+      ? detail
+      : (detail && typeof detail === 'object' && typeof (detail as Record<string, unknown>).message === 'string'
+        ? String((detail as Record<string, unknown>).message)
+        : undefined);
+    const message = detailMessage || `Request failed (${response.status})`;
     const authRequired = response.status === 403 && response.headers.get('X-Host-Auth-Required') === 'true';
-    throw new ApiError(message, response.status, authRequired);
+    const webAuthRequired = response.status === 401 && (
+      response.headers.get('X-GCC-Web-Auth-Required') === '1'
+      || code === 'web_auth_required'
+    );
+    if (webAuthRequired && typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent(WEB_AUTH_REQUIRED_EVENT));
+    }
+    throw new ApiError(message, response.status, authRequired, webAuthRequired, code);
   }
   return response.json();
+}
+
+export function fetchWebAuthStatus(): Promise<WebAuthStatus> {
+  return api<WebAuthStatus>('/auth/status');
+}
+
+export function loginWebAuth(username: string, password: string): Promise<WebAuthStatus> {
+  return api<WebAuthStatus>('/auth/login', 'POST', { username, password });
+}
+
+export function logoutWebAuth(): Promise<WebAuthStatus> {
+  return api<WebAuthStatus>('/auth/logout', 'POST');
 }
 
 export interface ExplanationCandidate {

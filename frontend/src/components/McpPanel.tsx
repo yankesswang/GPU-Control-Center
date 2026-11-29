@@ -159,21 +159,21 @@ export function McpPanel() {
           `    base_url="${cleanApiBase}${openaiPath}",\n` +
           `    api_key="${sdkKeyValue}",\n` +
           `)\n\n` +
-          `# 1. 文字對話（含 Digital KOL 人設、即時 SLA；改 stream=True 即啟用串流）\n` +
+          `${isZh ? '# 1. 文字對話（即時 SLA；改 stream=True 即啟用串流）' : '# 1. Text chat (realtime SLA; set stream=True for SSE streaming)'}\n` +
           `chat = client.chat.completions.create(\n` +
           `    model="auto",\n` +
           `    messages=[\n` +
-          `        {"role": "system", "content": "你是品牌 Digital KOL，請用自然活潑的繁體中文回覆粉絲。"},\n` +
-          `        {"role": "user", "content": "幫我寫一段 80 字的新品開箱短影音開場白。"},\n` +
+          `        {"role": "system", "content": "${isZh ? '你是精簡實用的 AI 技術助手，請以繁體中文回覆。' : 'You are a concise, helpful engineering assistant.'}"},\n` +
+          `        {"role": "user", "content": "${isZh ? '幫我寫一段 80 字的新產品發表開場白。' : 'Write a concise 3-sentence launch summary for our v2 release.'}"},\n` +
           `    ],\n` +
           `    # stream=True,\n` +
           `    extra_headers={"X-GCC-SLA": "realtime"},\n` +
           `)\n` +
           `print(chat.choices[0].message.content)\n\n` +
-          `# 2. ComfyUI 生圖（走同一個中央排程佇列）\n` +
+          `${isZh ? '# 2. ComfyUI 生圖（走同一個中央排程佇列）' : '# 2. ComfyUI image generation (routed through the same central queue)'}\n` +
           `img = client.images.generate(\n` +
           `    model="comfyui:auto",\n` +
-          `    prompt="virtual KOL portrait in neon Tokyo studio, editorial lighting, 8k",\n` +
+          `    prompt="studio product photo of a minimalist mechanical keyboard on dark slate, editorial lighting, 8k",\n` +
           `    size="1024x1024",\n` +
           `    response_format="url",\n` +
           `)\n` +
@@ -186,23 +186,23 @@ export function McpPanel() {
           `  baseURL: "${cleanApiBase}${openaiPath}",\n` +
           `  apiKey: "${sdkKeyValue}",\n` +
           `});\n\n` +
-          `// 1. 文字對話（改 stream: true 即啟用 SSE 串流）\n` +
+          `${isZh ? '// 1. 文字對話（改 stream: true 即啟用 SSE 串流）' : '// 1. Text chat (set stream: true for SSE streaming)'}\n` +
           `const chat = await client.chat.completions.create(\n` +
           `  {\n` +
           `    model: "auto",\n` +
           `    messages: [\n` +
-          `      { role: "system", content: "你是品牌 Digital KOL，語氣親切有創意。" },\n` +
-          `      { role: "user", content: "寫三句 IG 限動互動問句。" },\n` +
+          `      { role: "system", content: "${isZh ? '你是親切專業的客服與內容助手。' : 'You are a friendly support and content assistant.'}" },\n` +
+          `      { role: "user", content: "${isZh ? '寫三句給新使用者的引導互動問句。' : 'Write three welcoming onboarding questions for new users.'}" },\n` +
           `    ],\n` +
           `    // stream: true,\n` +
           `  },\n` +
           `  { headers: { "X-GCC-SLA": "realtime" } },\n` +
           `);\n` +
           `console.log(chat.choices[0].message.content);\n\n` +
-          `// 2. ComfyUI 生圖\n` +
+          `${isZh ? '// 2. ComfyUI 生圖' : '// 2. ComfyUI image generation'}\n` +
           `const img = await client.images.generate({\n` +
           `  model: "comfyui:auto",\n` +
-          `  prompt: "virtual KOL lifestyle photo in sunlit cafe, cinematic depth of field",\n` +
+          `  prompt: "minimalist architectural workspace in sunlit loft, cinematic depth of field",\n` +
           `  size: "1024x1024",\n` +
           `  response_format: "url",\n` +
           `});\n` +
@@ -215,8 +215,8 @@ export function McpPanel() {
           `  -d '{\n` +
           `    "model": "auto",\n` +
           `    "messages": [\n` +
-          `      {"role": "system", "content": "你是 Digital KOL 社群營運助手。"},\n` +
-          `      {"role": "user", "content": "為今天的新款耳機貼文產生 3 個吸引人的標題。"}\n` +
+          `      {"role": "system", "content": "${isZh ? '你是產品內容與客服助手。' : 'You are a helpful product & support assistant.'}"},\n` +
+          `      {"role": "user", "content": "${isZh ? '為今天的版本更新公告產生 3 個精簡標題。' : 'Generate 3 concise headlines for the latest release notes.'}"}\n` +
           `    ],\n` +
           `    "sla_class": "realtime",\n` +
           `    "max_tokens": 512,\n` +
@@ -225,45 +225,45 @@ export function McpPanel() {
         );
       case 'rest-image':
         return (
-          `# 模式 A：快速文生圖（自動挑選 ComfyUI 模型）\n` +
+          `${isZh ? '# 模式 A：快速文生圖（自動挑選 ComfyUI 模型）' : '# Mode A: Quick text-to-image (auto-selects an available ComfyUI model)'}\n` +
           `curl -sS -X POST "${cleanApiBase}${restPath}/images/generate"${authCurlFlag} \\\n` +
           `  -H "Content-Type: application/json" \\\n` +
           `  -d '{\n` +
           `    "model": "comfyui:auto",\n` +
-          `    "prompt": "editorial portrait of virtual influencer holding coffee, warm bokeh",\n` +
+          `    "prompt": "editorial still life of espresso cup and notebook on warm oak desk, soft bokeh",\n` +
           `    "negative_prompt": "blurry, watermark, lowres",\n` +
           `    "width": 1024, "height": 1024,\n` +
           `    "wait": true\n` +
           `  }'\n\n` +
-          `# 模式 B：自訂 ComfyUI API Workflow + 節點覆寫 + Webhook 非同步通知\n` +
+          `${isZh ? '# 模式 B：自訂 ComfyUI API Workflow + 節點覆寫 + Webhook 非同步通知' : '# Mode B: Custom ComfyUI API workflow + node overrides + async webhook'}\n` +
           `curl -sS -X POST "${cleanApiBase}${restPath}/images/generate"${authCurlFlag} \\\n` +
           `  -H "Content-Type: application/json" \\\n` +
           `  -d '{\n` +
           `    "model": "comfyui:auto",\n` +
           `    "workflow": { "6": { "class_type": "CLIPTextEncode", "inputs": { "text": "" } } },\n` +
-          `    "overrides": { "6.inputs.text": "cyberpunk KOL studio key visual" },\n` +
-          `    "webhook_url": "https://your-kol-backend.example/hooks/gcc",\n` +
+          `    "overrides": { "6.inputs.text": "futuristic data center visualization, emerald neon lighting" },\n` +
+          `    "webhook_url": "https://your-app.example/hooks/gcc",\n` +
           `    "wait": false\n` +
           `  }'`
         );
       case 'rest-stream':
         return (
-          `# 1. 非同步提交任務（帶 Idempotency-Key 防止重試重複入列）\n` +
+          `${isZh ? '# 1. 非同步提交任務（帶 Idempotency-Key 防止重試重複入列）' : '# 1. Submit async job (with Idempotency-Key to safely deduplicate retries)'}\n` +
           `JOB_ID=$(curl -sS -X POST "${cleanApiBase}${restPath}/jobs"${authCurlFlag} \\\n` +
           `  -H "Content-Type: application/json" \\\n` +
-          `  -H "Idempotency-Key: kol-post-20261128-001" \\\n` +
+          `  -H "Idempotency-Key: content-job-20261128-001" \\\n` +
           `  -d '{\n` +
           `    "model": "comfyui:auto",\n` +
           `    "task_type": "image_generate",\n` +
-          `    "prompt": "virtual KOL livestream studio background, soft neon",\n` +
+          `    "prompt": "isometric 3d illustration of a GPU cluster rack, clean studio lighting",\n` +
           `    "width": 1024, "height": 1024,\n` +
           `    "sla_class": "interactive"\n` +
           `  }' | python3 -c "import sys,json; print(json.load(sys.stdin)['id'])")\n\n` +
-          `# 2. 訂閱 SSE 即時進度與終止事件\n` +
+          `${isZh ? '# 2. 訂閱 SSE 即時進度與終止事件' : '# 2. Subscribe to real-time SSE progress and completion events'}\n` +
           `curl -N "${cleanApiBase}${restPath}/jobs/\${JOB_ID}/stream"${authCurlFlag}`
         );
     }
-  }, [apiPreset, cleanApiBase, openaiPath, restPath, sdkKeyValue, apiSnippetToken]);
+  }, [apiPreset, cleanApiBase, openaiPath, restPath, sdkKeyValue, apiSnippetToken, isZh]);
 
   const apiSnippetLabel = useMemo(() => {
     switch (apiPreset) {
@@ -482,7 +482,7 @@ export function McpPanel() {
                 onClick={() => setProtocolTab('api')}
               >
                 <Globe size={14} />
-                {t('REST / OpenAI API（系統串接，如 Digital KOL）', 'REST / OpenAI API (Digital KOL, Apps)')}
+                {t('REST / OpenAI API（應用程式與服務串接）', 'REST / OpenAI API (Apps & Services)')}
               </button>
               <button
                 type="button"
@@ -926,8 +926,8 @@ function IssueTokenDialog({
           <h2 id="issue-mcp-token-title">{t('建立外部系統 / Agent 憑證', 'Create External App / Agent Credential')}</h2>
           <p className="gcc-create-description">
             {t(
-              '為 Digital KOL 等外部應用系統或 AI Agent 建立專屬金鑰。原始 Token 僅在建立完成當下顯示一次。',
-              'Create a scoped credential for an external app (e.g. Digital KOL) or AI Agent. The raw token is only displayed once.',
+              '為外部應用服務（如 Content Pipeline、Support Bot）或 AI Agent 建立專屬金鑰。原始 Token 僅在建立完成當下顯示一次。',
+              'Create a scoped credential for an external app (e.g. Content Pipeline, Support Bot) or AI Agent. The raw token is only displayed once.',
             )}
           </p>
           <label className="gcc-field">
@@ -935,7 +935,7 @@ function IssueTokenDialog({
             <input
               value={name}
               onChange={e => setName(e.target.value)}
-              placeholder={t('例如：Digital KOL、Research Agent、團隊 Cursor', 'e.g. Digital KOL, Research Agent, Team Cursor')}
+              placeholder={t('例如：My App、Content Pipeline、Research Agent、團隊 Cursor', 'e.g. My App, Content Pipeline, Research Agent, Team Cursor')}
               maxLength={100}
               required
               autoFocus
@@ -946,7 +946,7 @@ function IssueTokenDialog({
             <span>{t('允許協定範圍', 'Allowed Protocol Scope')}</span>
             <select value={scopePreset} onChange={e => setScopePreset(e.target.value as ScopePreset)} disabled={submitting}>
               <option value="both">{t('MCP + API（全協定，推薦）', 'MCP + API (All Protocols, Recommended)')}</option>
-              <option value="api">{t('僅外部 API（Digital KOL 等系統）', 'External API Only (Digital KOL & Backends)')}</option>
+              <option value="api">{t('僅外部 API（應用程式與後端服務）', 'External API Only (Apps & Backends)')}</option>
               <option value="mcp">{t('僅 MCP（AI Agent）', 'MCP Only (AI Agents)')}</option>
             </select>
             <span className="gcc-field-help">
@@ -963,7 +963,7 @@ function IssueTokenDialog({
               <input
                 value={sourceTag}
                 onChange={e => setSourceTag(e.target.value)}
-                placeholder={scopePreset === 'api' ? 'api:digital-kol' : 'mcp:research-agent'}
+                placeholder={scopePreset === 'api' ? 'api:content-pipeline' : 'mcp:research-agent'}
                 maxLength={80}
                 disabled={submitting}
               />

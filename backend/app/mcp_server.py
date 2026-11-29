@@ -150,9 +150,13 @@ async def request(
     headers: dict[str, str] | None = None,
     timeout: float = 15.0,
 ) -> Any:
+    req_headers = dict(headers or {})
+    agent_token = _agent_token()
+    if agent_token and 'X-Agent-Token' not in req_headers:
+        req_headers['X-Agent-Token'] = agent_token
     async with httpx.AsyncClient(base_url=_api_url(), timeout=timeout) as client:
         try:
-            response = await client.request(method, '/api' + path, json=body, params=params, headers=headers)
+            response = await client.request(method, '/api' + path, json=body, params=params, headers=req_headers or None)
         except httpx.RequestError as exc:
             raise ValueError('Central API is unavailable; no new execution was confirmed.') from exc
         if response.is_error:

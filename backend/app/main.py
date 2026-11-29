@@ -53,7 +53,9 @@ from .host_auth import (
     validate_new_password,
     verify_password,
 )
+from .metrics import PROMETHEUS_CONTENT_TYPE, render_prometheus_metrics, verify_metrics_access
 from .remote_connections import supervise_remote_connections
+from . import web_auth
 from sqlalchemy.exc import IntegrityError
 
 ACTIVE = ('running', 'cancelling', 'unknown')
@@ -132,6 +134,7 @@ async def lifespan(app):
 
 
 app = FastAPI(title='GPU Control Center', version='0.1.0', lifespan=lifespan)
+app.add_middleware(web_auth.WebAuthMiddleware)
 
 
 def agent_auth(x_agent_token: str = Header(default='')):
@@ -441,11 +444,53 @@ class AgentArtifactUpload(BaseModel):
     data_base64: str = Field(min_length=1)
 
 
+class WebAuthLoginInput(BaseModel):
+    username: str = Field(default='', max_length=128)
+    password: str = Field(default='', max_length=256)
+
+
 @app.get('/health')
 def health():
     with Session() as db:
         db.execute(text('SELECT 1'))
     return {'status': 'ok', 'database': 'ok'}
+
+
+@app.get('/metrics')
+def prometheus_metrics(request: Request):
+    verify_metrics_access(request)
+    with Session() as db:
+        body = render_prometheus_metrics(db)
+    return Response(content=body, media_type=PROMETHEUS_CONTENT_TYPE)
+
+
+@app.get('/api/auth/status')
+def web_auth_status(request: Request):
+    if not web_auth.is_enabled():
+        return {'enabled': False, 'authenticated': True, 'username': None}
+    username = web_auth.get_authenticated_username(request)
+    return {'enabled': True, 'authenticated': username is not None, 'username': username}
+
+
+@app.post('/api/auth/login')
+def web_auth_login(body: WebAuthLoginInput, request: Request, response: Response):
+    if not web_auth.is_enabled():
+        return {'enabled': False, 'authenticated': True, 'username': None}
+    web_auth.check_rate_limit(request)
+    if not web_auth.verify_credentials(body.username, body.password):
+        web_auth.record_auth_failure(request)
+        raise HTTPException(401, 'Invalid username or password.')
+    web_auth.clear_auth_failures(request)
+    expected_username = web_auth.configured_username()
+    web_auth.issue_session(request, response, expected_username)
+    return {'enabled': True, 'authenticated': True, 'username': expected_username}
+
+
+@app.post('/api/auth/logout')
+def web_auth_logout(request: Request, response: Response):
+    web_auth.clear_session(request, response)
+    enabled = web_auth.is_enabled()
+    return {'enabled': enabled, 'authenticated': not enabled, 'username': None}
 
 
 @app.get('/api/models')

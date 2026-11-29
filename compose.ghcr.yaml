@@ -1,0 +1,105 @@
+name: gpu-control-center
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-inference}
+      POSTGRES_USER: ${POSTGRES_USER:-inference}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run ./scripts/start.sh or ./scripts/demo.sh first}
+    ports:
+      - "127.0.0.1:${DB_PORT:-5440}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD-SHELL, 'pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"']
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+  api:
+    image: ghcr.io/${GCC_IMAGE_OWNER:-yankesswang}/gpu-control-center-backend:${GCC_IMAGE_TAG:-latest}
+    environment:
+      DB_HOST: db
+      DB_NAME: ${POSTGRES_DB:-inference}
+      DB_USER: ${POSTGRES_USER:-inference}
+      DB_PASSWORD: ${POSTGRES_PASSWORD:?Run ./scripts/start.sh or ./scripts/demo.sh first}
+      AGENT_TOKEN: ${AGENT_TOKEN:?Run ./scripts/start.sh or ./scripts/demo.sh first}
+      ENABLE_DEMO: ${ENABLE_DEMO:-false}
+      MCP_PORT: ${MCP_PORT:-8090}
+      MCP_API_KEY: ${MCP_API_KEY:-}
+      MCP_REQUIRE_AUTH: ${MCP_REQUIRE_AUTH:-false}
+      MCP_DEFAULT_ROLE: ${MCP_DEFAULT_ROLE:-admin}
+      EXTERNAL_API_KEY: ${EXTERNAL_API_KEY:-}
+      EXTERNAL_API_REQUIRE_AUTH: ${EXTERNAL_API_REQUIRE_AUTH:-false}
+      EXTERNAL_API_DEFAULT_ROLE: ${EXTERNAL_API_DEFAULT_ROLE:-admin}
+      WEB_AUTH_USERNAME: ${WEB_AUTH_USERNAME:-admin}
+      WEB_AUTH_PASSWORD: ${WEB_AUTH_PASSWORD:-}
+      WEB_AUTH_TTL_SECONDS: ${WEB_AUTH_TTL_SECONDS:-43200}
+      METRICS_API_KEY: ${METRICS_API_KEY:-}
+      GCC_ARTIFACTS_DIR: /app/data/artifacts
+    command: [sh, -c, "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"]
+    ports:
+      - "${API_BIND_HOST:-127.0.0.1}:${API_PORT:-8088}:8000"
+    volumes:
+      - artifacts_data:/app/data/artifacts
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+  demo-agent:
+    profiles: [demo]
+    image: ghcr.io/${GCC_IMAGE_OWNER:-yankesswang}/gpu-control-center-backend:${GCC_IMAGE_TAG:-latest}
+    environment:
+      API_URL: http://api:8000
+      AGENT_TOKEN: ${AGENT_TOKEN:?Run ./scripts/start.sh or ./scripts/demo.sh first}
+      NODE_ID: demo-worker-01
+    command: [python, -m, app.agent, --mode, demo]
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+  web:
+    image: ghcr.io/${GCC_IMAGE_OWNER:-yankesswang}/gpu-control-center-web:${GCC_IMAGE_TAG:-latest}
+    ports:
+      - "127.0.0.1:${WEB_PORT:-5180}:80"
+    depends_on:
+      api:
+        condition: service_healthy
+      mcp:
+        condition: service_started
+    healthcheck:
+      test: [CMD, wget, -q, --spider, http://127.0.0.1/]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+  mcp:
+    image: ghcr.io/${GCC_IMAGE_OWNER:-yankesswang}/gpu-control-center-backend:${GCC_IMAGE_TAG:-latest}
+    environment:
+      API_URL: http://api:8000
+      AGENT_TOKEN: ${AGENT_TOKEN:?Run ./scripts/start.sh or ./scripts/demo.sh first}
+      MCP_API_KEY: ${MCP_API_KEY:-}
+      MCP_REQUIRE_AUTH: ${MCP_REQUIRE_AUTH:-false}
+      MCP_DEFAULT_ROLE: ${MCP_DEFAULT_ROLE:-admin}
+      MCP_ALLOWED_HOSTS: ${MCP_ALLOWED_HOSTS:-}
+      MCP_ALLOWED_ORIGINS: ${MCP_ALLOWED_ORIGINS:-}
+    command: [python, -m, app.mcp_server]
+    ports:
+      - "${MCP_BIND_HOST:-127.0.0.1}:${MCP_PORT:-8090}:8001"
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health')"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+volumes:
+  postgres_data:
+  artifacts_data:

@@ -5,14 +5,30 @@ export type Locale = 'zh-TW' | 'en';
 const STORAGE_KEY = 'gcc.locale';
 
 function readInitialLocale(): Locale {
-  if (typeof window === 'undefined') return 'zh-TW';
+  if (typeof window === 'undefined') return 'en';
   try {
     const saved = window.localStorage.getItem(STORAGE_KEY);
     if (saved === 'en' || saved === 'zh-TW') return saved;
   } catch {
     // Ignore storage access errors.
   }
-  return 'zh-TW';
+  try {
+    const nav = window.navigator;
+    const candidates: string[] = [];
+    if (Array.isArray(nav?.languages) && nav.languages.length > 0) {
+      candidates.push(...nav.languages);
+    }
+    if (typeof nav?.language === 'string' && nav.language) {
+      candidates.push(nav.language);
+    }
+    const primary = candidates.find(lang => typeof lang === 'string' && lang.trim().length > 0);
+    if (primary && primary.trim().toLowerCase().startsWith('zh')) {
+      return 'zh-TW';
+    }
+  } catch {
+    // Ignore navigator access errors.
+  }
+  return 'en';
 }
 
 export interface I18nContextValue {
