@@ -1,14 +1,15 @@
 import {useMemo, useState} from 'react';
 import {
-  CheckSquare, CircleNotch, DotsSixVertical, DownloadSimple, Eject, Eye, EyeSlash, Info, LockSimple, MagnifyingGlass, Stack, WarningCircle, X,
+  CheckSquare, CircleNotch, Database, DotsSixVertical, DownloadSimple, Eject, Eye, EyeSlash, FunnelSimple, LockSimple, MagnifyingGlass, SlidersHorizontal, Star, WarningCircle, X,
 } from '@phosphor-icons/react';
-import { modelDisplayName, type ConfiguredPlacement, type Job, type LoadedModel, type Node } from '../api';
+import { estimateModelVram, modelDisplayName, useFavoriteModels, useModelMemory, type ComfyLoadOptions, type ConfiguredPlacement, type Job, type LmStudioLoadConfig, type LoadedModel, type Node } from '../api';
 import { useI18n } from '../i18n';
 import { EditableModelName } from './ui';
 import { buildLmStudioDragPayload, useModelDrag } from './modelDrag';
+import { formatLoadConfigSummary, LmStudioLoadDialog } from './LmStudioLoadDialog';
 
 export type RuntimeHandler = (node:Node, runtime:'lmstudio'|'ollama')=>void;
-export type ModelActionHandler = (node:Node, model:string, action:'load'|'unload', gpuIndices?:number[]|null, replace?:boolean)=>void;
+export type ModelActionHandler = (node:Node, model:string, action:'load'|'unload', gpuIndices?:number[]|null, replace?:boolean, loadConfig?:LmStudioLoadConfig|null, comfyOpts?:ComfyLoadOptions|null)=>void;
 export type ModelRenameHandler = (node:Node, model:string, alias:string)=>void;
 export type ModelHiddenHandler = (node:Node, hide:string[], unhide:string[])=>void;
 
@@ -42,9 +43,11 @@ interface CatalogEntry {
   installed: boolean;
   hidden: boolean;
   modelType?: string;
+  sizeBytes?: number | null;
+  maxContextLength?: number | null;
 }
 
-export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onHiddenChange,onUnlockHost,compact=false}:{node:Node;jobs:Job[];busy:boolean;onAction:ModelActionHandler;onPreference:RuntimeHandler;onRename:ModelRenameHandler;onHiddenChange:ModelHiddenHandler;onUnlockHost?:(node:Node)=>void;compact?:boolean}) {
+export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onHiddenChange,onUnlockHost,compact=false,providerOverride,hideRuntimeSwitch=false}:{node:Node;jobs:Job[];busy:boolean;onAction:ModelActionHandler;onPreference:RuntimeHandler;onRename:ModelRenameHandler;onHiddenChange:ModelHiddenHandler;onUnlockHost?:(node:Node)=>void;compact?:boolean;providerOverride?:'lmstudio'|'ollama';hideRuntimeSwitch?:boolean}) {
   const { t, translateApiText } = useI18n();
   const [selection,setSelection]=useState('');
   const [search,setSearch]=useState('');
@@ -52,8 +55,13 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
   const [typeFilter,setTypeFilter]=useState<string>('all');
   const [dismissedErrorId,setDismissedErrorId]=useState<string|null>(null);
   const [batchMode,setBatchMode]=useState(false);
+  const [showFilters,setShowFilters]=useState(false);
+  const [onlyFavorites,setOnlyFavorites]=useState(false);
   const [checkedIds,setCheckedIds]=useState<string[]>([]);
+  const [configTarget,setConfigTarget]=useState<CatalogEntry|null>(null);
   const { dragItem, startDrag, endDrag } = useModelDrag();
+  const { isFavorite, toggleFavorite } = useFavoriteModels();
+  const { getRecordedVramMb, getUsageCount, getLastUsedAt } = useModelMemory();
 
   const formatConfigured = (cfg?:ConfiguredPlacement|null): string => {
     if (!cfg) return t('未取得', 'Unavailable');
@@ -73,7 +81,7 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
     return t('等待觀測', 'Pending observation');
   };
 
-  const provider=node.default_runtime || 'lmstudio';
+  const provider=providerOverride || node.default_runtime || 'lmstudio';
   const runtime=node.metrics[provider];
   const isDirectLlama = provider==='lmstudio' && runtime?.backend==='direct_llama';
   const isDiskOnly = provider==='lmstudio' && runtime?.backend==='disk_only';
@@ -81,18 +89,24 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
   const known=runtime?.loaded_models_status==='online' && Array.isArray(runtime.loaded_models);
   const residents=runtime?.loaded_models || [];
   const gpus=(node.metrics.gpus || []).filter((g): g is typeof g & {index:number} => typeof g.index==='number');
-  const canPickGpu=provider==='lmstudio' && gpus.length>0 && runtime?.gpu_placement_supported!==false;
+  const canPickGpu=provider==='lmstudio' && gpus.length>1 && runtime?.gpu_placement_supported!==false;
+  const bestFreeVramMb = useMemo(() => {
+    const frees = gpus
+      .filter(g => g.memory_total_mb != null && g.memory_used_mb != null && g.memory_total_mb > 0)
+      .map(g => Math.max(0, g.memory_total_mb! - g.memory_used_mb!));
+    return frees.length ? Math.max(...frees) : null;
+  }, [gpus]);
 
   const {models, allModels, availableTypes} = useMemo(() => {
     const hiddenSet = new Set(node.hidden_models || []);
     const map = new Map<string, CatalogEntry>();
     for (const m of (node.model_catalog || [])) {
       if (m.runtime !== provider) continue;
-      map.set(m.id, {id:m.id, name:m.name, displayName:modelDisplayName(node, m.id, m.name), installed:true, hidden:hiddenSet.has(m.id), modelType:m.model_type});
+      map.set(m.id, {id:m.id, name:m.name, displayName:modelDisplayName(node, m.id, m.name), installed:true, hidden:hiddenSet.has(m.id), modelType:m.model_type, sizeBytes:m.size_bytes ?? null, maxContextLength:m.max_context_length ?? null});
     }
     for (const m of residents) {
       const id = `${provider}:${m.name}`;
-      if (!map.has(id)) map.set(id, {id, name:m.name, displayName:modelDisplayName(node, id, m.name), installed:false, hidden:hiddenSet.has(id)});
+      if (!map.has(id)) map.set(id, {id, name:m.name, displayName:modelDisplayName(node, id, m.name), installed:false, hidden:hiddenSet.has(id), sizeBytes:m.size_bytes ?? null});
     }
     const list = Array.from(map.values());
     const residentNames = new Set(residents.map(r=>r.name));
@@ -100,6 +114,13 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
       const aLoaded = residentNames.has(a.name) ? 0 : 1;
       const bLoaded = residentNames.has(b.name) ? 0 : 1;
       if (aLoaded !== bLoaded) return aLoaded - bLoaded;
+      const aFav = isFavorite(node.id, a.id) ? 0 : 1;
+      const bFav = isFavorite(node.id, b.id) ? 0 : 1;
+      if (aFav !== bFav) return aFav - bFav;
+      const useDiff = getUsageCount(node.id, b.id) - getUsageCount(node.id, a.id);
+      if (useDiff !== 0) return useDiff;
+      const lastDiff = getLastUsedAt(node.id, b.id).localeCompare(getLastUsedAt(node.id, a.id));
+      if (lastDiff !== 0) return lastDiff;
       return a.displayName.localeCompare(b.displayName);
     });
     const typeSet = new Set<string>();
@@ -108,7 +129,7 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
       if (label) typeSet.add(label);
     });
     return {models:map, allModels:list, availableTypes:Array.from(typeSet)};
-  }, [node, provider, residents]);
+  }, [getLastUsedAt, getUsageCount, isFavorite, node, provider, residents]);
 
   const residentMap = useMemo(() => {
     const map = new Map<string, LoadedModel>();
@@ -133,18 +154,21 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
         if (effectiveStatusFilter==='loaded' && !isLoaded) return false;
         if (effectiveStatusFilter==='unloaded' && isLoaded) return false;
       }
+      if (onlyFavorites && !isFavorite(node.id, m.id)) return false;
       if (effectiveTypeFilter!=='all' && formatModelType(m.modelType)!==effectiveTypeFilter) return false;
       if (normalizedSearch && !m.name.toLowerCase().includes(normalizedSearch) && !m.displayName.toLowerCase().includes(normalizedSearch)) return false;
       return true;
     });
-  }, [activeModelsList, allModels, compact, effectiveStatusFilter, effectiveTypeFilter, normalizedSearch, residentMap]);
+  }, [activeModelsList, allModels, compact, effectiveStatusFilter, effectiveTypeFilter, isFavorite, node.id, normalizedSearch, onlyFavorites, residentMap]);
 
   const selected=models.get(selection) && (!models.get(selection)!.hidden || residentMap.has(models.get(selection)!.name))
     ? models.get(selection)
     : models.get(`${provider}:${residents[0]?.name}`) || activeModelsList[0];
   const visibleModels=compact ? (selected ? [selected] : []) : filteredModels;
   const loadedVisible = compact || effectiveStatusFilter==='hidden' ? [] : visibleModels.filter(m => residentMap.has(m.name));
-  const unloadedVisible = compact || effectiveStatusFilter==='hidden' ? [] : visibleModels.filter(m => !residentMap.has(m.name));
+  const favoriteUnloadedVisible = compact || effectiveStatusFilter==='hidden' ? [] : visibleModels.filter(m => !residentMap.has(m.name) && isFavorite(node.id, m.id));
+  const unloadedVisible = compact || effectiveStatusFilter==='hidden' ? [] : visibleModels.filter(m => !residentMap.has(m.name) && !isFavorite(node.id, m.id));
+  const favoriteCount = useMemo(() => activeModelsList.filter(m => isFavorite(node.id, m.id)).length, [activeModelsList, isFavorite, node.id]);
 
   const visibleIdSet = useMemo(() => new Set(visibleModels.map(m => m.id)), [visibleModels]);
   const activeChecked = useMemo(() => checkedIds.filter(id => visibleIdSet.has(id)), [checkedIds, visibleIdSet]);
@@ -171,7 +195,7 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
   const syncing=latest?.status==='completed' && !!latest.finished_at && latest.finished_at>node.last_seen;
   const disabled=busy || !!active || syncing || node.status!=='online' || !known || !node.capabilities.includes(`${provider}.model_control`);
 
-  const hasFilters = !compact && (normalizedSearch!=='' || effectiveStatusFilter!=='all' || effectiveTypeFilter!=='all');
+  const hasFilters = !compact && (normalizedSearch!=='' || effectiveStatusFilter!=='all' || effectiveTypeFilter!=='all' || onlyFavorites);
   const loadedCount = activeModelsList.filter(m => residentMap.has(m.name)).length;
   const unloadedCount = activeModelsList.length - loadedCount;
   const hiddenCount = hiddenModelsList.length;
@@ -224,11 +248,37 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
     const isSelfDragging=dragItem?.nodeId===node.id && dragItem.modelId===model.id;
     const primarySourceGpu = resident?.observed_gpus?.[0]?.index
       ?? (resident?.configured_placement?.mode === 'pinned' ? resident.configured_placement.gpu_indices[0] ?? null : null);
+    const starred = isFavorite(node.id, model.id);
+    const useCount = getUsageCount(node.id, model.id);
+    const observedMb = resident?.observed_gpus?.reduce((s, g) => s + (g.memory_used_mb ?? 0), 0) || null;
+    const recordedMb = getRecordedVramMb(node.id, model.id);
+    const vramEst = estimateModelVram({
+      name: model.name,
+      modelType: model.modelType,
+      runtime: provider,
+      sizeBytes: model.sizeBytes ?? resident?.size_bytes,
+      observedMb,
+      recordedVramMb: recordedMb,
+      vramBytes: resident?.vram_bytes,
+    });
+    const isTight = !resident && vramEst.mb != null && bestFreeVramMb != null && vramEst.mb > bestFreeVramMb;
+    const vramLabel = vramEst.source === 'observed'
+      ? t(`實測 ${vramEst.gbText}`, `Live ${vramEst.gbText}`)
+      : vramEst.source === 'recorded'
+        ? t(`實測 ${vramEst.gbText}`, `Measured ${vramEst.gbText}`)
+        : t(`預估 ${vramEst.gbText}`, `Est. ${vramEst.gbText}`);
+    const vramTooltip = vramEst.source === 'observed'
+      ? t(`目前實際觀測 VRAM 佔用 ${vramEst.gbText}`, `Currently observed VRAM ${vramEst.gbText}`)
+      : vramEst.source === 'recorded'
+        ? t(`來自上次實際載入的真實 VRAM 紀錄${isTight && bestFreeVramMb != null ? `；目前剩餘約 ${(bestFreeVramMb / 1024).toFixed(1)} GB` : ''}`, `Real VRAM recorded from previous load${isTight && bestFreeVramMb != null ? `; ~${(bestFreeVramMb / 1024).toFixed(1)} GB free` : ''}`)
+        : vramEst.source === 'file'
+          ? t(`尚未載入過，依模型檔大小預估（含 KV 快取）；實際載入後將自動記錄真實顯存${isTight && bestFreeVramMb != null ? `。目前剩餘約 ${(bestFreeVramMb / 1024).toFixed(1)} GB` : ''}`, `Estimated from file size before first load; real VRAM will be recorded once loaded${isTight && bestFreeVramMb != null ? `. ~${(bestFreeVramMb / 1024).toFixed(1)} GB free` : ''}`)
+          : t(`尚未載入過，依模型規格預估；實際載入後將自動記錄真實顯存${isTight && bestFreeVramMb != null ? `。目前剩餘約 ${(bestFreeVramMb / 1024).toFixed(1)} GB` : ''}`, `Estimated from model spec before first load; real VRAM will be recorded once loaded${isTight && bestFreeVramMb != null ? `. ~${(bestFreeVramMb / 1024).toFixed(1)} GB free` : ''}`);
 
     return <li
       key={model.id}
       draggable={canDrag}
-      className={`gcc-model-item${resident ? ' is-resident' : ''}${isBusyRow ? ' is-busy' : ''}${isChecked ? ' is-checked' : ''}${canDrag ? ' is-draggable-row' : ''}${isSelfDragging ? ' is-dragging' : ''}`}
+      className={`gcc-clean-row${resident ? ' is-resident' : ''}${isBusyRow ? ' is-busy' : ''}${isChecked ? ' is-checked' : ''}${canDrag ? ' is-draggable-row' : ''}${isSelfDragging ? ' is-dragging' : ''}`}
       title={canDrag ? t(`拖曳 ${model.displayName} 至右側 GPU 卡片即可指定載入或搬移`, `Drag ${model.displayName} to a GPU card on the right to load or move`) : undefined}
       onDragStart={e => {
         if (!canDrag) return;
@@ -236,28 +286,70 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
       }}
       onDragEnd={endDrag}
     >
-      {canDrag && <span className="gcc-drag-handle" aria-hidden="true"><DotsSixVertical size={15}/></span>}
-      {batchMode && !compact && <label className="gcc-batch-check">
-        <input type="checkbox" checked={isChecked} onChange={()=>toggleChecked(model.id)} aria-label={t(`選取 ${model.displayName}`, `Select ${model.displayName}`)}/>
-      </label>}
-      <div className="gcc-control-model-info">
-        <div className="gcc-model-title-row">
-          <span className={`gcc-model-dot${resident ? ' is-loaded' : ''}`} aria-hidden="true"/>
-          <EditableModelName
-            displayName={model.displayName}
-            rawName={model.name}
-            disabled={busy}
-            onSave={alias => onRename(node, model.id, alias)}
-          />
-          {typeTag && <span className="gcc-model-type-tag">{typeTag}</span>}
+      <div className="gcc-clean-row-main">
+        {canDrag && <span className="gcc-drag-handle" aria-hidden="true"><DotsSixVertical size={15}/></span>}
+        {batchMode && !compact && <label className="gcc-batch-check">
+          <input type="checkbox" checked={isChecked} onChange={()=>toggleChecked(model.id)} aria-label={t(`選取 ${model.displayName}`, `Select ${model.displayName}`)}/>
+        </label>}
+        {!compact && <button
+          type="button"
+          className={`gcc-star-btn${starred ? ' is-starred' : ''}`}
+          aria-pressed={starred}
+          aria-label={starred ? t(`取消 ${model.displayName} 常用`, `Remove ${model.displayName} from favorites`) : t(`將 ${model.displayName} 設為常用`, `Pin ${model.displayName} as favorite`)}
+          title={starred ? t('取消常用', 'Remove from favorites') : t('設為常用', 'Set as favorite')}
+          onClick={e => { e.stopPropagation(); toggleFavorite(node.id, model.id); }}
+        ><Star size={15} weight={starred ? 'fill' : 'regular'}/></button>}
+        <span className={`gcc-model-dot${resident ? ' is-loaded' : ''}`} style={{marginBlockStart: 0}} aria-hidden="true"/>
+        <div className="gcc-clean-row-copy">
+          <div className="gcc-clean-row-head">
+            <EditableModelName
+              displayName={model.displayName}
+              rawName={model.name}
+              disabled={busy}
+              onSave={alias => onRename(node, model.id, alias)}
+            />
+            {typeTag && availableTypes.length > 1 && <span className="gcc-model-type-tag">{typeTag}</span>}
+            {useCount > 0 && <span className="gcc-usage-badge" title={t(`累計載入／推論 ${useCount} 次`, `Used ${useCount} times`)}>{t(`已用 ${useCount} 次`, `${useCount}×`)}</span>}
+          </div>
+          {resident ? (
+            <div className="gcc-clean-row-sub">
+              <span className="is-live">{t('已載入', 'Loaded')}</span>
+              <span>{formatObserved(resident)}</span>
+              {provider==='ollama' && <span>{size(resident.vram_bytes)}</span>}
+              {provider==='lmstudio' && canPickGpu && <span>{formatConfigured(resident.configured_placement)}</span>}
+              {provider==='lmstudio' && formatLoadConfigSummary(resident.load_config).map(tag => (
+                <code className="gcc-load-cfg-pill" key={tag}>{tag}</code>
+              ))}
+            </div>
+          ) : model.hidden ? (
+            <div className="gcc-clean-row-sub"><span>{t('已隱藏（保留檔案）', 'Hidden (file preserved)')}</span></div>
+          ) : null}
         </div>
-        {resident ? <div className="gcc-placement-meta">
-          {provider==='lmstudio' && <span className="gcc-placement-chip"><em>{t('指定配置', 'Configured')}</em><span>{formatConfigured(resident.configured_placement)}</span></span>}
-          <span className="gcc-placement-chip"><em>{t('實際觀測', 'Observed')}</em><span>{formatObserved(resident)}</span></span>
-          {provider==='ollama' && <span className="gcc-placement-chip"><em>{t('執行器回報', 'Runtime')}</em><span>{t(`顯存 ${size(resident.vram_bytes)} · 大小 ${size(resident.size_bytes)}`, `VRAM ${size(resident.vram_bytes)} · Size ${size(resident.size_bytes)}`)}</span></span>}
-        </div> : <span className="gcc-model-idle-label">{model.hidden ? t('已隱藏（未刪除本機檔案）', 'Hidden (local file preserved)') : known ? t('未載入 · 點選右側目標直接載入', 'Not loaded · pick a target GPU to load') : t('載入狀態未知', 'Load state unknown')}</span>}
       </div>
-      <div className="gcc-control-actions">
+      <div className="gcc-clean-row-actions">
+        {vramEst.mb != null && (
+          <span
+            className={`gcc-vram-est${vramEst.source === 'observed' ? ' is-observed' : isTight ? ' is-tight' : vramEst.source === 'recorded' ? ' is-recorded' : ''}`}
+            title={vramTooltip}
+          >
+            <Database size={12}/>
+            {vramLabel}
+            {isTight && <small>· {t('顯存不足', 'Low VRAM')}</small>}
+          </span>
+        )}
+        {provider === 'lmstudio' && effectiveStatusFilter !== 'hidden' && !compact && (
+          <button
+            type="button"
+            className="gcc-button gcc-button--quiet gcc-btn-sm"
+            disabled={disabled}
+            title={t(`設定 ${model.displayName} 的 LM Studio 載入參數`, `Configure LM Studio load parameters for ${model.displayName}`)}
+            aria-label={t(`設定 ${model.displayName} 載入參數`, `Configure load parameters for ${model.displayName}`)}
+            onClick={e => { e.stopPropagation(); setConfigTarget(model); }}
+          >
+            <SlidersHorizontal size={14}/>
+            {t('參數', 'Params')}
+          </button>
+        )}
         {effectiveStatusFilter === 'hidden' ? (
           <button
             type="button"
@@ -299,7 +391,7 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
           </div>
           {resident && <button
             type="button"
-            className="gcc-button gcc-button--unload gcc-btn-sm"
+            className="gcc-button gcc-btn-unload-clean"
             disabled={disabled}
             aria-label={t(`卸載 ${model.displayName}`, `Unload ${model.displayName}`)}
             onClick={()=>onAction(node, model.id, 'unload')}
@@ -309,40 +401,64 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
           </button>}
         </> : <button
           type="button"
-          className={`gcc-button${resident ? ' gcc-button--unload' : ' gcc-button--load'}`}
+          className={`gcc-button ${resident ? 'gcc-btn-unload-clean' : 'gcc-btn-load-clean'}`}
           disabled={disabled}
           aria-label={`${resident ? t('卸載', 'Unload') : t('載入', 'Load')} ${model.displayName}`}
           onClick={()=>onAction(node, model.id, resident ? 'unload' : 'load')}
         >
-          {operation ? <CircleNotch size={16} className="gcc-spin"/> : resident ? <Eject size={16}/> : <DownloadSimple size={16}/>}
-          {operation ? (active?.status==='queued' ? t('等待派送', 'Queued') : operation==='load' ? t('載入中', 'Loading') : t('卸載中', 'Unloading')) : resident ? t('卸載', 'Unload') : t('載入', 'Load')}
+          {operation ? <CircleNotch size={14} className="gcc-spin"/> : resident ? <Eject size={14}/> : <DownloadSimple size={14}/>}
+          {operation ? (active?.status==='queued' ? t('等待中', 'Queued') : operation==='load' ? t('載入中', 'Loading') : t('卸載中', 'Unloading')) : resident ? t('卸載', 'Unload') : t('載入', 'Load')}
         </button>}
       </div>
     </li>;
   };
 
-  return <section className={`gcc-loaded-models${compact ? ' is-compact' : ' is-full'}`} aria-label={t(`${node.name} 模型控制`, `${node.name} model controls`)}>
-    <div className="gcc-loaded-heading">
-      <span className="gcc-loaded-icon" aria-hidden="true"><Stack size={20}/></span>
-      <div>
-        <h4>{t('模型載入控制', 'Model Residency Control')}</h4>
-        <p>{node.status==='offline' ? t('主機離線 · 以下為最後回報狀態', 'Host offline · showing last reported state') : t('點選 GPU 按鈕或拖曳模型列至右側 GPU 卡片即可載入／換卡', 'Click a GPU button or drag any model row to a GPU card to load or relocate')}</p>
+  return <section className="gcc-model-card" aria-label={t(`${node.name} 模型控制`, `${node.name} model controls`)}>
+    <div className="gcc-model-card-bar">
+      <div className="gcc-model-card-title">
+        <h4>{providerName}</h4>
+        <span className={`gcc-model-card-count${known && residents.length > 0 ? ' is-active' : ''}`}>
+          {known ? t(`${residents.length} / ${activeModelsList.length} 已載入`, `${residents.length} / ${activeModelsList.length} loaded`) : t('離線', 'Offline')}
+        </span>
       </div>
-      <span className={`gcc-badge${known && residents.length > 0 ? ' gcc-badge--online' : ''}`}>
-        {known ? t(`${residents.length} / ${activeModelsList.length} 已載入`, `${residents.length} / ${activeModelsList.length} Loaded`) : t('— 已載入', '— Loaded')}
-      </span>
+      {node.mode!=='demo' && !compact && allModels.length > 0 && (
+        <div className="gcc-model-card-tools">
+          <div className="gcc-search">
+            <MagnifyingGlass size={15} aria-hidden="true"/>
+            <input
+              type="search"
+              value={search}
+              onChange={e=>setSearch(e.target.value)}
+              placeholder={t('搜尋模型…', 'Search models…')}
+              aria-label={t(`搜尋 ${node.name} ${providerName} 模型`, `Search ${node.name} ${providerName} models`)}
+            />
+            {search && <button type="button" className="gcc-icon-button" aria-label={t('清除搜尋', 'Clear search')} onClick={()=>setSearch('')}><X size={14}/></button>}
+          </div>
+          <button
+            type="button"
+            aria-pressed={onlyFavorites}
+            className={`gcc-fav-toggle${onlyFavorites ? ' is-active' : ''}`}
+            onClick={() => setOnlyFavorites(v => !v)}
+          >
+            <Star size={14} weight={onlyFavorites || favoriteCount > 0 ? 'fill' : 'regular'}/>
+            {t('常用', 'Favorites')}{favoriteCount > 0 ? ` (${favoriteCount})` : ''}
+          </button>
+          <button
+            type="button"
+            aria-pressed={showFilters || hasFilters || batchMode}
+            className={`gcc-button gcc-btn-sm${showFilters || hasFilters || batchMode ? ' gcc-button--accent-soft' : ' gcc-button--quiet'}`}
+            onClick={() => setShowFilters(v => !v)}
+          >
+            <FunnelSimple size={15}/>
+            {t('篩選', 'Filter')}
+          </button>
+        </div>
+      )}
     </div>
 
-    {node.mode!=='demo' && (compact ? <div className="gcc-control-selectors">
-      <label className="gcc-runtime-select"><span>{t('預設執行器', 'Default Runtime')}</span><select value={provider} disabled={busy} onChange={e=>onPreference(node,e.target.value as 'lmstudio'|'ollama')}><option value="lmstudio">LM Studio</option><option value="ollama">Ollama</option></select></label>
-      {!!activeModelsList.length && <label className="gcc-runtime-select"><span>{t('選擇模型', 'Select Model')}</span><select value={selected?.id || ''} onChange={e=>setSelection(e.target.value)}>{activeModelsList.map(m=><option key={m.id} value={m.id}>{m.displayName}</option>)}</select></label>}
-    </div> : <div className="gcc-control-config">
-      <div className="gcc-config-block">
-        <div className="gcc-config-label-row">
-          <span className="gcc-config-label" id={`runtime-label-${node.id}`}>{t('預設執行器', 'Default Runtime')}</span>
-          <span className="gcc-config-hint">{t('儲存於此主機，推論表單亦優先使用', 'Persisted per host and prioritized in new jobs')}</span>
-        </div>
-        <div className="gcc-runtime-switch" role="radiogroup" aria-labelledby={`runtime-label-${node.id}`}>
+    {node.mode!=='demo' && !hideRuntimeSwitch && !compact && (
+      <div className="gcc-model-filter-drawer">
+        <div className="gcc-runtime-switch" role="radiogroup" aria-label={t('預設執行器', 'Default Runtime')}>
           {runtimes.map(rt => {
             const activeRt = provider === rt.id;
             return <button
@@ -361,37 +477,11 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
           })}
         </div>
       </div>
-    </div>)}
+    )}
 
-    {node.mode==='demo' ? <p className="gcc-muted">{t('模擬主機不提供真實模型控制。', 'Simulated hosts do not support real model controls.')}</p> : <>
-      {node.auth_required && !node.auth_unlocked && <div className="gcc-auth-notice" role="status">
-        <span><LockSimple size={15}/>{t('此主機已啟用操作密碼保護，載入、卸載或拖曳切換模型前須先驗證密碼。', 'Password protection is active on this host. Verify password before loading, unloading, or moving models.')}</span>
-        {onUnlockHost && <button type="button" className="gcc-button gcc-btn-sm gcc-auth-btn is-locked" disabled={busy} onClick={()=>onUnlockHost(node)}>{t('立即解鎖', 'Unlock')}</button>}
-      </div>}
-      {!known && <p className="gcc-muted gcc-status-empty">{runtime?.loaded_models_status==='unavailable' ? t('無法取得執行器狀態，等待重新連線。', 'Runtime unreachable — waiting to reconnect.') : t('等待 Agent 回報模型載入狀態。', 'Waiting for host agent to report loaded models.')}</p>}
-
-      {statusBanner && <div role="status" className={`gcc-model-op-banner gcc-model-op-banner--${statusBanner.tone}`}>
-        {statusBanner.tone==='info' ? <CircleNotch size={15} className="gcc-spin"/> : <WarningCircle size={15}/>}
-        <span>{statusBanner.text}</span>
-        {statusBanner.dismissible && <button type="button" className="gcc-icon-button gcc-banner-close" aria-label={t('關閉訊息', 'Dismiss message')} onClick={()=>setDismissedErrorId(statusBanner.id)}><X size={14}/></button>}
-      </div>}
-
-      {compact && known && !residents.length && <p className="gcc-muted">{t('目前沒有常駐模型，點選下方 GPU 按鈕即可載入。', 'No resident models. Click a GPU button below to load one.')}</p>}
-      {compact && !!residents.length && <div className="gcc-resident-chips"><span>{t('目前載入', 'Loaded')}</span>{residents.map((m,i)=><span className="gcc-resident-chip" key={`${m.name}-${i}`}><code>{modelDisplayName(node, `${provider}:${m.name}`, m.name)}</code>{m.observed_status==='observed' && m.observed_gpus?.length ? <b>{m.observed_gpus.map(g=>`${shortGpuLabel(g.index)} ${formatMb(g.memory_used_mb)}`).join(' + ')}</b> : null}</span>)}</div>}
-
-      {!compact && allModels.length > 0 && <div className="gcc-model-toolbar">
-        <div className="gcc-search gcc-model-search">
-          <MagnifyingGlass size={16} aria-hidden="true"/>
-          <input
-            type="search"
-            value={search}
-            onChange={e=>setSearch(e.target.value)}
-            placeholder={t(`搜尋 ${providerName} 模型名稱…`, `Search ${providerName} models…`)}
-            aria-label={t(`搜尋 ${node.name} ${providerName} 模型`, `Search ${node.name} ${providerName} models`)}
-          />
-          {search && <button type="button" className="gcc-icon-button" aria-label={t('清除搜尋', 'Clear search')} onClick={()=>setSearch('')}><X size={15}/></button>}
-        </div>
-        <div className="gcc-model-filters" role="group" aria-label={t('依狀態篩選模型', 'Filter models by status')}>
+    {node.mode==='demo' ? <p className="gcc-comfy-empty-pad">{t('模擬主機不提供真實模型控制。', 'Simulated hosts do not support real model controls.')}</p> : <>
+      {!compact && (showFilters || batchMode) && allModels.length > 0 && (
+        <div className="gcc-model-filter-drawer" role="group" aria-label={t('篩選與批次管理', 'Filter and batch tools')}>
           {([
             {id:'all', label:t('全部', 'All'), count:activeModelsList.length},
             {id:'loaded', label:t('已載入', 'Loaded'), count:loadedCount},
@@ -409,7 +499,6 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
             className={`gcc-filter-pill${effectiveStatusFilter==='hidden' ? ' is-active' : ''}`}
             onClick={()=>{ setStatusFilter(effectiveStatusFilter==='hidden' ? 'all' : 'hidden'); setCheckedIds([]); }}
           ><EyeSlash size={13}/>{t('已隱藏', 'Hidden')}<span>{hiddenCount}</span></button>}
-          {availableTypes.length > 1 && <span className="gcc-filter-divider" aria-hidden="true"/>}
           {availableTypes.length > 1 && availableTypes.map(typeItem => <button
             key={typeItem}
             type="button"
@@ -422,13 +511,13 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
             aria-pressed={batchMode}
             className={`gcc-filter-pill gcc-batch-toggle${batchMode ? ' is-active' : ''}`}
             onClick={()=>{ setBatchMode(v => !v); setCheckedIds([]); }}
-          ><CheckSquare size={14}/>{batchMode ? t('完成批次', 'Done') : t('批次管理', 'Batch')}</button>
+          ><CheckSquare size={14}/>{batchMode ? t('完成批次', 'Done') : t('批次隱藏', 'Batch Hide')}</button>
         </div>
-      </div>}
+      )}
 
-      {!compact && batchMode && <div className="gcc-batch-bar" role="region" aria-label={t('批次隱藏操作列', 'Batch hide toolbar')}>
+      {!compact && batchMode && <div className="gcc-model-filter-drawer" role="region" aria-label={t('批次隱藏操作列', 'Batch hide toolbar')}>
         <button type="button" className="gcc-button gcc-btn-sm" onClick={toggleAll} disabled={!visibleModels.length}>
-          {allChecked ? t('取消全選', 'Deselect All') : t('全選目前列表', 'Select All')}
+          {allChecked ? t('取消全選', 'Deselect All') : t('全選', 'Select All')}
         </button>
         <span className="gcc-batch-count">{t('已選', 'Selected')} <strong>{activeChecked.length}</strong> / {visibleModels.length}</span>
         <div className="gcc-batch-actions">
@@ -444,38 +533,75 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
         </div>
       </div>}
 
+      {(node.auth_required && !node.auth_unlocked) || statusBanner ? (
+        <div className="gcc-model-banner-wrap">
+          {node.auth_required && !node.auth_unlocked && <div className="gcc-auth-notice" role="status">
+            <span><LockSimple size={15}/>{t('此主機已啟用密碼保護，操作模型前須先解鎖。', 'Password protection active. Unlock before managing models.')}</span>
+            {onUnlockHost && <button type="button" className="gcc-button gcc-btn-sm gcc-auth-btn is-locked" disabled={busy} onClick={()=>onUnlockHost(node)}>{t('解鎖', 'Unlock')}</button>}
+          </div>}
+          {statusBanner && <div role="status" className={`gcc-model-op-banner gcc-model-op-banner--${statusBanner.tone}`}>
+            {statusBanner.tone==='info' ? <CircleNotch size={15} className="gcc-spin"/> : <WarningCircle size={15}/>}
+            <span>{statusBanner.text}</span>
+            {statusBanner.dismissible && <button type="button" className="gcc-icon-button gcc-banner-close" aria-label={t('關閉訊息', 'Dismiss message')} onClick={()=>setDismissedErrorId(statusBanner.id)}><X size={14}/></button>}
+          </div>}
+        </div>
+      ) : null}
+
+      {!known && !models.size && <p className="gcc-comfy-empty-pad">{runtime?.loaded_models_status==='unavailable' ? t(`${providerName} 目前未連線或尚未啟動。`, `${providerName} is currently offline or not running.`) : t('等待 Agent 回報模型清單。', 'Waiting for host agent to report models.')}</p>}
+
       {compact ? (
-        <ul className="gcc-control-models">{visibleModels.map(renderModelRow)}</ul>
+        <ul className="gcc-clean-list">{visibleModels.map(renderModelRow)}</ul>
       ) : effectiveStatusFilter === 'hidden' ? (
-        <ul className="gcc-control-models">{visibleModels.map(renderModelRow)}</ul>
+        <ul className="gcc-clean-list">{visibleModels.map(renderModelRow)}</ul>
       ) : (
         <>
-          {loadedVisible.length > 0 && <div className="gcc-model-group">
-            <div className="gcc-model-group-head">
-              <span>{t('已載入常駐', 'Loaded & Resident')}</span>
-              <span className="gcc-model-group-count">{loadedVisible.length}</span>
+          {loadedVisible.length > 0 && <>
+            <div className="gcc-clean-group-label">
+              <span>{t('使用中', 'Loaded')}</span>
+              <span>{loadedVisible.length}</span>
             </div>
-            <ul className="gcc-control-models gcc-control-models--loaded">{loadedVisible.map(renderModelRow)}</ul>
-          </div>}
+            <ul className="gcc-clean-list">{loadedVisible.map(renderModelRow)}</ul>
+          </>}
 
-          {unloadedVisible.length > 0 && <div className="gcc-model-group">
-            {(loadedVisible.length > 0 || effectiveStatusFilter==='all') && <div className="gcc-model-group-head">
-              <span>{t('可載入模型', 'Available Models')}</span>
-              <span className="gcc-model-group-count">{unloadedVisible.length}</span>
+          {favoriteUnloadedVisible.length > 0 && <>
+            <div className="gcc-clean-group-label">
+              <span className="gcc-group-star"><Star size={12} weight="fill"/>{t('常用模型', 'Favorites')}</span>
+              <span>{favoriteUnloadedVisible.length}</span>
+            </div>
+            <ul className="gcc-clean-list">{favoriteUnloadedVisible.map(renderModelRow)}</ul>
+          </>}
+
+          {unloadedVisible.length > 0 && <>
+            {(loadedVisible.length > 0 || favoriteUnloadedVisible.length > 0) && <div className="gcc-clean-group-label">
+              <span>{t('其他已安裝', 'Installed')}</span>
+              <span>{unloadedVisible.length}</span>
             </div>}
-            <ul className="gcc-control-models">{unloadedVisible.map(renderModelRow)}</ul>
-          </div>}
+            <ul className="gcc-clean-list">{unloadedVisible.map(renderModelRow)}</ul>
+          </>}
 
-          {allModels.length > 0 && visibleModels.length === 0 && <div className="gcc-model-empty-filter">
-            <p>{t('沒有符合目前篩選條件的模型。', 'No models match your current filters.')}</p>
-            {hasFilters && <button type="button" className="gcc-button gcc-button--quiet" onClick={()=>{setSearch('');setStatusFilter('all');setTypeFilter('all');}}>{t('清除篩選', 'Clear Filters')}</button>}
+          {allModels.length > 0 && visibleModels.length === 0 && <div className="gcc-comfy-empty-pad" style={{display:'flex',alignItems:'center',justifyContent:'space-between',gap:12}}>
+            <span>{onlyFavorites && favoriteCount === 0 ? t('尚未設定任何常用模型，點選模型旁的星號即可加入。', 'No favorites yet. Click the star next to any model to pin it.') : t('沒有符合條件的模型。', 'No matching models.')}</span>
+            {hasFilters && <button type="button" className="gcc-button gcc-button--quiet gcc-btn-sm" onClick={()=>{setSearch('');setStatusFilter('all');setTypeFilter('all');setOnlyFavorites(false);}}>{t('顯示全部', 'Show All')}</button>}
           </div>}
         </>
       )}
 
-      {!models.size && <p className="gcc-muted gcc-status-empty">{t('尚無已安裝模型，請確認執行器已啟動並安裝模型。', 'No installed models found. Ensure the runtime is online with models installed.')}</p>}
+      {known && !models.size && <p className="gcc-comfy-empty-pad">{isDiskOnly ? t('偵測到磁碟目錄但尚無可用模型。', 'Disk catalog detected but no loadable models found.') : t('尚無已安裝模型。', 'No installed models found.')}</p>}
+      {node.maintenance && <p className="gcc-comfy-empty-pad">{t('主機目前處於維護模式，恢復接單後即可操作模型。', 'Host is in maintenance mode; resume scheduling to manage models.')}</p>}
     </>}
-
-    <p className="gcc-loaded-note"><Info size={14}/><span>{node.maintenance ? t('主機已停止接單，恢復後才能操作。', 'Host is in maintenance mode; resume scheduling to control models.') : isDiskOnly ? t(`已從磁碟目錄${runtime?.models_dir ? `（${runtime.models_dir}）` : ''}讀取模型清單；LM Studio 服務未啟動且未偵測到本地 llama-server，啟動後即可載入。`, `Catalog read from disk${runtime?.models_dir ? ` (${runtime.models_dir})` : ''}; start LM Studio or configure llama-server to load models.`) : !node.capabilities.includes(`${provider}.model_control`) ? t('請更新主機 Agent 以啟用模型控制。', 'Update the host agent to enable model controls.') : isDirectLlama ? t(`已直接讀取磁碟目錄${runtime?.models_dir ? `（${runtime.models_dir}）` : ''}，不需開啟 LM Studio App，改由本地 llama-server 直載至指定 GPU；批次隱藏僅從列表移除顯示，不會刪除硬碟檔案。`, `Reading GGUF catalog directly from disk${runtime?.models_dir ? ` (${runtime.models_dir})` : ''} via local llama-server with per-GPU pinning; hiding only removes models from this list.`) : provider==='lmstudio' ? t(`${providerName} 透過官方 SDK 支援逐模型指定 GPU；批次隱藏僅從列表移除顯示，不會刪除硬碟檔案。`, `${providerName} supports per-model GPU pinning via SDK; hiding only removes models from this list without deleting files.`) : t(`${providerName} 目前透過單一服務連線，不支援逐模型指定 GPU；批次隱藏僅從列表移除顯示，不會刪除硬碟檔案。`, `${providerName} connects via a single endpoint and does not support per-model GPU pinning; hiding only removes models from this list.`)}</span></p>
+    {configTarget && provider === 'lmstudio' && (
+      <LmStudioLoadDialog
+        node={node}
+        modelId={configTarget.id}
+        displayName={configTarget.displayName}
+        resident={residentMap.get(configTarget.name) || null}
+        maxContextLength={configTarget.maxContextLength}
+        busy={busy}
+        onClose={() => setConfigTarget(null)}
+        onApply={(gpuIndices, replace, cfg) => {
+          onAction(node, configTarget.id, 'load', gpuIndices, replace, cfg);
+        }}
+      />
+    )}
   </section>;
 }

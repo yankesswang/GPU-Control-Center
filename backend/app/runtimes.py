@@ -20,8 +20,11 @@ def discover_ollama(client):
         name = model['name']
         if len(name) > 90:
             continue
+        raw_size = model.get('size')
+        size_bytes = int(raw_size) if isinstance(raw_size, (int, float)) and not isinstance(raw_size, bool) and raw_size > 0 else None
         specs.append(dict(id='ollama:' + name, name=name, runtime='ollama', runtime_model=name,
-                          capability='ollama:' + name, description='真實 Ollama 推論；手動載入的模型會保持常駐，直到卸載。'))
+                          capability='ollama:' + name, description='真實 Ollama 推論；手動載入的模型會保持常駐，直到卸載。',
+                          size_bytes=size_bytes))
     return specs
 
 
@@ -107,10 +110,122 @@ def control_ollama(client, job, report):
         raise ExecutionUncertain('模型操作連線中斷，無法確認是否完成。') from exc
 
 
+def _strip_data_url_base64(url: str) -> str:
+    raw = url.strip()
+    if raw.lower().startswith(('http://', 'https://')):
+        raise RuntimeError('Ollama image_url 僅支援 base64 data URL，不支援遠端 URL。')
+    if raw.lower().startswith('data:'):
+        comma = raw.find(',')
+        if comma == -1:
+            raise RuntimeError('無效的 data URL 格式。')
+        return raw[comma + 1:].strip()
+    return raw
+
+
+def _to_ollama_messages(parameters: dict) -> list[dict]:
+    raw_messages = parameters.get('messages')
+    if isinstance(raw_messages, list) and raw_messages:
+        converted = []
+        for msg in raw_messages:
+            if not isinstance(msg, dict):
+                continue
+            role = str(msg.get('role') or 'user')
+            content = msg.get('content')
+            images = []
+            if isinstance(msg.get('images'), list):
+                for img in msg['images']:
+                    if isinstance(img, str) and img.strip():
+                        images.append(_strip_data_url_base64(img))
+            if isinstance(content, str):
+                entry = {'role': role, 'content': content}
+            elif isinstance(content, list):
+                text_parts = []
+                for part in content:
+                    if isinstance(part, str):
+                        text_parts.append(part)
+                    elif isinstance(part, dict):
+                        ptype = part.get('type')
+                        if ptype == 'text' and isinstance(part.get('text'), str):
+                            text_parts.append(part['text'])
+                        elif ptype == 'image_url':
+                            img_val = part.get('image_url')
+                            url = img_val.get('url') if isinstance(img_val, dict) else (img_val if isinstance(img_val, str) else None)
+                            if isinstance(url, str) and url.strip():
+                                images.append(_strip_data_url_base64(url))
+                entry = {'role': role, 'content': '\n'.join(text_parts)}
+            else:
+                entry = {'role': role, 'content': '' if content is None else str(content)}
+            if images:
+                entry['images'] = images
+            converted.append(entry)
+        if converted:
+            system_prompt = parameters.get('system_prompt')
+            if isinstance(system_prompt, str) and system_prompt.strip() and not any(m.get('role') == 'system' for m in converted):
+                converted.insert(0, {'role': 'system', 'content': system_prompt.strip()})
+            return converted
+    result_msgs = []
+    system_prompt = parameters.get('system_prompt')
+    if isinstance(system_prompt, str) and system_prompt.strip():
+        result_msgs.append({'role': 'system', 'content': system_prompt.strip()})
+    result_msgs.append({'role': 'user', 'content': parameters['prompt']})
+    return result_msgs
+
+
 def generate_ollama(client, job, report):
     model = job['model'].removeprefix('ollama:')
     parameters = job.get('parameters', {})
     keep_loaded = job.get('keep_model_loaded', False)
+    has_messages = isinstance(parameters.get('messages'), list) and len(parameters['messages']) > 0
+    messages = _to_ollama_messages(parameters)
+
+    raw_num_ctx = parameters.get('num_ctx')
+    if isinstance(raw_num_ctx, int) and not isinstance(raw_num_ctx, bool) and raw_num_ctx > 0:
+        num_ctx = raw_num_ctx
+    else:
+        num_ctx = 4096 if has_messages else 2048
+
+    options = {'num_predict': parameters.get('max_tokens', 256), 'num_ctx': num_ctx}
+    for float_key in ('temperature', 'top_p', 'min_p', 'repeat_penalty', 'presence_penalty', 'frequency_penalty'):
+        raw_val = parameters.get(float_key)
+        if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
+            options[float_key] = float(raw_val)
+    for int_key in ('top_k', 'seed'):
+        raw_val = parameters.get(int_key)
+        if isinstance(raw_val, int) and not isinstance(raw_val, bool):
+            options[int_key] = raw_val
+    raw_stop = parameters.get('stop')
+    if isinstance(raw_stop, str) and raw_stop:
+        options['stop'] = [raw_stop]
+    elif isinstance(raw_stop, list):
+        stops = [s for s in raw_stop if isinstance(s, str) and s]
+        if stops:
+            options['stop'] = stops
+
+    payload = {
+        'model': model,
+        'messages': messages,
+        'stream': True,
+        'keep_alive': -1 if keep_loaded else 0,
+        'options': options,
+    }
+    response_format = parameters.get('response_format')
+    if isinstance(response_format, dict):
+        rf_type = response_format.get('type')
+        if rf_type == 'json_object':
+            payload['format'] = 'json'
+        elif rf_type == 'json_schema':
+            js = response_format.get('json_schema')
+            if isinstance(js, dict) and isinstance(js.get('schema'), dict):
+                payload['format'] = js['schema']
+    if isinstance(parameters.get('think'), bool):
+        payload['think'] = parameters['think']
+
+    raw_timeout = parameters.get('timeout_seconds', 180)
+    if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool) and raw_timeout > 0:
+        timeout_s = max(10.0, min(600.0, float(raw_timeout)))
+    else:
+        timeout_s = 180.0
+
     state = {'phase': 'loading', 'text': '', 'thinking': '', 'tokens_generated': 0}
     response = report(status='running', runtime_state=state, message='正在連線 Ollama 並載入模型。')
     if response.get('status') == 'cancelling':
@@ -123,15 +238,14 @@ def generate_ollama(client, job, report):
     final = None
     gpu_memory_bytes = None
     try:
-        with client.stream('POST', '/api/chat', json={
-            'model': model, 'messages': [{'role': 'user', 'content': parameters['prompt']}],
-            'stream': True, 'keep_alive': -1 if keep_loaded else 0,
-            'options': {'num_predict': parameters.get('max_tokens', 256), 'num_ctx': 2048},
-        }) as stream:
+        stream_kwargs = {'json': payload}
+        if 'timeout_seconds' in parameters:
+            stream_kwargs['timeout'] = httpx.Timeout(timeout_s, connect=5)
+        with client.stream('POST', '/api/chat', **stream_kwargs) as stream:
             stream.raise_for_status()
             for line in stream.iter_lines():
-                if time.monotonic() - started > 180:
-                    raise ExecutionUncertain('Ollama 推論超過 180 秒，無法確認已停止。')
+                if time.monotonic() - started > timeout_s:
+                    raise ExecutionUncertain(f'Ollama 推論超過 {int(timeout_s)} 秒，無法確認已停止。')
                 if not line:
                     continue
                 part = json.loads(line)

@@ -125,3 +125,69 @@ def test_local_llama_manager_load_observe_and_unload(tmp_path, monkeypatch):
         assert manager.get_instance('qwen3.5-4b') is None
     finally:
         manager.shutdown_all()
+
+
+def test_local_llama_manager_passes_load_config_flags(tmp_path):
+    args_file = tmp_path / 'argv.json'
+    fake_bin = tmp_path / 'llama-server'
+    fake_bin.write_text(
+        '#!/usr/bin/env python3\n'
+        'import sys, json\n'
+        'from pathlib import Path\n'
+        'from http.server import BaseHTTPRequestHandler, HTTPServer\n'
+        f'Path({str(args_file)!r}).write_text(json.dumps(sys.argv[1:]))\n'
+        'port = int(sys.argv[sys.argv.index("--port") + 1])\n'
+        'class H(BaseHTTPRequestHandler):\n'
+        '    def do_GET(self):\n'
+        '        self.send_response(200)\n'
+        '        self.end_headers()\n'
+        '        self.wfile.write(b"ok")\n'
+        '    def log_message(self, *a): pass\n'
+        'HTTPServer(("127.0.0.1", port), H).serve_forever()\n',
+        encoding='utf-8',
+    )
+    fake_bin.chmod(0o755)
+    gguf = tmp_path / 'Qwen3.5-4B-Q4_K_S.gguf'
+    gguf.write_bytes(b'fake-gguf-data')
+
+    manager = LocalLlamaManager(binary_resolver=lambda: (fake_bin, tmp_path))
+    disk_index = {'qwen3.5-4b': {'key': 'qwen3.5-4b', 'path': gguf, 'size_bytes': 14, 'model_type': 'llm'}}
+    reports = []
+    try:
+        control_direct_llama(
+            manager,
+            disk_index,
+            {
+                'model': 'lmstudio:qwen3.5-4b',
+                'parameters': {
+                    'model_action': 'load',
+                    'gpu_indices': [0],
+                    'load_config': {
+                        'context_length': 8192,
+                        'eval_batch_size': 512,
+                        'flash_attention': True,
+                        'offload_kv_cache_to_gpu': False,
+                        'kv_cache_quantization': 'q8_0',
+                        'keep_model_in_memory': True,
+                        'try_mmap': False,
+                        'seed': 99,
+                    },
+                },
+            },
+            lambda **p: reports.append(p) or {'status': 'running'},
+            available_gpu_indices=[0, 1],
+        )
+        assert reports[-1]['status'] == 'completed'
+        argv = __import__('json').loads(args_file.read_text())
+        assert '--ctx-size' in argv and argv[argv.index('--ctx-size') + 1] == '8192'
+        assert '--batch-size' in argv and argv[argv.index('--batch-size') + 1] == '512'
+        assert '--flash-attn' in argv and argv[argv.index('--flash-attn') + 1] == 'on'
+        assert '--no-kv-offload' in argv
+        assert '--cache-type-k' in argv and argv[argv.index('--cache-type-k') + 1] == 'q8_0'
+        assert '--cache-type-v' in argv and argv[argv.index('--cache-type-v') + 1] == 'q8_0'
+        assert '--mlock' in argv
+        assert '--no-mmap' in argv
+        assert '--seed' in argv and argv[argv.index('--seed') + 1] == '99'
+        assert reports[-1]['result']['load_config']['context_length'] == 8192
+    finally:
+        manager.shutdown_all()

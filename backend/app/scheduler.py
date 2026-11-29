@@ -234,6 +234,12 @@ def extract_warm_models(metrics: dict[str, Any] | None) -> set[str]:
         for item in info.get('loaded_models') or []:
             if isinstance(item, dict) and isinstance(item.get('name'), str) and item['name'].strip():
                 warm.add(f"{runtime}:{item['name'].strip()}")
+    comfy = metrics.get('comfyui')
+    if isinstance(comfy, dict):
+        for key in ('loaded_models', 'active_models'):
+            for item in comfy.get(key) or []:
+                if isinstance(item, dict) and isinstance(item.get('name'), str) and item['name'].strip():
+                    warm.add(f"comfyui:{item['name'].strip()}")
     return warm
 
 
@@ -478,14 +484,38 @@ def _job_compatible_model_for_node(
             return job.model, False
         return None, False
 
-    if job.model in caps:
+    def _comfy_model_supported(model_id: str) -> bool:
+        if model_id == 'comfyui:workflow':
+            return 'comfyui.workflow' in caps
+        if model_id == 'comfyui:auto':
+            return 'comfyui.txt2img' in caps or 'comfyui.workflow' in caps
+        if model_id in caps:
+            return True
+        if 'comfyui.txt2img' in caps or 'comfyui.workflow' in caps:
+            catalog_ids = {
+                m.get('id')
+                for m in (node_state.node.model_catalog or [])
+                if isinstance(m, dict) and isinstance(m.get('id'), str)
+            }
+            return model_id in catalog_ids
+        return False
+
+    if job.model.startswith('comfyui:'):
+        if _comfy_model_supported(job.model):
+            return job.model, False
+    elif job.model in caps:
         return job.model, False
 
     if allow_fallback:
         fallbacks = params.get('fallback_models') or []
         if isinstance(fallbacks, list):
             for fb in fallbacks:
-                if isinstance(fb, str) and fb in caps:
+                if not isinstance(fb, str):
+                    continue
+                if fb.startswith('comfyui:'):
+                    if _comfy_model_supported(fb):
+                        return fb, True
+                elif fb in caps:
                     return fb, True
     return None, False
 
@@ -818,11 +848,12 @@ def select_job_for_claim(
         # Primary availability check across ALL ready nodes (determines whether fallback is permitted now).
         primary_ready_elsewhere = any(
             (not is_control)
-            and (job.model in (st.node.capabilities or []))
+            and (_job_compatible_model_for_node(job, st, allow_fallback=False)[0] is not None)
             and evaluate_job_on_node(job, st, service_usage, policy, tariff_tier, ts, allow_fallback=False).runnable
             for st in other_ready_states
         )
-        allow_fallback_here = (not primary_ready_elsewhere) and (job.model not in (claiming_node.capabilities or []))
+        primary_supported_here = _job_compatible_model_for_node(job, claiming_state, allow_fallback=False)[0] is not None
+        allow_fallback_here = (not primary_ready_elsewhere) and (not primary_supported_here)
 
         cand = evaluate_job_on_node(
             job,

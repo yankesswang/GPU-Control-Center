@@ -30,6 +30,55 @@ export function Skeleton({ rows = 3 }: { rows?: number }) {
   return <div className="gcc-skeleton" role="status" aria-label={t('正在載入資料', 'Loading data')}>{Array.from({ length: rows }, (_, i) => <div className="gcc-skeleton-row" key={i}><span /><span /><span /></div>)}</div>;
 }
 
+export interface SubTabItem<T extends string> {
+  id: T;
+  label: string;
+  icon?: ReactNode;
+  badge?: string | number | null;
+  badgeTone?: 'default' | 'accent' | 'warning' | 'error';
+}
+
+export function SubTabs<T extends string>({
+  items,
+  active,
+  onChange,
+  ariaLabel,
+  rightSlot,
+}: {
+  items: SubTabItem<T>[];
+  active: T;
+  onChange: (id: T) => void;
+  ariaLabel: string;
+  rightSlot?: ReactNode;
+}) {
+  return (
+    <div className="gcc-subtabs-bar">
+      <div className="gcc-subtabs" role="tablist" aria-label={ariaLabel}>
+        {items.map(item => {
+          const isActive = item.id === active;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              role="tab"
+              aria-selected={isActive}
+              className={`gcc-subtab${isActive ? ' is-active' : ''}`}
+              onClick={() => onChange(item.id)}
+            >
+              {item.icon}
+              <span>{item.label}</span>
+              {item.badge != null && item.badge !== '' && item.badge !== 0 && (
+                <b className={`gcc-subtab-badge is-${item.badgeTone || 'default'}`}>{item.badge}</b>
+              )}
+            </button>
+          );
+        })}
+      </div>
+      {rightSlot && <div className="gcc-subtabs-right">{rightSlot}</div>}
+    </div>
+  );
+}
+
 export function EditableModelName({
   displayName,
   rawName,

@@ -29,9 +29,15 @@ services:
       MCP_API_KEY: ${MCP_API_KEY:-}
       MCP_REQUIRE_AUTH: ${MCP_REQUIRE_AUTH:-false}
       MCP_DEFAULT_ROLE: ${MCP_DEFAULT_ROLE:-admin}
+      EXTERNAL_API_KEY: ${EXTERNAL_API_KEY:-}
+      EXTERNAL_API_REQUIRE_AUTH: ${EXTERNAL_API_REQUIRE_AUTH:-false}
+      EXTERNAL_API_DEFAULT_ROLE: ${EXTERNAL_API_DEFAULT_ROLE:-admin}
+      GCC_ARTIFACTS_DIR: /app/data/artifacts
     command: [sh, -c, "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"]
     ports:
-      - "127.0.0.1:${API_PORT:-8088}:8000"
+      - "${API_BIND_HOST:-127.0.0.1}:${API_PORT:-8088}:8000"
+    volumes:
+      - artifacts_data:/app/data/artifacts
     depends_on:
       db:
         condition: service_healthy
@@ -94,3 +100,4 @@ services:
     restart: unless-stopped
 volumes:
   postgres_data:
+  artifacts_data:

@@ -1,17 +1,25 @@
 import {useMemo, useState} from 'react';
-import { CheckSquare, CircleNotch, Cpu, DotsSixVertical, DownloadSimple, Eject, Eye, EyeSlash, FlowArrow, Queue, Stack, WarningCircle, X } from '@phosphor-icons/react';
-import { formatBytes, modelDisplayName, type Job, type Node } from '../api';
+import { CheckSquare, CircleNotch, Cpu, Database, DotsSixVertical, DownloadSimple, Eject, Eye, EyeSlash, FlowArrow, Queue, SlidersHorizontal, Stack, Star, WarningCircle, X } from '@phosphor-icons/react';
+import { estimateModelVram, formatBytes, modelDisplayName, useFavoriteModels, useModelMemory, type Job, type Node } from '../api';
 import { useI18n } from '../i18n';
 import type { ModelActionHandler, ModelHiddenHandler, ModelRenameHandler } from './ModelControls';
+import { ComfyLoadDialog } from './ComfyLoadDialog';
 import { Badge, EditableModelName } from './ui';
 import { buildComfyDragPayload, useModelDrag } from './modelDrag';
 
 const NON_MODEL_FOLDERS = new Set(['custom_nodes', 'configs', 'datasets']);
-const LOADABLE_FOLDERS = new Set(['diffusion_models', 'unet_gguf', 'checkpoints']);
+const LOADABLE_FOLDERS = new Set(['diffusion_models', 'unet_gguf', 'checkpoints', 'text_encoders', 'clip']);
 const PRIORITY_FOLDERS = ['diffusion_models', 'checkpoints', 'unet_gguf', 'text_encoders', 'clip_gguf', 'vae', 'loras', 'controlnet', 'upscale_models'];
 const gpuLabel = (idx: number) => `GPU ${String(idx).padStart(2, '0')}`;
 const shortGpuLabel = (idx: number) => `GPU ${idx}`;
 const shortGpuName = (name: string) => name.replace(/^NVIDIA\s+(GeForce\s+)?/i, '');
+
+function folderToComfyKind(folder: string): 'diffusion' | 'diffusion_gguf' | 'checkpoint' | 'text_encoder' {
+  if (folder === 'unet_gguf') return 'diffusion_gguf';
+  if (folder === 'checkpoints') return 'checkpoint';
+  if (folder === 'text_encoders' || folder === 'clip') return 'text_encoder';
+  return 'diffusion';
+}
 
 function formatDeviceName(raw: string): string {
   const match = raw.match(/^cuda:(\d+)\s+(.+?)(?:\s*:\s*(.+))?$/i);
@@ -25,8 +33,12 @@ export function ComfyPanel({node,jobs,busy,onAction,onRename,onHiddenChange}:{no
   const [dismissedErrorId, setDismissedErrorId] = useState<string | null>(null);
   const [batchMode, setBatchMode] = useState(false);
   const [showHidden, setShowHidden] = useState(false);
+  const [onlyFavorites, setOnlyFavorites] = useState(false);
   const [checkedIds, setCheckedIds] = useState<string[]>([]);
+  const [configTarget, setConfigTarget] = useState<{ file: string; modelId: string; displayName: string; kind: 'diffusion' | 'diffusion_gguf' | 'checkpoint' | 'text_encoder'; shouldReplace: boolean } | null>(null);
   const { dragItem, startDrag, endDrag } = useModelDrag();
+  const { isFavorite, toggleFavorite } = useFavoriteModels();
+  const { getRecordedVramMb, getUsageCount, getLastUsedAt } = useModelMemory();
 
   const formatTargetDevice = (device?: string | null): string => {
     if (!device || device === 'default') return t('預設裝置', 'Default Device');
@@ -87,7 +99,37 @@ export function ComfyPanel({node,jobs,busy,onAction,onRename,onHiddenChange}:{no
   },0);
 
   const gpus=(node.metrics.gpus || []).filter((g): g is typeof g & {index:number} => typeof g.index==='number');
-  const canPickGpu=gpus.length>0 && comfy?.gpu_placement_supported!==false;
+  const canPickGpu=gpus.length>1 && comfy?.gpu_placement_supported!==false;
+  const bestFreeVramMb = useMemo(() => {
+    const frees = gpus
+      .filter(g => g.memory_total_mb != null && g.memory_used_mb != null && g.memory_total_mb > 0)
+      .map(g => Math.max(0, g.memory_total_mb! - g.memory_used_mb!));
+    return frees.length ? Math.max(...frees) : null;
+  }, [gpus]);
+  const activeModelMap = useMemo(() => {
+    const map = new Map<string, (typeof activeModels)[number]>();
+    for (const m of (comfy?.active_models || [])) map.set(m.name, m);
+    return map;
+  }, [comfy?.active_models]);
+  const sortedDiffusionFiles = useMemo(() => {
+    const base = onlyFavorites
+      ? visibleDiffusionFiles.filter(f => isFavorite(node.id, `comfyui:${f}`))
+      : visibleDiffusionFiles;
+    return [...base].sort((a, b) => {
+      const af = isFavorite(node.id, `comfyui:${a}`) ? 0 : 1;
+      const bf = isFavorite(node.id, `comfyui:${b}`) ? 0 : 1;
+      if (af !== bf) return af - bf;
+      const useDiff = getUsageCount(node.id, `comfyui:${b}`) - getUsageCount(node.id, `comfyui:${a}`);
+      if (useDiff !== 0) return useDiff;
+      const lastDiff = getLastUsedAt(node.id, `comfyui:${b}`).localeCompare(getLastUsedAt(node.id, `comfyui:${a}`));
+      if (lastDiff !== 0) return lastDiff;
+      return a.localeCompare(b);
+    });
+  }, [getLastUsedAt, getUsageCount, isFavorite, node.id, onlyFavorites, visibleDiffusionFiles]);
+  const comfyFavCount = useMemo(
+    () => visibleDiffusionFiles.filter(f => isFavorite(node.id, `comfyui:${f}`)).length,
+    [isFavorite, node.id, visibleDiffusionFiles],
+  );
 
   const latest=jobs.find(j=>j.model.startsWith('comfyui:') && j.parameters.model_action && j.parameters.target_node_id===node.id);
   const lastCompleted=jobs.find(j=>j.model.startsWith('comfyui:') && j.parameters.model_action && j.parameters.target_node_id===node.id && j.status==='completed');
@@ -117,9 +159,10 @@ export function ComfyPanel({node,jobs,busy,onAction,onRename,onHiddenChange}:{no
       ? { id: latest.id, dismissible: true, tone: 'error' as const, text: t(`ComfyUI 操作失敗：${latest.error || '請查看任務紀錄。'}`, `ComfyUI operation failed: ${latest.error ? translateApiText(latest.error) : 'see job log.'}`) }
       : null;
 
-  const renderLoadableRow = (file: string, allowCheck = false, hiddenMode = false) => {
+  const renderLoadableRow = (file: string, allowCheck = false, hiddenMode = false, folder = 'diffusion_models') => {
     const modelId = `comfyui:${file}`;
     const displayName = modelDisplayName(node, modelId, file);
+    const kind = folderToComfyKind(folder);
     const isPreloaded = preloadedModel === file;
     const isObservedActive = activeModelNames.has(file);
     const isLoaded = isPreloaded || isObservedActive;
@@ -140,11 +183,28 @@ export function ComfyPanel({node,jobs,busy,onAction,onRename,onHiddenChange}:{no
     const canDrag = !hiddenMode && canPickGpu && !disabled;
     const isSelfDragging = dragItem?.nodeId === node.id && dragItem.modelId === modelId;
     const sourceGpuIdx = isPreloaded && preloadedKey !== 'default' ? Number(preloadedKey) : null;
+    const starred = isFavorite(node.id, modelId);
+    const useCount = getUsageCount(node.id, modelId);
+    const activeInfo = activeModelMap.get(file);
+    const recordedMb = getRecordedVramMb(node.id, modelId);
+    const vramEst = estimateModelVram({
+      name: file,
+      runtime: 'comfyui',
+      recordedVramMb: recordedMb,
+      vramBytes: activeInfo?.vram_bytes,
+      totalBytes: activeInfo?.total_bytes,
+    });
+    const isTight = !isLoaded && vramEst.mb != null && bestFreeVramMb != null && vramEst.mb > bestFreeVramMb;
+    const vramLabel = vramEst.source === 'observed'
+      ? t(`實測 ${vramEst.gbText}`, `Live ${vramEst.gbText}`)
+      : vramEst.source === 'recorded'
+        ? t(`實測 ${vramEst.gbText}`, `Measured ${vramEst.gbText}`)
+        : t(`預估 ${vramEst.gbText}`, `Est. ${vramEst.gbText}`);
 
     return <li
       key={file}
       draggable={canDrag}
-      className={`gcc-comfy-model-row${isLoaded ? ' is-preloaded' : ''}${isChecked ? ' is-checked' : ''}${canDrag ? ' is-draggable-row' : ''}${isSelfDragging ? ' is-dragging' : ''}`}
+      className={`gcc-clean-row${isLoaded ? ' is-resident' : ''}${isChecked ? ' is-checked' : ''}${canDrag ? ' is-draggable-row' : ''}${isSelfDragging ? ' is-dragging' : ''}`}
       title={canDrag ? t(`拖曳 ${displayName} 至 GPU 卡片以指定裝置預載`, `Drag ${displayName} to a GPU card to preload on that device`) : undefined}
       onDragStart={e => {
         if (!canDrag) return;
@@ -152,20 +212,57 @@ export function ComfyPanel({node,jobs,busy,onAction,onRename,onHiddenChange}:{no
       }}
       onDragEnd={endDrag}
     >
-      {canDrag && <span className="gcc-drag-handle" aria-hidden="true"><DotsSixVertical size={14}/></span>}
-      {batchMode && allowCheck && <label className="gcc-batch-check">
-        <input type="checkbox" checked={isChecked} onChange={()=>toggleChecked(modelId)} aria-label={t(`選取 ${displayName}`, `Select ${displayName}`)}/>
-      </label>}
-      <div className="gcc-comfy-model-meta">
-        <EditableModelName
-          displayName={displayName}
-          rawName={file}
-          disabled={busy}
-          onSave={alias => onRename(node, modelId, alias)}
-        />
-        {statusTag && <span className="gcc-comfy-preloaded-tag">{statusTag}</span>}
+      <div className="gcc-clean-row-main">
+        {canDrag && <span className="gcc-drag-handle" aria-hidden="true"><DotsSixVertical size={14}/></span>}
+        {batchMode && allowCheck && <label className="gcc-batch-check">
+          <input type="checkbox" checked={isChecked} onChange={()=>toggleChecked(modelId)} aria-label={t(`選取 ${displayName}`, `Select ${displayName}`)}/>
+        </label>}
+        {!hiddenMode && <button
+          type="button"
+          className={`gcc-star-btn${starred ? ' is-starred' : ''}`}
+          aria-pressed={starred}
+          aria-label={starred ? t(`取消 ${displayName} 常用`, `Remove ${displayName} from favorites`) : t(`將 ${displayName} 設為常用`, `Pin ${displayName} as favorite`)}
+          title={starred ? t('取消常用', 'Remove from favorites') : t('設為常用', 'Set as favorite')}
+          onClick={e => { e.stopPropagation(); toggleFavorite(node.id, modelId); }}
+        ><Star size={15} weight={starred ? 'fill' : 'regular'}/></button>}
+        <span className={`gcc-model-dot${isLoaded ? ' is-loaded' : ''}`} style={{marginBlockStart: 0}} aria-hidden="true"/>
+        <div className="gcc-clean-row-copy">
+          <div className="gcc-clean-row-head">
+            <EditableModelName
+              displayName={displayName}
+              rawName={file}
+              disabled={busy}
+              onSave={alias => onRename(node, modelId, alias)}
+            />
+            {useCount > 0 && <span className="gcc-usage-badge" title={t(`累計使用 ${useCount} 次`, `Used ${useCount} times`)}>{t(`已用 ${useCount} 次`, `${useCount}×`)}</span>}
+          </div>
+          {statusTag && <div className="gcc-clean-row-sub"><span className="is-live">{statusTag}</span></div>}
+        </div>
       </div>
-      <div className="gcc-control-actions">
+      <div className="gcc-clean-row-actions">
+        {!hiddenMode && vramEst.mb != null && (
+          <span
+            className={`gcc-vram-est${vramEst.source === 'observed' ? ' is-observed' : isTight ? ' is-tight' : vramEst.source === 'recorded' ? ' is-recorded' : ''}`}
+            title={vramEst.source === 'observed' ? t(`ComfyUI 即時實測顯存 ${vramEst.gbText}`, `ComfyUI live VRAM ${vramEst.gbText}`) : vramEst.source === 'recorded' ? t(`來自上次實際載入的真實 VRAM 紀錄${isTight && bestFreeVramMb != null ? `；目前剩餘約 ${(bestFreeVramMb / 1024).toFixed(1)} GB` : ''}`, `Real VRAM recorded from previous load${isTight && bestFreeVramMb != null ? `; ~${(bestFreeVramMb / 1024).toFixed(1)} GB free` : ''}`) : t(`尚未載入過，依檔名規格預估；實際載入後將自動記錄真實顯存${isTight && bestFreeVramMb != null ? `。目前剩餘約 ${(bestFreeVramMb / 1024).toFixed(1)} GB` : ''}`, `Estimated before first load; real VRAM will be recorded once loaded${isTight && bestFreeVramMb != null ? `. ~${(bestFreeVramMb / 1024).toFixed(1)} GB free` : ''}`)}
+          >
+            <Database size={12}/>
+            {vramLabel}
+            {isTight && <small>· {t('顯存不足', 'Low VRAM')}</small>}
+          </span>
+        )}
+        {!hiddenMode && (
+          <button
+            type="button"
+            className="gcc-button gcc-button--quiet gcc-btn-sm"
+            disabled={disabled}
+            title={t(`設定 ${displayName} 的 ComfyUI 載入參數`, `Configure ComfyUI load parameters for ${displayName}`)}
+            aria-label={t(`設定 ${displayName} 載入參數`, `Configure load parameters for ${displayName}`)}
+            onClick={e => { e.stopPropagation(); setConfigTarget({ file, modelId, displayName, kind, shouldReplace }); }}
+          >
+            <SlidersHorizontal size={14}/>
+            {t('參數', 'Params')}
+          </button>
+        )}
         {hiddenMode ? (
           <button type="button" className="gcc-button gcc-btn-sm" disabled={busy} onClick={()=>onHiddenChange(node, [], [modelId])}>
             <Eye size={14}/>{t('恢復顯示', 'Unhide')}
@@ -204,7 +301,7 @@ export function ComfyPanel({node,jobs,busy,onAction,onRename,onHiddenChange}:{no
           </div>
           {isLoaded && <button
             type="button"
-            className="gcc-button gcc-button--unload gcc-btn-sm"
+            className="gcc-button gcc-btn-unload-clean"
             disabled={disabled}
             aria-label={t(`卸載 ${displayName}`, `Unload ${displayName}`)}
             onClick={()=>onAction(node, modelId, 'unload')}
@@ -214,87 +311,92 @@ export function ComfyPanel({node,jobs,busy,onAction,onRename,onHiddenChange}:{no
           </button>}
         </> : <button
           type="button"
-          className={`gcc-button${isLoaded ? ' gcc-button--unload' : ' gcc-button--load'}`}
+          className={`gcc-button ${isLoaded ? 'gcc-btn-unload-clean' : 'gcc-btn-load-clean'}`}
           disabled={disabled}
-          aria-label={`${isLoaded ? t('卸載', 'Unload') : t('載入', 'Load')} ${displayName}`}
+          aria-label={`${isLoaded ? t('卸載', 'Unload') : t('預載', 'Preload')} ${displayName}`}
           onClick={()=>onAction(node, modelId, isLoaded ? 'unload' : 'load', undefined, !isLoaded && shouldReplace)}
         >
           {operation ? <CircleNotch size={14} className="gcc-spin"/> : isLoaded ? <Eject size={14}/> : <DownloadSimple size={14}/>}
-          {operation ? (operation==='load' ? t('載入中', 'Loading') : t('卸載中', 'Unloading')) : isLoaded ? t('卸載', 'Unload') : t('載入', 'Load')}
+          {operation ? (operation==='load' ? t('載入中', 'Loading') : t('卸載中', 'Unloading')) : isLoaded ? t('卸載', 'Unload') : t('預載', 'Preload')}
         </button>}
       </div>
     </li>;
   };
 
-  return <section className="gcc-comfy" aria-label={t(`${node.name} ComfyUI 狀態`, `${node.name} ComfyUI status`)}>
-    <div className="gcc-comfy-head">
-      <FlowArrow size={23}/>
-      <h4>ComfyUI</h4>
-      <Badge value={node.status==='offline' || comfy?.status!=='online' ? 'offline' : 'online'}/>
-      {comfy?.version && <span className="gcc-muted">v{comfy.version}</span>}
-      {comfy?.status==='online' && <button type="button" className="gcc-button gcc-button--quiet gcc-comfy-free-btn" disabled={disabled} onClick={()=>onAction(node,'comfyui:*','unload')}>
-        {isUnloadingAll ? <CircleNotch size={14} className="gcc-spin"/> : <Eject size={14}/>}{isUnloadingAll ? t('釋放中', 'Freeing') : t('釋放顯存', 'Free VRAM')}
-      </button>}
+  return <section className="gcc-model-card" aria-label={t(`${node.name} ComfyUI 狀態`, `${node.name} ComfyUI status`)}>
+    <div className="gcc-model-card-bar">
+      <div className="gcc-model-card-title">
+        <FlowArrow size={18} style={{color:'var(--color-accent)',flexShrink:0}}/>
+        <h4>ComfyUI</h4>
+        <Badge value={node.status==='offline' || comfy?.status!=='online' ? 'offline' : 'online'}/>
+        {comfy?.version && <code className="gcc-muted">v{comfy.version}</code>}
+      </div>
+      <div className="gcc-model-card-tools">
+        {comfy?.status==='online' && <span className="gcc-comfy-inline-stats">
+          <span>{t('執行中', 'Running')} <b>{comfy.queue_status==='online' ? comfy.running?.length ?? 0 : '—'}</b></span>
+          <span>{t('等待中', 'Pending')} <b>{comfy.queue_status==='online' ? comfy.pending?.length ?? 0 : '—'}</b></span>
+        </span>}
+        {comfy?.status==='online' && <button type="button" className="gcc-button gcc-btn-unload-clean" disabled={disabled} onClick={()=>onAction(node,'comfyui:*','unload')}>
+          {isUnloadingAll ? <CircleNotch size={14} className="gcc-spin"/> : <Eject size={14}/>}{isUnloadingAll ? t('釋放中', 'Freeing') : t('釋放顯存', 'Free VRAM')}
+        </button>}
+      </div>
     </div>
-    {!comfy || (comfy.status!=='online' && !allGroups.length) ? <p className="gcc-muted">{comfy ? t('無法連接 ComfyUI，且未偵測到磁碟模型目錄；請確認服務或 COMFYUI_MODELS_DIR 設定。', 'Unable to reach ComfyUI and no disk model directory detected; check service or COMFYUI_MODELS_DIR.') : t('等待 Agent 讀取 ComfyUI。', 'Waiting for host agent to inspect ComfyUI.')}</p> : <>
-      {comfy.status!=='online' && <p className="gcc-muted">{t(`ComfyUI 服務未啟動，以下清單直接讀取自磁碟目錄${comfy.models_dir ? `（${comfy.models_dir}）` : ''}；啟動服務後可預載與釋放快取。`, `ComfyUI service is offline; listing models directly from disk${comfy.models_dir ? ` (${comfy.models_dir})` : ''}. Start ComfyUI to preload or free cache.`)}</p>}
-      {node.status==='offline' && <p className="gcc-muted">{t('主機離線，以下為最後回報資料。', 'Host offline — showing last reported snapshot.')}</p>}
-      {comfy.status==='online' && <>
-        <div className="gcc-comfy-counts"><span><Queue size={18}/>{t('執行中', 'Running')} <strong>{comfy.queue_status==='online' ? comfy.running?.length ?? 0 : '—'}</strong></span><span>{t('等待中', 'Pending')} <strong>{comfy.queue_status==='online' ? comfy.pending?.length ?? 0 : '—'}</strong></span></div>
-        {activeModels.length > 0 && <div className="gcc-comfy-active" aria-label={activeModelsTitle}>
-          <div className="gcc-comfy-section-head">
-            <span className="gcc-comfy-section-label"><Stack size={15}/>{activeModelsTitle}</span>
-            <span className="gcc-badge">{activeModels.length}</span>
-          </div>
-          <ul className="gcc-comfy-active-list">
-            {activeModels.map((m, i) => {
-              const isPrimary = m.role === 'diffusion' || m.role === 'checkpoint';
-              const display = modelDisplayName(node, `comfyui:${m.name}`, m.name);
-              const hasVram = m.vram_bytes != null;
-              const vramBytes = m.vram_bytes ?? 0;
-              const offloadedBytes = m.offloaded_bytes ?? 0;
-              const showOffload = hasVram && offloadedBytes >= 64 * 1024 ** 2;
-              return <li key={`${m.name}-${i}`}>
-                <div className="gcc-gpu-proc-model-left">
-                  <span className={`gcc-comfy-role${isPrimary ? ' is-primary' : ''}`}>{comfyRoleLabel(m.role)}</span>
-                  <span className="gcc-comfy-active-name" title={m.name}>{display}</span>
-                </div>
-                {hasVram && <span className="gcc-gpu-proc-mem-group">
-                  {m.gpu_index != null && gpus.length > 1 && <code className="gcc-gpu-proc-mem is-device">{shortGpuLabel(m.gpu_index)}</code>}
-                  {vramBytes > 0 ? <>
-                    <code className="gcc-gpu-proc-mem is-vram">{formatBytes(vramBytes)}</code>
-                    {showOffload && <code className="gcc-gpu-proc-mem is-offload">+{formatBytes(offloadedBytes)} RAM</code>}
-                  </> : (
-                    <code className="gcc-gpu-proc-mem is-offload">RAM {formatBytes(offloadedBytes || m.total_bytes)}</code>
-                  )}
-                </span>}
-              </li>;
-            })}
-          </ul>
-        </div>}
-        {comfy.queue_status!=='online' ? <p className="gcc-muted">{t('暫時無法取得佇列。', 'Queue temporarily unavailable.')}</p> : ((comfy.running?.length || 0)+(comfy.pending?.length || 0)>0) && <details className="gcc-disclosure"><summary>{t('查看服務佇列', 'View Service Queue')}</summary><div><ul className="gcc-comfy-queue">{comfy.running?.map(j=><li key={j.id}>{t('執行中', 'Running')} <code>{j.id}</code></li>)}{comfy.pending?.map(j=><li key={j.id}>{t('等待中', 'Pending')} <code>{j.id}</code></li>)}</ul></div></details>}
-      </>}
 
-      {statusBanner && <div role="status" className={`gcc-model-op-banner gcc-model-op-banner--${statusBanner.tone}`}>
+    {!comfy || (comfy.status!=='online' && !allGroups.length) ? <p className="gcc-comfy-empty-pad">{comfy ? t('無法連接 ComfyUI，且未偵測到磁碟模型目錄。', 'Unable to reach ComfyUI and no disk model directory detected.') : t('等待 Agent 讀取 ComfyUI。', 'Waiting for host agent to inspect ComfyUI.')}</p> : <>
+      {statusBanner && <div className="gcc-model-banner-wrap"><div role="status" className={`gcc-model-op-banner gcc-model-op-banner--${statusBanner.tone}`}>
         {statusBanner.tone==='info' ? <CircleNotch size={15} className="gcc-spin"/> : <WarningCircle size={15}/>}
         <span>{statusBanner.text}</span>
         {statusBanner.dismissible && <button type="button" className="gcc-icon-button gcc-banner-close" aria-label={t('關閉訊息', 'Dismiss message')} onClick={()=>setDismissedErrorId(statusBanner.id)}><X size={14}/></button>}
-      </div>}
+      </div></div>}
 
-      {comfy.models_status==='unavailable' ? <p className="gcc-muted">{t('暫時無法取得模型清單。', 'Model catalog temporarily unavailable.')}</p> : <div className="gcc-comfy-featured">
-        <div className="gcc-comfy-section-head">
-          <span className="gcc-comfy-section-label"><Stack size={15}/>{effectiveShowHidden ? t('已隱藏模型', 'Hidden Models') : 'Diffusion Models'}</span>
+      {comfy.status==='online' && activeModels.length > 0 && <>
+        <div className="gcc-clean-group-label">
+          <span>{activeModelsTitle}</span>
+          <span>{activeModels.length}</span>
+        </div>
+        <ul className="gcc-clean-list">
+          {activeModels.map((m, i) => {
+            const isPrimary = m.role === 'diffusion' || m.role === 'checkpoint';
+            const display = modelDisplayName(node, `comfyui:${m.name}`, m.name);
+            const hasVram = m.vram_bytes != null;
+            const vramBytes = m.vram_bytes ?? 0;
+            const offloadedBytes = m.offloaded_bytes ?? 0;
+            const showOffload = hasVram && offloadedBytes >= 64 * 1024 ** 2;
+            return <li key={`${m.name}-${i}`} className="gcc-clean-row is-resident">
+              <div className="gcc-clean-row-main">
+                <span className={`gcc-comfy-role${isPrimary ? ' is-primary' : ''}`}>{comfyRoleLabel(m.role)}</span>
+                <span className="gcc-gpu-proc-compact-name" title={m.name}>{display}</span>
+              </div>
+              {hasVram && <div className="gcc-clean-row-actions">
+                {m.gpu_index != null && gpus.length > 1 && <code className="gcc-gpu-proc-mem is-device">{shortGpuLabel(m.gpu_index)}</code>}
+                {vramBytes > 0 ? <>
+                  <code className="gcc-gpu-proc-mem is-vram">{formatBytes(vramBytes)}</code>
+                  {showOffload && <code className="gcc-gpu-proc-mem is-offload">+{formatBytes(offloadedBytes)} RAM</code>}
+                </> : (
+                  <code className="gcc-gpu-proc-mem is-offload">RAM {formatBytes(offloadedBytes || m.total_bytes)}</code>
+                )}
+              </div>}
+            </li>;
+          })}
+        </ul>
+      </>}
+
+      {comfy.models_status!=='unavailable' && <>
+        <div className="gcc-clean-group-label">
+          <span>{effectiveShowHidden ? t('已隱藏模型', 'Hidden Models') : 'Diffusion Models'} ({effectiveShowHidden ? hiddenLoadableFiles.length : (diffusionGroup?.status==='online' ? sortedDiffusionFiles.length : 0)})</span>
           <div className="gcc-comfy-section-tools">
+            {!effectiveShowHidden && visibleDiffusionFiles.length > 0 && <button type="button" className={`gcc-filter-pill${onlyFavorites ? ' is-active' : ''}`} onClick={()=>setOnlyFavorites(v=>!v)}>
+              <Star size={12} weight={onlyFavorites || comfyFavCount > 0 ? 'fill' : 'regular'}/>{t('常用', 'Fav')}{comfyFavCount > 0 && <span>{comfyFavCount}</span>}
+            </button>}
             {hiddenLoadableFiles.length > 0 && <button type="button" className={`gcc-filter-pill${effectiveShowHidden ? ' is-active' : ''}`} onClick={()=>{ setShowHidden(v=>!v); setCheckedIds([]); }}>
               <EyeSlash size={12}/>{t('已隱藏', 'Hidden')}<span>{hiddenLoadableFiles.length}</span>
             </button>}
             {(visibleDiffusionFiles.length > 0 || effectiveShowHidden) && <button type="button" className={`gcc-filter-pill${batchMode ? ' is-active' : ''}`} onClick={()=>{ setBatchMode(v=>!v); setCheckedIds([]); }}>
               <CheckSquare size={12}/>{batchMode ? t('完成', 'Done') : t('批次', 'Batch')}
             </button>}
-            <span className="gcc-badge">{effectiveShowHidden ? hiddenLoadableFiles.length : (diffusionGroup?.status==='online' ? visibleDiffusionFiles.length : '—')}</span>
           </div>
         </div>
-        {batchMode && <div className="gcc-batch-bar gcc-batch-bar--compact" role="region" aria-label={t('ComfyUI 批次隱藏操作列', 'ComfyUI batch hide bar')}>
+        {batchMode && <div className="gcc-model-filter-drawer" role="region" aria-label={t('ComfyUI 批次隱藏操作列', 'ComfyUI batch hide bar')}>
           <button type="button" className="gcc-button gcc-btn-sm" onClick={toggleAll} disabled={!batchScopeIds.length}>{allChecked ? t('取消全選', 'Deselect All') : t('全選', 'Select All')}</button>
           <span className="gcc-batch-count">{t('已選', 'Selected')} <strong>{activeChecked.length}</strong></span>
           <div className="gcc-batch-actions">
@@ -305,27 +407,41 @@ export function ComfyPanel({node,jobs,busy,onAction,onRename,onHiddenChange}:{no
           </div>
         </div>}
         {effectiveShowHidden ? (
-          <ul className="gcc-comfy-load-list">{hiddenLoadableFiles.map(item => renderLoadableRow(item.file, true, true))}</ul>
-        ) : diffusionGroup && diffusionGroup.status==='online' && visibleDiffusionFiles.length ? (
-          <ul className="gcc-comfy-load-list">{visibleDiffusionFiles.map(f => renderLoadableRow(f, true, false))}</ul>
+          <ul className="gcc-clean-list">{hiddenLoadableFiles.map(item => renderLoadableRow(item.file, true, true, item.folder))}</ul>
+        ) : diffusionGroup && diffusionGroup.status==='online' && sortedDiffusionFiles.length ? (
+          <ul className="gcc-clean-list">{sortedDiffusionFiles.map(f => renderLoadableRow(f, true, false, 'diffusion_models'))}</ul>
         ) : (
-          <p className="gcc-muted">{diffusionGroup?.status==='unavailable' ? t('無法讀取 diffusion_models。', 'Unable to read diffusion_models.') : hiddenLoadableFiles.length ? t('Diffusion Models 已全部隱藏，可點上方「已隱藏」恢復。', 'All diffusion models are hidden. Click "Hidden" above to restore.') : t('目前沒有 diffusion_models 檔案。', 'No files in diffusion_models.')}</p>
+          <p className="gcc-comfy-empty-pad">{onlyFavorites ? t('尚未設定任何常用 ComfyUI 模型，點選星號即可加入。', 'No favorite ComfyUI models yet. Click the star next to any model.') : diffusionGroup?.status==='unavailable' ? t('無法讀取 diffusion_models。', 'Unable to read diffusion_models.') : hiddenLoadableFiles.length ? t('Diffusion Models 已全部隱藏，可點「已隱藏」恢復。', 'All diffusion models are hidden.') : t('目前沒有 diffusion_models 檔案。', 'No files in diffusion_models.')}</p>
         )}
-        {!effectiveShowHidden && diffusionGroup?.truncated && <p className="gcc-muted">{t('僅顯示前 200 筆。', 'Showing first 200 entries.')}</p>}
-      </div>}
+      </>}
 
-      {comfy.models_status!=='unavailable' && (populatedOthers.length>0 || auxGroups.length>0) && <details className="gcc-disclosure"><summary><Stack size={18}/>{t('其他模型分類', 'Other Model Categories')}<span>{t(`${otherModelsCount} 個模型 · ${populatedOthers.length} 個分類`, `${otherModelsCount} models · ${populatedOthers.length} folders`)}</span></summary><div>
-        {comfy.models_status==='partial' && <p className="gcc-muted">{t('部分分類無法讀取或超出顯示上限。', 'Some categories could not be read or exceeded the display cap.')}</p>}
-        {populatedOthers.map(group=>{
-          const isLoadable = LOADABLE_FOLDERS.has(group.folder);
-          const files = isLoadable ? (group.files || []).filter(f => !hiddenSet.has(`comfyui:${f}`)) : (group.files || []);
-          return <details className="gcc-disclosure" key={group.folder}><summary>{group.folder}<span>{group.status==='online' ? (isLoadable ? files.length : group.count) : t('無法讀取', 'Unavailable')}</span></summary><div>{files.length ? (isLoadable ? <ul className="gcc-comfy-load-list">{files.map(f => renderLoadableRow(f, false, false))}</ul> : <ul className="gcc-comfy-models">{files.map(file=><li key={file}>{file}</li>)}</ul>) : <p className="gcc-muted">{t('此分類沒有顯示中的模型。', 'No visible models in this category.')}</p>}{group.truncated && <p className="gcc-muted">{t('僅顯示前 200 筆。', 'Showing first 200 entries.')}</p>}</div></details>;
-        })}
-        {emptyModelFolders>0 && <p className="gcc-loaded-note">{t(`已隱藏 ${emptyModelFolders} 個沒有檔案的空模型分類。`, `${emptyModelFolders} empty model folder(s) hidden.`)}</p>}
-        {!!auxGroups.length && <details className="gcc-disclosure"><summary>{t('其他 ComfyUI 目錄（非模型）', 'Other ComfyUI Folders (Non-model)')}<span>{auxGroups.map(g=>`${g.folder} ${g.count}`).join(' · ')}</span></summary><div>{auxGroups.map(group=><details className="gcc-disclosure" key={group.folder}><summary>{group.folder}<span>{group.count}</span></summary><div><ul className="gcc-comfy-models">{group.files.map(file=><li key={file}>{file}</li>)}</ul>{group.truncated && <p className="gcc-muted">{t('僅顯示前 200 筆。', 'Showing first 200 entries.')}</p>}</div></details>)}</div></details>}
-      </div></details>}
-      {!!comfy.devices?.length && <div className="gcc-comfy-devices"><span className="gcc-comfy-section-label"><Cpu size={15}/>{t('ComfyUI 裝置顯存（服務回報可用 / 總容量）', 'ComfyUI Device VRAM (Free / Total)')}</span><ul>{comfy.devices.map((device,i)=><li key={i}><strong>{formatDeviceName(device.name)}</strong><code>{(device.vram_free/1024**3).toFixed(1)} / {(device.vram_total/1024**3).toFixed(1)} GiB {t('可用', 'free')}</code></li>)}</ul></div>}
-      <p className="gcc-loaded-note">{node.maintenance ? t('主機已停止接單，恢復後才能操作。', 'Host is in maintenance mode; resume scheduling to operate.') : !node.capabilities.includes('comfyui.model_control') ? t('請更新並重啟主機 Agent 以啟用 ComfyUI 模型載入與卸載。', 'Update and restart the host agent to enable ComfyUI model load/unload.') : t('點選模型列上的 GPU 按鈕可直接預載至 ComfyUI 快取並指定裝置；批次隱藏僅從列表移除顯示，不會刪除硬碟檔案。', 'Click a GPU button on any model row to preload onto that ComfyUI device; batch hide only removes items from this view.')}</p>
+      <div className="gcc-comfy-extras">
+        {comfy.status==='online' && ((comfy.running?.length || 0)+(comfy.pending?.length || 0)>0) && <details className="gcc-disclosure"><summary><Queue size={16}/>{t('服務佇列', 'Service Queue')}<span>{(comfy.running?.length || 0)+(comfy.pending?.length || 0)}</span></summary><div><ul className="gcc-comfy-queue">{comfy.running?.map(j=><li key={j.id}>{t('執行中', 'Running')} <code>{j.id}</code></li>)}{comfy.pending?.map(j=><li key={j.id}>{t('等待中', 'Pending')} <code>{j.id}</code></li>)}</ul></div></details>}
+        {comfy.models_status!=='unavailable' && (populatedOthers.length>0 || auxGroups.length>0) && <details className="gcc-disclosure"><summary><Stack size={16}/>{t('其他模型分類', 'Other Model Categories')}<span>{t(`${otherModelsCount} 個模型 · ${populatedOthers.length} 分類`, `${otherModelsCount} models · ${populatedOthers.length} folders`)}</span></summary><div>
+          {populatedOthers.map(group=>{
+            const isLoadable = LOADABLE_FOLDERS.has(group.folder);
+            const files = isLoadable ? (group.files || []).filter(f => !hiddenSet.has(`comfyui:${f}`)) : (group.files || []);
+            return <details className="gcc-disclosure" key={group.folder}><summary>{group.folder}<span>{group.status==='online' ? (isLoadable ? files.length : group.count) : t('無法讀取', 'Unavailable')}</span></summary><div>{files.length ? (isLoadable ? <ul className="gcc-clean-list">{files.map(f => renderLoadableRow(f, false, false, group.folder))}</ul> : <ul className="gcc-comfy-models">{files.map(file=><li key={file}>{file}</li>)}</ul>) : <p className="gcc-muted">{t('此分類沒有顯示中的模型。', 'No visible models in this category.')}</p>}</div></details>;
+          })}
+          {emptyModelFolders>0 && <p className="gcc-muted" style={{marginBlockStart:8}}>{t(`已略過 ${emptyModelFolders} 個空資料夾。`, `${emptyModelFolders} empty folder(s) hidden.`)}</p>}
+          {!!auxGroups.length && <details className="gcc-disclosure"><summary>{t('其他 ComfyUI 目錄', 'Other ComfyUI Folders')}<span>{auxGroups.map(g=>`${g.folder} ${g.count}`).join(' · ')}</span></summary><div>{auxGroups.map(group=><details className="gcc-disclosure" key={group.folder}><summary>{group.folder}<span>{group.count}</span></summary><div><ul className="gcc-comfy-models">{group.files.map(file=><li key={file}>{file}</li>)}</ul></div></details>)}</div></details>}
+        </div></details>}
+        {!!comfy.devices?.length && <details className="gcc-disclosure"><summary><Cpu size={16}/>{t('ComfyUI 裝置顯存', 'ComfyUI Device VRAM')}<span>{comfy.devices.length}</span></summary><div><div className="gcc-comfy-devices" style={{marginBlock:0,paddingBlockStart:0,borderBlockStart:0}}><ul>{comfy.devices.map((device,i)=><li key={i}><strong>{formatDeviceName(device.name)}</strong><code>{(device.vram_free/1024**3).toFixed(1)} / {(device.vram_total/1024**3).toFixed(1)} GiB {t('可用', 'free')}</code></li>)}</ul></div></div></details>}
+      </div>
     </>}
+    {configTarget && (
+      <ComfyLoadDialog
+        node={node}
+        modelId={configTarget.modelId}
+        displayName={configTarget.displayName}
+        modelKind={configTarget.kind}
+        shouldReplaceDefault={configTarget.shouldReplace}
+        busy={busy}
+        onClose={() => setConfigTarget(null)}
+        onApply={(gpuIndices, replace, opts) => {
+          onAction(node, configTarget.modelId, 'load', gpuIndices, replace, null, opts);
+        }}
+      />
+    )}
   </section>;
 }

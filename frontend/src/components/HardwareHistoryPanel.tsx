@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Bell,
+  CaretDown,
   Check,
   CheckCircle,
   CircleNotch,
@@ -38,22 +39,20 @@ import {
 import { Empty, Skeleton } from './ui';
 
 const RANGES: { id: EnergyRange; zh: string; en: string }[] = [
-  { id: '1h', zh: '1小時', en: '1H' },
-  { id: '6h', zh: '6小時', en: '6H' },
-  { id: '24h', zh: '24小時', en: '24H' },
+  { id: '24h', zh: '今天', en: '24H' },
   { id: '7d', zh: '7天', en: '7D' },
   { id: '30d', zh: '30天', en: '30D' },
-  { id: '90d', zh: '90天', en: '90D' },
-  { id: 'all', zh: '全部', en: 'ALL' },
+  { id: 'all', zh: '全部', en: 'All' },
 ];
 
 export function HardwareHistoryPanel({ nodes }: { nodes: Node[] }) {
   const { t, isZh, formatTime } = useI18n();
   const [range, setRange] = useState<EnergyRange>('24h');
+  const [hwTab, setHwTab] = useState<'gpu' | 'cpu'>('gpu');
   const [nodeFilter, setNodeFilter] = useState('');
   const [gpuFilter, setGpuFilter] = useState('');
   const [includeSimulated, setIncludeSimulated] = useState(false);
-  const [chartMode, setChartMode] = useState<TelemetryChartMode>('thermal');
+  const [gpuChartMode, setGpuChartMode] = useState<'thermal' | 'compute'>('thermal');
   const [sevFilter, setSevFilter] = useState<'all' | 'critical' | 'warning' | 'info'>('all');
   const [analytics, setAnalytics] = useState<HardwareAnalytics | null>(null);
   const [error, setError] = useState('');
@@ -147,10 +146,44 @@ export function HardwareHistoryPanel({ nodes }: { nodes: Node[] }) {
     }
   };
 
-  const gradeLabel = (g: 'healthy' | 'watch' | 'hot') => {
-    if (g === 'hot') return t('高溫／壓力警戒', 'Thermal / VRAM Alert');
-    if (g === 'watch') return t('留意觀察', 'Watch');
-    return t('健康穩定', 'Healthy');
+  const gpuStatusFor = (
+    tempC: number | null | undefined,
+    vramPct: number | null | undefined,
+  ): { label: string; tone: 'is-accent' | 'is-warn' | 'is-error'; detail: string } => {
+    const tWarn = analytics?.thresholds.gpu_temp_warn_c ?? 76;
+    const tCrit = analytics?.thresholds.gpu_temp_crit_c ?? 83;
+    const vWarn = analytics?.thresholds.gpu_vram_warn_pct ?? 88;
+    const vCrit = analytics?.thresholds.gpu_vram_crit_pct ?? 95;
+    const hot = tempC != null && tempC >= tWarn;
+    const vramFull = vramPct != null && vramPct >= vWarn;
+    const crit = (tempC != null && tempC >= tCrit) || (vramPct != null && vramPct >= vCrit);
+
+    if (hot && vramFull) {
+      return {
+        label: t('高溫・顯存滿載', 'Hot · VRAM Full'),
+        tone: 'is-error',
+        detail: `${tempC!.toFixed(0)}°C · VRAM ${vramPct!.toFixed(0)}%`,
+      };
+    }
+    if (hot) {
+      return {
+        label: t('高溫', 'High Temp'),
+        tone: crit ? 'is-error' : 'is-warn',
+        detail: `${tempC!.toFixed(0)}°C (≥${tWarn}°C)`,
+      };
+    }
+    if (vramFull) {
+      return {
+        label: t('顯存滿載', 'VRAM Full'),
+        tone: crit ? 'is-error' : 'is-warn',
+        detail: `VRAM ${vramPct!.toFixed(0)}% (≥${vWarn}%)`,
+      };
+    }
+    return {
+      label: t('正常', 'Normal'),
+      tone: 'is-accent',
+      detail: t('溫度與顯存正常', 'Temp & VRAM OK'),
+    };
   };
 
   if (!analytics && !error) {
@@ -160,12 +193,49 @@ export function HardwareHistoryPanel({ nodes }: { nodes: Node[] }) {
   const sum = analytics?.summary;
   const filteredEvents = (analytics?.events || []).filter(e => sevFilter === 'all' || e.severity === sevFilter);
   const unackedTotal = (sum?.unacked_critical || 0) + (sum?.unacked_warning || 0);
+  const hostProfiles = analytics?.host_profiles || [];
+  const gpuProfiles = analytics?.gpu_profiles || [];
+  const liveTemps = gpuProfiles.map(g => g.live?.temperature_c).filter((v): v is number => v != null);
+  const liveVramPcts = gpuProfiles
+    .map(g => (g.live?.memory_used_mb != null && g.live?.memory_total_mb ? (g.live.memory_used_mb / g.live.memory_total_mb) * 100 : null))
+    .filter((v): v is number => v != null);
+  const effectiveTempC = liveTemps.length ? Math.max(...liveTemps) : sum?.thermal.p95_c;
+  const effectiveVramPct = liveVramPcts.length ? Math.max(...liveVramPcts) : sum?.vram.p95_pct;
+  const gpuStatus = gpuStatusFor(effectiveTempC, effectiveVramPct);
+  const cpuTemps = hostProfiles.map(h => h.avg_cpu_temp_c).filter((v): v is number => v != null);
+  const maxCpuTemps = hostProfiles.map(h => h.max_cpu_temp_c).filter((v): v is number => v != null);
+  const avgCpuTemp = cpuTemps.length ? cpuTemps.reduce((a, b) => a + b, 0) / cpuTemps.length : null;
+  const maxCpuTemp = maxCpuTemps.length ? Math.max(...maxCpuTemps) : null;
+  const primaryHost = hostProfiles[0] || null;
+  const chartMode: TelemetryChartMode = hwTab === 'cpu' ? 'system' : gpuChartMode;
 
   return (
     <section className="gcc-energy" aria-label={t('硬體歷史狀態追蹤與後台診斷', 'Hardware Status History and Diagnostics')}>
-      {/* Control Toolbar */}
+      {/* Control Toolbar: GPU / CPU switcher + Range pills */}
       <div className="gcc-energy-toolbar">
         <div className="gcc-energy-toolbar-left">
+          <div className="gcc-chart-mode-switch" role="tablist" aria-label={t('選擇追蹤硬體', 'Select hardware type')}>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={hwTab === 'gpu'}
+              className={hwTab === 'gpu' ? 'is-active' : ''}
+              onClick={() => setHwTab('gpu')}
+            >
+              <Pulse size={15} />
+              GPU
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={hwTab === 'cpu'}
+              className={hwTab === 'cpu' ? 'is-active' : ''}
+              onClick={() => setHwTab('cpu')}
+            >
+              <Cpu size={15} />
+              CPU
+            </button>
+          </div>
           <div className="gcc-range-group" role="group" aria-label={t('追蹤時間區間', 'Tracking time range')}>
             {RANGES.map(r => (
               <button
@@ -179,24 +249,28 @@ export function HardwareHistoryPanel({ nodes }: { nodes: Node[] }) {
               </button>
             ))}
           </div>
-          <label className="gcc-energy-node-select">
-            <span className="sr-only">{t('篩選主機', 'Filter host')}</span>
-            <select value={nodeFilter} onChange={e => setNodeFilter(e.target.value)}>
-              <option value="">{t('全部主機', 'All Hosts')}</option>
-              {(analytics?.available_nodes || []).map(n => (
-                <option key={n.id} value={n.id}>{n.name}</option>
-              ))}
-            </select>
-          </label>
-          <label className="gcc-energy-node-select">
-            <span className="sr-only">{t('篩選顯示卡', 'Filter GPU')}</span>
-            <select value={gpuFilter} onChange={e => setGpuFilter(e.target.value)}>
-              <option value="">{t('全部 GPU', 'All GPUs')}</option>
-              {(analytics?.available_gpu_indices || []).map(idx => (
-                <option key={idx} value={String(idx)}>GPU {String(idx).padStart(2, '0')}</option>
-              ))}
-            </select>
-          </label>
+          {(analytics?.available_nodes?.length || 0) > 1 && (
+            <label className="gcc-energy-node-select">
+              <span className="sr-only">{t('篩選主機', 'Filter host')}</span>
+              <select value={nodeFilter} onChange={e => setNodeFilter(e.target.value)}>
+                <option value="">{t('全部主機', 'All Hosts')}</option>
+                {(analytics?.available_nodes || []).map(n => (
+                  <option key={n.id} value={n.id}>{n.name}</option>
+                ))}
+              </select>
+            </label>
+          )}
+          {hwTab === 'gpu' && (analytics?.available_gpu_indices?.length || 0) > 1 && (
+            <label className="gcc-energy-node-select">
+              <span className="sr-only">{t('篩選顯示卡', 'Filter GPU')}</span>
+              <select value={gpuFilter} onChange={e => setGpuFilter(e.target.value)}>
+                <option value="">{t('全部 GPU', 'All GPUs')}</option>
+                {(analytics?.available_gpu_indices || []).map(idx => (
+                  <option key={idx} value={String(idx)}>GPU {String(idx).padStart(2, '0')}</option>
+                ))}
+              </select>
+            </label>
+          )}
           {hasDemoNodes && (
             <label className="gcc-energy-sim-toggle">
               <input
@@ -243,320 +317,328 @@ export function HardwareHistoryPanel({ nodes }: { nodes: Node[] }) {
             </div>
           )}
 
-          {/* 6-Card Fleet Health KPI Strip */}
-          <div className="gcc-energy-kpis">
-            <article className={`gcc-kpi-card ${sum.health_score >= 85 ? 'is-accent' : sum.health_score >= 65 ? 'is-warn' : 'is-error'}`}>
-              <div className="gcc-kpi-head">
-                <span><ShieldCheck size={15} />{t('硬體健康評分', 'Fleet Health Score')}</span>
-                <span className={`gcc-tier-pill ${unackedTotal > 0 ? 'is-peak' : 'is-off_peak'}`}>
-                  {unackedTotal > 0 ? `${unackedTotal} ${t('待確認', 'open')}` : t('正常', 'Nominal')}
-                </span>
-              </div>
-              <div className="gcc-kpi-val">
-                <strong>{sum.health_score}</strong>
-                <span>/ 100</span>
-              </div>
-              <p className="gcc-kpi-sub">
-                {t('危急', 'Crit')} {sum.unacked_critical} · {t('警戒', 'Warn')} {sum.unacked_warning} · {sum.sample_count.toLocaleString()} {t('筆紀錄', 'samples')}
-              </p>
-            </article>
-
-            <article className="gcc-kpi-card is-warn">
-              <div className="gcc-kpi-head">
-                <span><Thermometer size={15} />{t('GPU 溫度統計', 'GPU Thermal Profile')}</span>
-                {sum.thermal.max_c != null && <code>{t('峰', 'Max')} {sum.thermal.max_c.toFixed(0)}°C</code>}
-              </div>
-              <div className="gcc-kpi-val">
-                <strong>{sum.thermal.mean_c != null ? sum.thermal.mean_c.toFixed(1) : '—'}</strong>
-                <span>°C {t('均溫', 'avg')}</span>
-              </div>
-              <p className="gcc-kpi-sub">
-                P95 {sum.thermal.p95_c != null ? `${sum.thermal.p95_c.toFixed(0)}°C` : '—'}
-                {sum.thermal.avg_fan_pct != null && ` · ${t('風扇', 'Fan')} ${sum.thermal.avg_fan_pct.toFixed(0)}%`}
-                {sum.thermal.avg_clock_mhz != null && ` · ${Math.round(sum.thermal.avg_clock_mhz)} MHz`}
-              </p>
-            </article>
-
-            <article className="gcc-kpi-card is-accent">
-              <div className="gcc-kpi-head">
-                <span><Gauge size={15} />{t('GPU 算力利用率', 'GPU Compute Util')}</span>
-                {sum.utilization.p95_pct != null && <code>P95 {sum.utilization.p95_pct.toFixed(0)}%</code>}
-              </div>
-              <div className="gcc-kpi-val">
-                <strong>{sum.utilization.mean_pct != null ? sum.utilization.mean_pct.toFixed(1) : '—'}</strong>
-                <span>%</span>
-              </div>
-              <p className="gcc-kpi-sub">
-                {t('高載≥70%', 'Heavy')} {sum.utilization.heavy_pct.toFixed(0)}% · {t('待機', 'Idle')} {sum.utilization.idle_pct.toFixed(0)}%
-              </p>
-            </article>
-
-            <article className="gcc-kpi-card is-info">
-              <div className="gcc-kpi-head">
-                <span><Memory size={15} />{t('VRAM 顯存壓力', 'VRAM Pressure')}</span>
-                {sum.vram.max_pct != null && (
-                  <code className={sum.vram.max_pct >= 88 ? 'is-over' : ''}>
-                    {t('峰', 'Peak')} {sum.vram.max_pct.toFixed(0)}%
-                  </code>
-                )}
-              </div>
-              <div className="gcc-kpi-val">
-                <strong>{sum.vram.mean_pct != null ? sum.vram.mean_pct.toFixed(1) : '—'}</strong>
-                <span>%</span>
-              </div>
-              <p className="gcc-kpi-sub">
-                {t('均值', 'Mean')} {sum.vram.mean_gb != null ? `${sum.vram.mean_gb.toFixed(1)} GiB` : '—'} · {t('峰值', 'Peak')} {sum.vram.peak_gb != null ? `${sum.vram.peak_gb.toFixed(1)} GiB` : '—'}
-              </p>
-            </article>
-
-            <article className="gcc-kpi-card is-purple">
-              <div className="gcc-kpi-head">
-                <span><Cpu size={15} />{t('主機 CPU / RAM', 'Host CPU & RAM')}</span>
-                {sum.host.cpu_p95_pct != null && <code>CPU P95 {sum.host.cpu_p95_pct.toFixed(0)}%</code>}
-              </div>
-              <div className="gcc-kpi-val">
-                <strong>{sum.host.ram_mean_pct != null ? sum.host.ram_mean_pct.toFixed(0) : '—'}</strong>
-                <span>% RAM</span>
-              </div>
-              <p className="gcc-kpi-sub">
-                CPU {t('均', 'avg')} {sum.host.cpu_mean_pct != null ? `${sum.host.cpu_mean_pct.toFixed(1)}%` : '—'} · RAM {t('峰', 'max')} {sum.host.ram_max_pct != null ? `${sum.host.ram_max_pct.toFixed(0)}%` : '—'}
-              </p>
-            </article>
-
-            <article className="gcc-kpi-card">
-              <div className="gcc-kpi-head">
-                <span><Heartbeat size={15} />{t('監控時數與執行器 SLA', 'Observed & Runtime SLA')}</span>
-                <code>{sum.observed_hours.toFixed(2)}h</code>
-              </div>
-              <div className="gcc-kpi-val">
-                <strong>{analytics.gpu_profiles.length}</strong>
-                <span>{t('張 GPU 追蹤中', 'GPUs tracked')}</span>
-              </div>
-              <p className="gcc-kpi-sub">
-                LM {sum.runtimes_uptime_pct.lmstudio != null ? `${sum.runtimes_uptime_pct.lmstudio.toFixed(0)}%` : '—'} ·
-                Oll {sum.runtimes_uptime_pct.ollama != null ? `${sum.runtimes_uptime_pct.ollama.toFixed(0)}%` : '—'} ·
-                Cfy {sum.runtimes_uptime_pct.comfyui != null ? `${sum.runtimes_uptime_pct.comfyui.toFixed(0)}%` : '—'}
-              </p>
-            </article>
-          </div>
-
-          {/* Primary Multi-Metric Telemetry Chart */}
-          <section className="gcc-panel gcc-energy-card">
-            <div className="gcc-panel-head">
-              <div>
-                <h2>{t('硬體狀態歷史時間軸', 'Hardware Telemetry Timeline')}</h2>
-                <p>
-                  {t(
-                    '切換檢視各顯示卡核心溫度與風扇轉速、算力與顯存佔用率，或主機 CPU／記憶體走勢。',
-                    'Inspect multi-GPU temperature & fan trends, compute & VRAM utilization, or host CPU/RAM history.',
-                  )}
-                </p>
-              </div>
-              <div className="gcc-chart-mode-switch" role="group" aria-label={t('切換監控指標', 'Switch telemetry view')}>
-                <button type="button" className={chartMode === 'thermal' ? 'is-active' : ''} onClick={() => setChartMode('thermal')}>
-                  <Thermometer size={15} />
-                  {t('溫度 / 風扇', 'Thermal')}
-                </button>
-                <button type="button" className={chartMode === 'compute' ? 'is-active' : ''} onClick={() => setChartMode('compute')}>
-                  <Pulse size={15} />
-                  {t('算力 / VRAM', 'Util & VRAM')}
-                </button>
-                <button type="button" className={chartMode === 'system' ? 'is-active' : ''} onClick={() => setChartMode('system')}>
-                  <DesktopTower size={15} />
-                  {t('CPU / RAM', 'Host CPU/RAM')}
-                </button>
-              </div>
-            </div>
-            <div className="gcc-energy-card-body">
-              <HardwareTelemetryChart
-                points={analytics.timeseries}
-                gpuMeta={analytics.gpu_series_meta}
-                mode={chartMode}
-                tempWarnC={analytics.thresholds.gpu_temp_warn_c}
-                tempCritC={analytics.thresholds.gpu_temp_crit_c}
-              />
-            </div>
-          </section>
-
-          {/* 2-Column Deep Diagnostics: Thermal Load Curve + Band Breakdown & Automated Insights */}
-          <div className="gcc-energy-two-col">
-            <section className="gcc-panel gcc-energy-card">
-              <div className="gcc-panel-head">
-                <div>
-                  <h2>{t('散熱回應曲線（負載 % vs 溫度 & 風扇）', 'Thermal Response Curve (Load % vs Temp & Fan)')}</h2>
-                  <p>{t('將 GPU 負載分為 10 個級距，追蹤高負載時的升溫斜率與風扇介入表現。', 'Bins GPU utilization into 10% buckets to evaluate cooling slope and fan response under load.')}</p>
-                </div>
-              </div>
-              <div className="gcc-energy-card-body">
-                <ThermalLoadCurveChart bins={analytics.thermal_curve} />
-
-                {/* Thermal & Utilization Band Stacked Distribution */}
-                <div className="gcc-hw-bands">
-                  <div className="gcc-hw-band-row">
-                    <div className="gcc-hw-band-head">
-                      <span>{t('溫度區間分布', 'Thermal Zone Distribution')}</span>
-                      <small>
-                        {t('涼爽 <60°C', 'Cool')} {sum.thermal.cool_pct}% · {t('溫熱 60–75°C', 'Warm')} {sum.thermal.warm_pct}% · {t('高溫 ≥75°C', 'Hot')} {sum.thermal.hot_pct}%
-                      </small>
-                    </div>
-                    <div className="gcc-stacked-bar">
-                      <span className="is-cool" style={{ width: `${sum.thermal.cool_pct}%` }} />
-                      <span className="is-warm" style={{ width: `${sum.thermal.warm_pct}%` }} />
-                      <span className="is-hot" style={{ width: `${sum.thermal.hot_pct}%` }} />
-                    </div>
+          {hwTab === 'gpu' ? (
+            <>
+              {/* GPU 4-Card KPI Strip */}
+              <div className="gcc-energy-kpis">
+                <article className="gcc-kpi-card is-warn">
+                  <div className="gcc-kpi-head">
+                    <span><Thermometer size={15} />{t('GPU 溫度', 'GPU Temp')}</span>
+                    {sum.thermal.max_c != null && <code>{t('最高', 'Max')} {sum.thermal.max_c.toFixed(0)}°C</code>}
                   </div>
-                  <div className="gcc-hw-band-row">
-                    <div className="gcc-hw-band-head">
-                      <span>{t('算力負載分布', 'Compute Load Distribution')}</span>
-                      <small>
-                        {t('待機 <10%', 'Idle')} {sum.utilization.idle_pct}% · {t('中載', 'Mid')} {sum.utilization.moderate_pct}% · {t('高載 ≥70%', 'Heavy')} {sum.utilization.heavy_pct}%
-                      </small>
-                    </div>
-                    <div className="gcc-stacked-bar">
-                      <span className="is-idle" style={{ width: `${sum.utilization.idle_pct}%` }} />
-                      <span className="is-info" style={{ width: `${sum.utilization.moderate_pct}%` }} />
-                      <span className="is-cool" style={{ width: `${sum.utilization.heavy_pct}%` }} />
-                    </div>
+                  <div className="gcc-kpi-val">
+                    <strong>{sum.thermal.mean_c != null ? sum.thermal.mean_c.toFixed(0) : '—'}</strong>
+                    <span>°C</span>
+                  </div>
+                  <p className="gcc-kpi-sub">
+                    {sum.thermal.hot_pct > 0 ? `${t('高溫佔比', 'Hot')} ${sum.thermal.hot_pct}%` : t('溫度穩定', 'Thermal stable')}
+                  </p>
+                </article>
+
+                <article className="gcc-kpi-card is-accent">
+                  <div className="gcc-kpi-head">
+                    <span><Gauge size={15} />{t('GPU 負載', 'GPU Load')}</span>
+                  </div>
+                  <div className="gcc-kpi-val">
+                    <strong>{sum.utilization.mean_pct != null ? sum.utilization.mean_pct.toFixed(0) : '—'}</strong>
+                    <span>%</span>
+                  </div>
+                  <p className="gcc-kpi-sub">
+                    {t('忙碌', 'Busy')} {sum.utilization.heavy_pct.toFixed(0)}% · {t('待機', 'Idle')} {sum.utilization.idle_pct.toFixed(0)}%
+                  </p>
+                </article>
+
+                <article className="gcc-kpi-card is-info">
+                  <div className="gcc-kpi-head">
+                    <span><Memory size={15} />{t('顯存使用', 'VRAM')}</span>
+                    {sum.vram.max_pct != null && (
+                      <code className={sum.vram.max_pct >= 88 ? 'is-over' : ''}>
+                        {t('最高', 'Max')} {sum.vram.max_pct.toFixed(0)}%
+                      </code>
+                    )}
+                  </div>
+                  <div className="gcc-kpi-val">
+                    <strong>{sum.vram.mean_pct != null ? sum.vram.mean_pct.toFixed(0) : '—'}</strong>
+                    <span>%</span>
+                  </div>
+                  <p className="gcc-kpi-sub">
+                    {sum.vram.mean_gb != null ? `${sum.vram.mean_gb.toFixed(1)} GB` : '—'}
+                  </p>
+                </article>
+
+                <article className={`gcc-kpi-card ${gpuStatus.tone}`}>
+                  <div className="gcc-kpi-head">
+                    <span><ShieldCheck size={15} />{t('GPU 狀態', 'GPU Status')}</span>
+                  </div>
+                  <div className="gcc-kpi-val">
+                    <strong>{gpuStatus.label}</strong>
+                  </div>
+                  <p className="gcc-kpi-sub">{gpuStatus.detail}</p>
+                </article>
+              </div>
+
+              {/* GPU Telemetry Chart */}
+              <section className="gcc-panel gcc-energy-card">
+                <div className="gcc-panel-head">
+                  <h2>{t('GPU 歷史走勢', 'GPU Timeline')}</h2>
+                  <div className="gcc-chart-mode-switch" role="group" aria-label={t('切換 GPU 指標', 'Switch GPU metric')}>
+                    <button type="button" className={gpuChartMode === 'thermal' ? 'is-active' : ''} onClick={() => setGpuChartMode('thermal')}>
+                      <Thermometer size={15} />
+                      {t('溫度 / 風扇', 'Thermal')}
+                    </button>
+                    <button type="button" className={gpuChartMode === 'compute' ? 'is-active' : ''} onClick={() => setGpuChartMode('compute')}>
+                      <Pulse size={15} />
+                      {t('負載 / 顯存', 'Load & VRAM')}
+                    </button>
                   </div>
                 </div>
-              </div>
-            </section>
-
-            <section className="gcc-panel gcc-energy-card">
-              <div className="gcc-panel-head">
-                <div>
-                  <h2>{t('後台診斷洞察與主機摘要', 'Backend Diagnostics & Host Summary')}</h2>
-                  <p>{t('自動偵測溫控風險、顯存瓶頸、多卡負載不均與系統資源狀態。', 'Automated checks for thermal risk, VRAM saturation, GPU imbalance, and host bottlenecks.')}</p>
+                <div className="gcc-energy-card-body">
+                  <HardwareTelemetryChart
+                    points={analytics.timeseries}
+                    gpuMeta={analytics.gpu_series_meta}
+                    mode={chartMode}
+                    tempWarnC={analytics.thresholds.gpu_temp_warn_c}
+                    tempCritC={analytics.thresholds.gpu_temp_crit_c}
+                  />
                 </div>
-              </div>
-              <div className="gcc-energy-card-body">
-                <div className="gcc-insights-list">
-                  {analytics.insights.map(ins => (
-                    <article key={ins.id} className={`gcc-insight-item is-${ins.severity}`}>
-                      <div className="gcc-insight-icon">
-                        {ins.severity === 'positive' ? <CheckCircle size={17} /> : ins.severity === 'warning' ? <Fire size={17} /> : <Sparkle size={17} />}
-                      </div>
-                      <div className="gcc-insight-content">
-                        <div className="gcc-insight-top">
-                          <strong>{isZh ? ins.title_zh : ins.title_en}</strong>
-                          <code>{ins.metric}</code>
-                        </div>
-                        <p>{isZh ? ins.body_zh : ins.body_en}</p>
-                      </div>
-                    </article>
-                  ))}
-                </div>
+              </section>
 
-                {analytics.host_profiles.length > 0 && (
-                  <div className="gcc-host-summary-list">
-                    {analytics.host_profiles.map(h => (
-                      <div key={h.node_id} className="gcc-host-summary-card">
-                        <div className="gcc-host-summary-top">
-                          <strong><DesktopTower size={15} /> {h.node_name}</strong>
-                          <code>{h.hours.toFixed(2)}h · {h.samples.toLocaleString()} {t('樣本', 'samples')}</code>
-                        </div>
-                        <div className="gcc-host-summary-metrics">
-                          <span>CPU {t('均/峰', 'avg/max')} <b>{h.avg_cpu_pct ?? '—'}% / {h.max_cpu_pct ?? '—'}%</b></span>
-                          <span>RAM {t('均/峰', 'avg/max')} <b>{h.avg_ram_pct ?? '—'}% / {h.max_ram_pct ?? '—'}%</b></span>
-                          {h.avg_cpu_temp_c != null && <span>CPU Temp <b>{h.avg_cpu_temp_c}°C</b></span>}
-                          {h.latest_disk_pct != null && <span><HardDrives size={12} /> Disk <b>{h.latest_disk_pct}%</b></span>}
-                          {h.avg_load_1m != null && <span>Load1m <b>{h.avg_load_1m}</b></span>}
+              {/* GPU Scorecards & Thermal Response */}
+              <details className="gcc-accordion">
+                <summary>
+                  <span className="gcc-accordion-title"><ShieldCheck size={16} />{t('散熱曲線與 GPU 健康卡', 'Thermal Curve & GPU Scorecards')}</span>
+                  <span className="gcc-accordion-meta">{analytics.gpu_profiles.length} GPU<CaretDown size={15} className="gcc-accordion-chevron" /></span>
+                </summary>
+                <div className="gcc-accordion-body">
+                  <div className="gcc-energy-two-col">
+                    <section className="gcc-panel gcc-energy-card">
+                      <div className="gcc-panel-head">
+                        <h2>{t('散熱回應曲線', 'Thermal Response')}</h2>
+                      </div>
+                      <div className="gcc-energy-card-body">
+                        <ThermalLoadCurveChart bins={analytics.thermal_curve} />
+                        <div className="gcc-hw-bands">
+                          <div className="gcc-hw-band-row">
+                            <div className="gcc-hw-band-head">
+                              <span>{t('溫度分布', 'Thermal Zones')}</span>
+                              <small>
+                                &lt;60°C {sum.thermal.cool_pct}% · 60–75°C {sum.thermal.warm_pct}% · ≥75°C {sum.thermal.hot_pct}%
+                              </small>
+                            </div>
+                            <div className="gcc-stacked-bar">
+                              <span className="is-cool" style={{ width: `${sum.thermal.cool_pct}%` }} />
+                              <span className="is-warm" style={{ width: `${sum.thermal.warm_pct}%` }} />
+                              <span className="is-hot" style={{ width: `${sum.thermal.hot_pct}%` }} />
+                            </div>
+                          </div>
+                          <div className="gcc-hw-band-row">
+                            <div className="gcc-hw-band-head">
+                              <span>{t('負載分布', 'Load Zones')}</span>
+                              <small>
+                                {t('待機', 'Idle')} {sum.utilization.idle_pct}% · {t('中載', 'Mid')} {sum.utilization.moderate_pct}% · {t('高載', 'High')} {sum.utilization.heavy_pct}%
+                              </small>
+                            </div>
+                            <div className="gcc-stacked-bar">
+                              <span className="is-idle" style={{ width: `${sum.utilization.idle_pct}%` }} />
+                              <span className="is-info" style={{ width: `${sum.utilization.moderate_pct}%` }} />
+                              <span className="is-cool" style={{ width: `${sum.utilization.heavy_pct}%` }} />
+                            </div>
+                          </div>
                         </div>
                       </div>
-                    ))}
+                    </section>
+
+                    <section className="gcc-panel gcc-energy-card">
+                      <div className="gcc-panel-head">
+                        <h2>{t('顯示卡健康卡', 'GPU Scorecards')}</h2>
+                        <a className="gcc-button gcc-button--quiet gcc-btn-sm" href={exportUrl('gpus')} download>
+                          <DownloadSimple size={15} />
+                          CSV
+                        </a>
+                      </div>
+                      <div className="gcc-energy-card-body">
+                        {analytics.gpu_profiles.length > 0 ? (
+                          <div className="gcc-gpu-scorecards">
+                            {analytics.gpu_profiles.map(g => {
+                              const liveVram = g.live?.memory_used_mb != null && g.live?.memory_total_mb
+                                ? (g.live.memory_used_mb / g.live.memory_total_mb) * 100
+                                : null;
+                              const cardStatus = gpuStatusFor(g.live?.temperature_c ?? g.p95_temp_c, liveVram ?? g.p95_vram_pct);
+                              const pillClass = cardStatus.tone === 'is-error' ? 'is-hot' : cardStatus.tone === 'is-warn' ? 'is-watch' : 'is-healthy';
+                              return (
+                              <article key={`${g.node_id}-${g.gpu_index}`} className={`gcc-gpu-scorecard ${pillClass}`}>
+                                <header className="gcc-gpu-scorecard-head">
+                                  <div>
+                                    <span className="gcc-gpu-scorecard-sub">{g.node_name} · GPU {String(g.gpu_index).padStart(2, '0')}</span>
+                                    <h3>{g.gpu_name}</h3>
+                                  </div>
+                                  <span className={`gcc-grade-pill ${pillClass}`}>{cardStatus.label}</span>
+                                </header>
+                                {g.live && (
+                                  <div className="gcc-gpu-live-strip">
+                                    <span><Thermometer size={13} /> {g.live.temperature_c != null ? `${g.live.temperature_c.toFixed(0)}°C` : '—'}</span>
+                                    <span><Fan size={13} /> {g.live.fan_speed_pct != null ? `${g.live.fan_speed_pct.toFixed(0)}%` : '—'}</span>
+                                    <span>{g.live.clock_sm_mhz != null ? `${Math.round(g.live.clock_sm_mhz)} MHz` : '—'}</span>
+                                    <span>{g.live.power_w != null ? `${g.live.power_w.toFixed(0)}W` : '—'}{g.live.power_limit_w ? `/${Math.round(g.live.power_limit_w)}W` : ''}</span>
+                                    {g.live.pstate && <code>{g.live.pstate}</code>}
+                                  </div>
+                                )}
+                                <div className="gcc-gpu-stat-grid">
+                                  <div>
+                                    <span>{t('溫度 均/峰', 'Temp avg/max')}</span>
+                                    <strong>{g.avg_temp_c ?? '—'}° / {g.max_temp_c ?? '—'}°C</strong>
+                                  </div>
+                                  <div>
+                                    <span>{t('負載 均/峰', 'Load avg/max')}</span>
+                                    <strong>{g.avg_util ?? '—'}% / {g.max_util ?? '—'}%</strong>
+                                  </div>
+                                  <div>
+                                    <span>{t('顯存 均/峰', 'VRAM avg/max')}</span>
+                                    <strong>{g.avg_vram_pct ?? '—'}% / {g.max_vram_pct ?? '—'}%</strong>
+                                  </div>
+                                  <div>
+                                    <span>{t('風扇 / 時脈', 'Fan / Clock')}</span>
+                                    <strong>{g.avg_fan_pct != null ? `${g.avg_fan_pct.toFixed(0)}%` : '—'} · {g.avg_clock_mhz != null ? `${Math.round(g.avg_clock_mhz)} MHz` : '—'}</strong>
+                                  </div>
+                                </div>
+                              </article>
+                              );
+                            })}
+                          </div>
+                        ) : (
+                          <Empty icon={<Pulse size={24} />} title={t('尚無顯示卡歷史資料', 'No GPU history')}>
+                            {t('Agent 回報後自動建立。', 'Appears once telemetry arrives.')}
+                          </Empty>
+                        )}
+                      </div>
+                    </section>
                   </div>
-                )}
-              </div>
-            </section>
-          </div>
-
-          {/* Per-GPU Engineering Scorecard Grid */}
-          <section className="gcc-panel gcc-energy-card">
-            <div className="gcc-panel-head">
-              <div>
-                <h2>{t('各顯示卡後台健康診斷卡', 'Per-GPU Engineering Diagnostic Scorecards')}</h2>
-                <p>{t('彙整每張顯示卡的即時時脈／風扇／P-State 與歷史統計分位數（均／P95／峰值）。', 'Live clocks, fan speed, and P-State paired with historical mean, P95, and peak quantiles per GPU.')}</p>
-              </div>
-              <a className="gcc-button gcc-button--quiet gcc-btn-sm" href={exportUrl('gpus')} download>
-                <DownloadSimple size={15} />
-                {t('匯出 GPU CSV', 'GPUs CSV')}
-              </a>
-            </div>
-            <div className="gcc-energy-card-body">
-              {analytics.gpu_profiles.length > 0 ? (
-                <div className="gcc-gpu-scorecards">
-                  {analytics.gpu_profiles.map(g => (
-                    <article key={`${g.node_id}-${g.gpu_index}`} className={`gcc-gpu-scorecard is-${g.health_grade}`}>
-                      <header className="gcc-gpu-scorecard-head">
-                        <div>
-                          <span className="gcc-gpu-scorecard-sub">{g.node_name} · GPU {String(g.gpu_index).padStart(2, '0')}</span>
-                          <h3>{g.gpu_name}</h3>
-                        </div>
-                        <span className={`gcc-grade-pill is-${g.health_grade}`}>{gradeLabel(g.health_grade)}</span>
-                      </header>
-
-                      {g.live && (
-                        <div className="gcc-gpu-live-strip">
-                          <span><Thermometer size={13} /> {g.live.temperature_c != null ? `${g.live.temperature_c.toFixed(0)}°C` : '—'}</span>
-                          <span><Fan size={13} /> {g.live.fan_speed_pct != null ? `${g.live.fan_speed_pct.toFixed(0)}%` : '—'}</span>
-                          <span>{g.live.clock_sm_mhz != null ? `${Math.round(g.live.clock_sm_mhz)} MHz` : '—'}</span>
-                          <span>{g.live.power_w != null ? `${g.live.power_w.toFixed(0)}W` : '—'}{g.live.power_limit_w ? `/${Math.round(g.live.power_limit_w)}W` : ''}</span>
-                          {g.live.pstate && <code>{g.live.pstate}</code>}
-                        </div>
-                      )}
-
-                      <div className="gcc-gpu-stat-grid">
-                        <div>
-                          <span>{t('溫度 (均/P95/峰)', 'Temp (avg/p95/max)')}</span>
-                          <strong>{g.avg_temp_c ?? '—'}° / {g.p95_temp_c ?? '—'}° / {g.max_temp_c ?? '—'}°C</strong>
-                        </div>
-                        <div>
-                          <span>{t('負載 (均/P95/峰)', 'Util (avg/p95/max)')}</span>
-                          <strong>{g.avg_util ?? '—'}% / {g.p95_util ?? '—'}% / {g.max_util ?? '—'}%</strong>
-                        </div>
-                        <div>
-                          <span>{t('顯存 (均/峰)', 'VRAM (avg/peak)')}</span>
-                          <strong>
-                            {g.avg_vram_pct ?? '—'}% / {g.max_vram_pct ?? '—'}%
-                            {g.peak_vram_gb != null && g.total_vram_gb != null && ` (${g.peak_vram_gb}/${g.total_vram_gb}G)`}
-                          </strong>
-                        </div>
-                        <div>
-                          <span>{t('風扇 / 時脈均値', 'Avg Fan / Clock')}</span>
-                          <strong>
-                            {g.avg_fan_pct != null ? `${g.avg_fan_pct.toFixed(0)}%` : '—'} · {g.avg_clock_mhz != null ? `${Math.round(g.avg_clock_mhz)} MHz` : '—'}
-                          </strong>
-                        </div>
-                      </div>
-
-                      <div className="gcc-stacked-bar" title={`Cool ${g.cool_pct}% · Warm ${g.warm_pct}% · Hot ${g.hot_pct}%`}>
-                        <span className="is-cool" style={{ width: `${g.cool_pct}%` }} />
-                        <span className="is-warm" style={{ width: `${g.warm_pct}%` }} />
-                        <span className="is-hot" style={{ width: `${g.hot_pct}%` }} />
-                      </div>
-                    </article>
-                  ))}
                 </div>
-              ) : (
-                <Empty icon={<Pulse size={24} />} title={t('尚無顯示卡歷史資料', 'No GPU diagnostic history yet')}>
-                  {t('等待主機 Agent 回報硬體遙測後，將自動建立每張顯示卡的長期健康檔案。', 'Per-GPU scorecards appear once host hardware telemetry samples are collected.')}
-                </Empty>
+              </details>
+            </>
+          ) : (
+            <>
+              {/* CPU / Host 4-Card KPI Strip */}
+              <div className="gcc-energy-kpis">
+                <article className="gcc-kpi-card is-info">
+                  <div className="gcc-kpi-head">
+                    <span><Cpu size={15} />{t('CPU 使用率', 'CPU Usage')}</span>
+                    {sum.host.cpu_max_pct != null && <code>{t('最高', 'Max')} {sum.host.cpu_max_pct.toFixed(0)}%</code>}
+                  </div>
+                  <div className="gcc-kpi-val">
+                    <strong>{sum.host.cpu_mean_pct != null ? sum.host.cpu_mean_pct.toFixed(0) : '—'}</strong>
+                    <span>%</span>
+                  </div>
+                  <p className="gcc-kpi-sub">
+                    {primaryHost?.live?.cpu_percent != null
+                      ? `${t('即時', 'Live')} ${primaryHost.live.cpu_percent.toFixed(0)}%`
+                      : t('區間平均', 'Period avg')}
+                  </p>
+                </article>
+
+                <article className="gcc-kpi-card is-purple">
+                  <div className="gcc-kpi-head">
+                    <span><Memory size={15} />{t('系統記憶體 (RAM)', 'System RAM')}</span>
+                    {sum.host.ram_max_pct != null && <code>{t('最高', 'Max')} {sum.host.ram_max_pct.toFixed(0)}%</code>}
+                  </div>
+                  <div className="gcc-kpi-val">
+                    <strong>{sum.host.ram_mean_pct != null ? sum.host.ram_mean_pct.toFixed(0) : '—'}</strong>
+                    <span>%</span>
+                  </div>
+                  <p className="gcc-kpi-sub">
+                    {primaryHost?.live?.ram_used_gb != null && primaryHost?.live?.ram_total_gb != null
+                      ? `${primaryHost.live.ram_used_gb.toFixed(1)} / ${primaryHost.live.ram_total_gb.toFixed(0)} GB`
+                      : t('區間平均', 'Period avg')}
+                  </p>
+                </article>
+
+                <article className="gcc-kpi-card is-warn">
+                  <div className="gcc-kpi-head">
+                    <span><Thermometer size={15} />{t('CPU 溫度', 'CPU Temp')}</span>
+                    {maxCpuTemp != null && <code>{t('最高', 'Max')} {maxCpuTemp.toFixed(0)}°C</code>}
+                  </div>
+                  <div className="gcc-kpi-val">
+                    <strong>{avgCpuTemp != null ? avgCpuTemp.toFixed(0) : '—'}</strong>
+                    <span>{avgCpuTemp != null ? '°C' : ''}</span>
+                  </div>
+                  <p className="gcc-kpi-sub">
+                    {primaryHost?.live?.cpu_temp_c != null
+                      ? `${t('即時', 'Live')} ${primaryHost.live.cpu_temp_c.toFixed(0)}°C`
+                      : t('依主機感測器回報', 'Sensor dependent')}
+                  </p>
+                </article>
+
+                <article className="gcc-kpi-card is-accent">
+                  <div className="gcc-kpi-head">
+                    <span><HardDrives size={15} />{t('磁碟與系統負載', 'Disk & Load')}</span>
+                    {primaryHost?.avg_load_1m != null && <code>Load {primaryHost.avg_load_1m}</code>}
+                  </div>
+                  <div className="gcc-kpi-val">
+                    <strong>{primaryHost?.latest_disk_pct != null ? primaryHost.latest_disk_pct.toFixed(0) : '—'}</strong>
+                    <span>{primaryHost?.latest_disk_pct != null ? '%' : ''}</span>
+                  </div>
+                  <p className="gcc-kpi-sub">
+                    {t('磁碟空間使用率', 'Disk usage')}
+                  </p>
+                </article>
+              </div>
+
+              {/* CPU & RAM Timeline Chart */}
+              <section className="gcc-panel gcc-energy-card">
+                <div className="gcc-panel-head">
+                  <h2>{t('CPU 與記憶體走勢', 'CPU & RAM Timeline')}</h2>
+                </div>
+                <div className="gcc-energy-card-body">
+                  <HardwareTelemetryChart
+                    points={analytics.timeseries}
+                    gpuMeta={analytics.gpu_series_meta}
+                    mode="system"
+                    tempWarnC={analytics.thresholds.gpu_temp_warn_c}
+                    tempCritC={analytics.thresholds.gpu_temp_crit_c}
+                  />
+                </div>
+              </section>
+
+              {/* Host CPU / RAM Summary List */}
+              {hostProfiles.length > 0 && (
+                <section className="gcc-panel gcc-energy-card">
+                  <div className="gcc-panel-head">
+                    <h2>{t('主機系統摘要', 'Host System Summary')}</h2>
+                  </div>
+                  <div className="gcc-energy-card-body">
+                    <div className="gcc-host-summary-list">
+                      {hostProfiles.map(h => (
+                        <div key={h.node_id} className="gcc-host-summary-card">
+                          <div className="gcc-host-summary-top">
+                            <strong><DesktopTower size={15} /> {h.node_name}</strong>
+                            <code>{h.hours.toFixed(1)}h</code>
+                          </div>
+                          <div className="gcc-host-summary-metrics">
+                            <span>CPU <b>{h.avg_cpu_pct ?? '—'}% / {h.max_cpu_pct ?? '—'}%</b></span>
+                            <span>RAM <b>{h.avg_ram_pct ?? '—'}% / {h.max_ram_pct ?? '—'}%</b></span>
+                            {h.avg_cpu_temp_c != null && <span>{t('CPU 溫度', 'CPU Temp')} <b>{h.avg_cpu_temp_c}°C</b></span>}
+                            {h.latest_disk_pct != null && <span><HardDrives size={12} /> <b>{h.latest_disk_pct}%</b></span>}
+                            {h.avg_load_1m != null && <span>Load <b>{h.avg_load_1m}</b></span>}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </section>
               )}
-            </div>
-          </section>
+            </>
+          )}
 
           {/* Backend Anomaly & Ops Audit Log */}
+          <details className="gcc-accordion" open={unackedTotal > 0}>
+            <summary>
+              <span className="gcc-accordion-title"><Bell size={16} />{t('異常與維運日誌', 'Alerts & Ops Log')}</span>
+              <span className="gcc-accordion-meta">{unackedTotal > 0 ? t(`${unackedTotal} 待處理`, `${unackedTotal} open`) : `${analytics.events.length} ${t('筆', 'events')}`}<CaretDown size={15} className="gcc-accordion-chevron" /></span>
+            </summary>
+            <div className="gcc-accordion-body">
           <section className="gcc-panel gcc-energy-card">
             <div className="gcc-panel-head">
-              <div>
-                <h2>{t('後台異常告警與維運追蹤日誌', 'Backend Anomaly & Ops Audit Log')}</h2>
-                <p>
-                  {t(
-                    '系統自動偵測高溫、顯存滿載、功耗觸頂、CPU/RAM 壓力與維護切換（防洗版節流 5 分鐘），亦可手動紀錄硬體變更。',
-                    'Automatically captures debounced thermal, VRAM, power, host pressure, and maintenance transitions alongside manual ops notes.',
-                  )}
-                </p>
-              </div>
+              <h2>{t('異常與維運日誌', 'Alerts & Ops Log')}</h2>
               <div className="gcc-energy-card-actions">
                 <div className="gcc-range-group" role="group" aria-label={t('篩選事件等級', 'Filter severity')}>
                   {(['all', 'critical', 'warning', 'info'] as const).map(sev => (
@@ -676,6 +758,8 @@ export function HardwareHistoryPanel({ nodes }: { nodes: Node[] }) {
               )}
             </div>
           </section>
+            </div>
+          </details>
         </>
       )}
 

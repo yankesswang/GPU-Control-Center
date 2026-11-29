@@ -1,82 +1,87 @@
-/* Hallmark · macrostructure: Workbench · tone: technical · anchor hue: emerald
- * genre: modern-minimal · theme: dark infrastructure console · design-system: design.md */
+/* Hallmark × UI/UX Pro Max · macrostructure: Workbench · tone: technical-calm · anchor hue: emerald
+ * genre: modern-minimal · theme: obsidian infrastructure console · design-system: design.md
+ * pre-emit critique: P5 H5 E4 S5 R5 V5 */
 :root {
   color-scheme: dark;
-  /* Layered dark obsidian-slate surfaces for crisp depth & focal separation */
-  --color-paper: oklch(14.2% 0.010 205);
-  --color-paper-2: oklch(18.2% 0.012 205);
-  --color-paper-3: oklch(23.0% 0.014 205);
-  --color-sidebar: oklch(11.8% 0.010 205);
+  /* Layered obsidian-slate surfaces: calm contrast & clear focal depth */
+  --color-paper: oklch(13.8% 0.009 215);
+  --color-paper-2: oklch(17.4% 0.011 215);
+  --color-paper-3: oklch(21.8% 0.013 215);
+  --color-sidebar: oklch(11.6% 0.009 215);
 
-  /* 3-tier typographic ink hierarchy: crisp titles/values vs recessed labels */
-  --color-ink: oklch(97% 0.004 205);
-  --color-ink-2: oklch(81% 0.010 210);
-  --color-muted: oklch(61% 0.014 212);
+  /* 3-tier typographic ink hierarchy (WCAG AA/AAA verified on dark surfaces) */
+  --color-ink: oklch(96.5% 0.004 215);
+  --color-ink-2: oklch(82% 0.010 215);
+  --color-muted: oklch(65% 0.013 215);
 
-  /* Crisp structural rules */
-  --color-rule: oklch(27.5% 0.014 210);
-  --color-rule-2: oklch(36.5% 0.016 210);
+  /* Quiet structural hairlines */
+  --color-rule: oklch(25.5% 0.012 215);
+  --color-rule-2: oklch(34.5% 0.015 215);
 
   /* Primary Emerald Accent (active state, GPU compute, primary CTA, loaded models) */
-  --color-accent: oklch(78% 0.16 158);
-  --color-accent-hover: oklch(84% 0.14 158);
-  --color-accent-ink: oklch(15% 0.025 160);
-  --color-accent-soft: oklch(24% 0.045 160);
+  --color-accent: oklch(78% 0.155 156);
+  --color-accent-hover: oklch(84% 0.135 156);
+  --color-accent-ink: oklch(15% 0.024 158);
+  --color-accent-soft: oklch(22.5% 0.042 158);
 
-  /* Semantic Telemetry Accents (give focal points instead of monochrome white) */
-  --color-focus: oklch(68% 0.15 235);
-  --color-success: oklch(79% 0.15 158);
-  --color-warning: oklch(83% 0.14 78);
-  --color-warning-soft: oklch(25% 0.042 75);
-  --color-error: oklch(74% 0.16 22);
-  --color-error-soft: oklch(24% 0.048 22);
-  --color-info: oklch(79% 0.12 222);
-  --color-info-soft: oklch(24% 0.042 225);
-  --color-purple: oklch(77% 0.13 288);
-  --color-purple-soft: oklch(24% 0.040 288);
+  /* Semantic Telemetry Accents */
+  --color-focus: oklch(69% 0.15 236);
+  --color-success: oklch(79% 0.145 156);
+  --color-warning: oklch(82.5% 0.135 78);
+  --color-warning-soft: oklch(23.5% 0.038 75);
+  --color-error: oklch(73.5% 0.155 22);
+  --color-error-soft: oklch(23% 0.044 22);
+  --color-info: oklch(78.5% 0.118 224);
+  --color-info-soft: oklch(22.5% 0.038 225);
+  --color-purple: oklch(76.5% 0.125 288);
+  --color-purple-soft: oklch(23% 0.036 288);
 
-  --color-overlay: oklch(8% 0.010 210 / 0.80);
+  --color-overlay: oklch(7% 0.009 215 / 0.80);
   --color-transparent: transparent;
 
-  /* Professional bilingual typography stack: Inter + Noto Sans TC + JetBrains Mono */
+  /* Bilingual Typography Stack: Inter + Noto Sans TC + JetBrains Mono */
   --font-display: 'Inter Variable', 'Inter', 'Noto Sans TC Variable', 'Noto Sans TC', 'Noto Sans CJK TC', 'PingFang TC', 'Microsoft JhengHei', system-ui, sans-serif;
   --font-body: 'Inter Variable', 'Inter', 'Noto Sans TC Variable', 'Noto Sans TC', 'Noto Sans CJK TC', 'PingFang TC', 'Microsoft JhengHei', system-ui, sans-serif;
   --font-mono: 'JetBrains Mono Variable', 'JetBrains Mono', 'Noto Sans TC Variable', 'Noto Sans TC', 'Noto Sans CJK TC', ui-monospace, SFMono-Regular, monospace;
   --font-outlier: var(--font-mono);
 
-  /* Spacing & Type Scale */
+  /* 4px Spacing & Type Scale (Density 7/10 — disciplined dashboard rhythm) */
   --space-3xs: 0.25rem;
   --space-2xs: 0.5rem;
   --space-xs: 0.75rem;
   --space-sm: 1rem;
-  --space-md: 1.5rem;
-  --space-lg: 2rem;
-  --space-xl: 3rem;
-  --space-2xl: 4rem;
+  --space-md: 1.25rem;
+  --space-lg: 1.75rem;
+  --space-xl: 2.5rem;
+  --space-2xl: 3.5rem;
   --text-xs: 0.75rem;
   --text-sm: 0.875rem;
   --text-base: 0.9375rem;
-  --text-lg: 1.125rem;
-  --text-xl: 1.5rem;
-  --text-2xl: 2rem;
+  --text-lg: 1.0625rem;
+  --text-xl: 1.375rem;
+  --text-2xl: 1.85rem;
 
+  /* Context-aware Motion */
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
   --ease-in: cubic-bezier(0.7, 0, 0.84, 0);
   --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
-  --dur-micro: 100ms;
+  --dur-micro: 120ms;
   --dur-short: 180ms;
   --dur-long: 260ms;
+
+  /* Geometry & Layout Dimensions */
   --radius-card: 12px;
   --radius-input: 8px;
   --radius-pill: 999px;
   --rule-fine: 1px;
   --rule-focus: 2px;
-  --size-control: 2.625rem;
-  --size-sidebar: 15rem;
-  --size-topbar: 4rem;
+  --size-control: 2.5rem;
+  --size-sidebar: 14.75rem;
+  --size-topbar: 3.5rem;
   --z-header: 20;
-  --shadow-modal: 0 24px 100px oklch(6% 0.010 210 / 0.72);
-  --shadow-card: 0 1px 0 oklch(100% 0 0 / 0.04) inset, 0 8px 24px oklch(5% 0.01 210 / 0.28);
+  --shadow-modal: 0 24px 96px oklch(5% 0.010 215 / 0.76);
+  --shadow-card: 0 1px 0 oklch(100% 0 0 / 0.03) inset, 0 4px 16px oklch(4% 0.01 215 / 0.22);
+
   --accent: var(--color-accent);
   --border: var(--color-rule);
   --muted: var(--color-muted);

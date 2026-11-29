@@ -1,3 +1,5 @@
+import { useCallback, useEffect, useState } from 'react';
+
 export interface ComfyActiveModel {
   name: string;
   role: 'diffusion' | 'checkpoint' | 'text_encoder' | 'lora' | 'vae' | 'controlnet' | 'clip_vision' | 'upscale' | 'other' | string;
@@ -16,14 +18,358 @@ export interface GpuProcess { pid: number | null; label: string; category: 'comf
 export interface GPU { index?: number; uuid?: string; name: string; utilization: number | null; memory_used_mb: number | null; memory_total_mb: number | null; temperature_c: number | null; power_w: number | null; other_processes?: GpuProcess[] }
 export interface ObservedGpu { index: number; memory_used_mb: number | null }
 export interface ConfiguredPlacement { mode: 'pinned' | 'auto' | 'cpu'; gpu_indices: number[]; main_gpu?: number | null; disabled_gpus?: number[]; split_strategy?: string | null; ratio?: number | string | null }
-export interface LoadedModel { instance_id?: string; name: string; size_bytes: number | null; vram_bytes: number | null; configured_placement?: ConfiguredPlacement | null; observed_gpus?: ObservedGpu[]; observed_status?: 'observed' | 'cpu_only' | 'unmatched' | 'ambiguous' | 'unavailable' }
+export interface LmStudioLoadConfig {
+  context_length?: number;
+  gpu_offload_ratio?: number;
+  eval_batch_size?: number;
+  flash_attention?: boolean;
+  offload_kv_cache_to_gpu?: boolean;
+  kv_cache_quantization?: 'f16' | 'q8_0' | 'q4_0';
+  keep_model_in_memory?: boolean;
+  try_mmap?: boolean;
+  seed?: number;
+}
+export interface ComfyLoadOptions {
+  weight_dtype?: 'default' | 'fp8_e4m3fn' | 'fp8_e4m3fn_fast' | 'fp8_e5m2';
+  clip_type?: string;
+  clip_device?: 'default' | 'cpu';
+}
+export interface LoadedModel { instance_id?: string; name: string; size_bytes: number | null; vram_bytes: number | null; configured_placement?: ConfiguredPlacement | null; load_config?: LmStudioLoadConfig | null; observed_gpus?: ObservedGpu[]; observed_status?: 'observed' | 'cpu_only' | 'unmatched' | 'ambiguous' | 'unavailable' }
 export interface Node { connection_host?:string|null; connection_services?:Record<string,string>; auth_required?:boolean; auth_unlocked?:boolean; auth_unlock_expires_at?:string|null; id: string; name: string; mode: 'demo' | 'host'; default_runtime: 'lmstudio'|'ollama'; model_aliases?: Record<string, string>; hidden_models?: string[]; status: string; maintenance: boolean; last_seen: string; capabilities: string[]; model_catalog?: Model[]; metrics: {simulated?: boolean; cpu_percent?: number; ram_percent?: number; ram_total_gb?: number; gpus?: GPU[]; ollama?: RuntimeStatus; lmstudio?: RuntimeStatus; comfyui?: ComfyStatus} }
 export type SlaClass = 'realtime' | 'interactive' | 'standard' | 'batch' | 'background';
-export interface Job { id: string; name: string; source: string; model: string; priority: number; steps: number; status: string; progress: number; node_id: string | null; created_at: string; started_at: string | null; finished_at: string | null; error: string | null; parameters: {prompt?:string; max_tokens?:number; model_action?:'load'|'unload'; target_node_id?:string; gpu_indices?:number[]; replace?:boolean; sla_class?:SlaClass; deadline_seconds?:number; preferred_node_id?:string; fallback_models?:string[]; allow_defer?:boolean; original_model?:string}; runtime_state: {phase?:string; text?:string; thinking?:string; tokens_generated?:number; chunks_received?:number}; result: Record<string, unknown> | null; events?: {id: number; message: string; created_at: string}[] }
+export interface GeneratedImageArtifact {
+  artifact_id?: string;
+  url?: string;
+  api_url?: string;
+  filename: string;
+  mime_type: string;
+  size_bytes?: number;
+  width?: number | null;
+  height?: number | null;
+  b64_json?: string;
+}
+export interface Job { id: string; name: string; source: string; model: string; priority: number; steps: number; status: string; progress: number; node_id: string | null; created_at: string; started_at: string | null; finished_at: string | null; error: string | null; parameters: {prompt?:string; system_prompt?:string; negative_prompt?:string; max_tokens?:number; temperature?:number; top_p?:number; top_k?:number; min_p?:number; repeat_penalty?:number; presence_penalty?:number; frequency_penalty?:number; stop?:string[]|string; num_ctx?:number; reasoning_effort?:string; think?:boolean; load_config?:LmStudioLoadConfig; model_action?:'load'|'unload'; target_node_id?:string; gpu_indices?:number[]; replace?:boolean; sla_class?:SlaClass; deadline_seconds?:number; preferred_node_id?:string; fallback_models?:string[]; allow_defer?:boolean; original_model?:string; task_type?:string; width?:number; height?:number; steps?:number; cfg?:number; sampler_name?:string; scheduler?:string; denoise?:number; batch_size?:number; weight_dtype?:string; clip_name?:string; clip_type?:string; clip_device?:string; vae_name?:string; lora_name?:string; lora_strength_model?:number; lora_strength_clip?:number; gpu_index?:number; seed?:number; messages?:unknown[]; webhook_url?:string}; runtime_state: {phase?:string; text?:string; thinking?:string; tokens_generated?:number; chunks_received?:number; prompt_id?:string; task_type?:string; image_count?:number}; result: Record<string, unknown> | null; events?: {id: number; message: string; created_at: string}[] }
 export interface RuntimeStatus {status: string; backend?: 'lmstudio_app' | 'direct_llama' | 'disk_only'; catalog_source?: 'api' | 'disk'; models_dir?: string; models: number; gpu_placement_supported?: boolean; loaded_models_status?: string; loaded_models?: LoadedModel[] | null}
 export interface ComfyStatus {status: string; version?:string; catalog_source?: 'api' | 'disk'; models_dir?: string; gpu_placement_supported?:boolean; loaded_models_telemetry?:string; loaded_models?:ComfyActiveModel[]; queue_status:string; models_status:string; running?:{id:string}[]; pending?:{id:string}[]; active_models?:ComfyActiveModel[]; active_models_source?:string; model_groups?:{folder:string;status:string;count?:number;files:string[];truncated?:boolean}[]; devices?:{name:string;vram_total:number;vram_free:number}[]}
-export interface Model { model_type?: string; display_name?: string; hidden?: boolean; id: string; name: string; runtime: string; description: string; capability: string; available: boolean; nodes: string[] }
+export interface Model { model_type?: string; display_name?: string; hidden?: boolean; size_bytes?: number | null; max_context_length?: number | null; id: string; name: string; runtime: string; description: string; capability: string; available: boolean; nodes: string[] }
 export const modelDisplayName = (node: Node, modelId: string, fallback: string) => node.model_aliases?.[modelId]?.trim() || fallback;
+
+export interface VramEstimate {
+  mb: number | null;
+  source: 'observed' | 'recorded' | 'file' | 'heuristic';
+  gbText: string;
+}
+
+export function estimateModelVram(opts: {
+  name: string;
+  modelType?: string;
+  runtime: 'lmstudio' | 'ollama' | 'comfyui';
+  sizeBytes?: number | null;
+  observedMb?: number | null;
+  recordedVramMb?: number | null;
+  vramBytes?: number | null;
+  totalBytes?: number | null;
+}): VramEstimate {
+  const fmtGb = (mb: number) => mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${Math.round(mb)} MB`;
+
+  if (opts.observedMb != null && Number.isFinite(opts.observedMb) && opts.observedMb > 0) {
+    return { mb: opts.observedMb, source: 'observed', gbText: fmtGb(opts.observedMb) };
+  }
+  if (opts.vramBytes != null && Number.isFinite(opts.vramBytes) && opts.vramBytes > 0) {
+    const mb = opts.vramBytes / (1024 * 1024);
+    return { mb, source: 'observed', gbText: fmtGb(mb) };
+  }
+  if (opts.recordedVramMb != null && Number.isFinite(opts.recordedVramMb) && opts.recordedVramMb > 0) {
+    return { mb: opts.recordedVramMb, source: 'recorded', gbText: fmtGb(opts.recordedVramMb) };
+  }
+
+  const fileBytes = (opts.sizeBytes && opts.sizeBytes > 0 ? opts.sizeBytes : null)
+    ?? (opts.totalBytes && opts.totalBytes > 0 ? opts.totalBytes : null);
+  if (fileBytes != null) {
+    const baseMb = fileBytes / (1024 * 1024);
+    const isEmbed = opts.modelType?.toLowerCase().includes('embed');
+    const estMb = opts.runtime === 'comfyui'
+      ? baseMb * 1.1
+      : isEmbed
+        ? baseMb * 1.12 + 128
+        : baseMb * 1.18 + 384;
+    return { mb: estMb, source: 'file', gbText: `~${fmtGb(estMb)}` };
+  }
+
+  const lower = opts.name.toLowerCase();
+  // Detect bytes per parameter from quantization / precision tags
+  let bpp = opts.runtime === 'comfyui' ? 1.0 : 0.65;
+  if (/(bf16|fp16|f16)\b/.test(lower)) bpp = 2.0;
+  else if (/(fp32|f32)\b/.test(lower)) bpp = 4.0;
+  else if (/(int8|fp8|q8|q8_0|8bit|w8a8)/.test(lower)) bpp = 1.05;
+  else if (/(q6_k|q6)/.test(lower)) bpp = 0.82;
+  else if (/(q5_k|q5)/.test(lower)) bpp = 0.70;
+  else if (/(w4a8|q4_k|q4_0|q4|int4|4bit|awq|gptq|nf4)/.test(lower)) bpp = 0.58;
+  else if (/(q3_k|q3|3bit)/.test(lower)) bpp = 0.46;
+  else if (/(q2_k|q2|2bit)/.test(lower)) bpp = 0.35;
+
+  // Match parameter counts such as 0.6b, 4b, 8b, 9b, 14b, 32b, 70b, 8x7b
+  const moeMatch = lower.match(/(?:^|[^a-z0-9])(\d+)\s*x\s*(\d+(?:\.\d+)?)b(?:$|[^a-z0-9])/);
+  const paramMatch = lower.match(/(?:^|[^a-z0-9])(\d+(?:\.\d+)?)b(?:$|[^a-z0-9])/);
+  const millionMatch = lower.match(/(?:^|[^a-z0-9])(\d{2,4})m(?:$|[^a-z0-9])/);
+  let billions: number | null = null;
+  if (moeMatch) {
+    billions = Number(moeMatch[1]) * Number(moeMatch[2]) * 0.85;
+  } else if (paramMatch) {
+    billions = Number(paramMatch[1]);
+  } else if (millionMatch) {
+    billions = Number(millionMatch[1]) / 1000;
+  }
+
+  if (billions != null && Number.isFinite(billions) && billions > 0 && billions <= 1000) {
+    const isEmbed = opts.modelType?.toLowerCase().includes('embed') || lower.includes('embed');
+    const weightMb = billions * bpp * 1024;
+    const overheadMb = isEmbed ? 128 : Math.min(2048, Math.max(384, weightMb * 0.18));
+    const estMb = weightMb + overheadMb;
+    return { mb: estMb, source: 'heuristic', gbText: `~${fmtGb(estMb)}` };
+  }
+
+  // Known ComfyUI / Diffusion architecture fallbacks when no param count is in the filename
+  if (opts.runtime === 'comfyui') {
+    let baseGb: number | null = null;
+    if (lower.includes('flux')) baseGb = 12 * bpp;
+    else if (lower.includes('qwen-image') || lower.includes('qwen_image')) baseGb = 20 * bpp;
+    else if (lower.includes('wan2') || lower.includes('wan_2') || lower.includes('hunyuan')) baseGb = 14 * bpp;
+    else if (lower.includes('sd3.5') || lower.includes('sd3_5')) baseGb = 8 * bpp;
+    else if (lower.includes('sdxl')) baseGb = 3.5 * bpp;
+    else if (lower.includes('vae')) baseGb = 0.4;
+    else if (lower.includes('minimax') || lower.includes('sulphur') || lower.includes('z_image') || lower.includes('chroma')) baseGb = 10 * bpp;
+    if (baseGb != null) {
+      const estMb = Math.max(256, baseGb * 1024 * 1.1);
+      return { mb: estMb, source: 'heuristic', gbText: `~${fmtGb(estMb)}` };
+    }
+  }
+
+  if (opts.modelType?.toLowerCase().includes('embed') || lower.includes('embed')) {
+    return { mb: 768, source: 'heuristic', gbText: '~0.8 GB' };
+  }
+  return { mb: null, source: 'heuristic', gbText: '—' };
+}
+
+const FAVORITES_STORAGE_KEY = 'gcc.favoriteModels.v1';
+const FAVORITES_EVENT = 'gcc:favorites-changed';
+
+function readFavoriteKeys(): string[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(FAVORITES_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+export function favoriteModelKey(nodeId: string, modelId: string): string {
+  return `${nodeId}::${modelId}`;
+}
+
+export function useFavoriteModels() {
+  const [keys, setKeys] = useState<string[]>(readFavoriteKeys);
+
+  useEffect(() => {
+    const sync = () => setKeys(readFavoriteKeys());
+    window.addEventListener(FAVORITES_EVENT, sync);
+    window.addEventListener('storage', sync);
+    return () => {
+      window.removeEventListener(FAVORITES_EVENT, sync);
+      window.removeEventListener('storage', sync);
+    };
+  }, []);
+
+  const toggleFavorite = useCallback((nodeId: string, modelId: string) => {
+    const key = favoriteModelKey(nodeId, modelId);
+    const current = readFavoriteKeys();
+    const next = current.includes(key)
+      ? current.filter(k => k !== key)
+      : [...current, key];
+    try {
+      window.localStorage.setItem(FAVORITES_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // Ignore storage write errors
+    }
+    setKeys(next);
+    window.dispatchEvent(new Event(FAVORITES_EVENT));
+  }, []);
+
+  const isFavorite = useCallback((nodeId: string, modelId: string) => {
+    return keys.includes(favoriteModelKey(nodeId, modelId));
+  }, [keys]);
+
+  const isAnyFavorite = useCallback((modelId: string) => {
+    const suffix = `::${modelId}`;
+    return keys.some(k => k.endsWith(suffix));
+  }, [keys]);
+
+  return { favoriteKeys: keys, toggleFavorite, isFavorite, isAnyFavorite };
+}
+
+export interface StoredModelStats {
+  measuredVramMb?: number;
+  measuredAt?: string;
+  useCount?: number;
+  lastUsedAt?: string;
+}
+
+interface ModelMemoryStore {
+  byKey: Record<string, StoredModelStats>;
+  seenJobs: string[];
+}
+
+const MODEL_MEMORY_KEY = 'gcc.modelMemory.v1';
+const MODEL_MEMORY_EVENT = 'gcc:model-memory-changed';
+
+function readModelMemory(): ModelMemoryStore {
+  if (typeof window === 'undefined') return { byKey: {}, seenJobs: [] };
+  try {
+    const raw = window.localStorage.getItem(MODEL_MEMORY_KEY);
+    if (!raw) return { byKey: {}, seenJobs: [] };
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && parsed.byKey && typeof parsed.byKey === 'object') {
+      return {
+        byKey: parsed.byKey as Record<string, StoredModelStats>,
+        seenJobs: Array.isArray(parsed.seenJobs) ? parsed.seenJobs.filter((x: unknown): x is string => typeof x === 'string').slice(-500) : [],
+      };
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+  return { byKey: {}, seenJobs: [] };
+}
+
+function writeModelMemory(store: ModelMemoryStore) {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(MODEL_MEMORY_KEY, JSON.stringify({
+      byKey: store.byKey,
+      seenJobs: store.seenJobs.slice(-500),
+    }));
+  } catch {
+    // Ignore storage write errors
+  }
+  window.dispatchEvent(new Event(MODEL_MEMORY_EVENT));
+}
+
+export function recordModelUsage(nodeId: string | null, modelId: string, jobId?: string) {
+  if (!modelId || modelId === 'comfyui:*') return;
+  const store = readModelMemory();
+  if (jobId && store.seenJobs.includes(jobId)) return;
+  const nowIso = new Date().toISOString();
+  const key = nodeId ? favoriteModelKey(nodeId, modelId) : `*::${modelId}`;
+  const prev = store.byKey[key] || {};
+  store.byKey[key] = {
+    ...prev,
+    useCount: (prev.useCount || 0) + 1,
+    lastUsedAt: nowIso,
+  };
+  if (jobId) store.seenJobs.push(jobId);
+  writeModelMemory(store);
+}
+
+export function syncModelObservations(nodes: Node[], jobs: Job[]) {
+  const store = readModelMemory();
+  let changed = false;
+  const nowIso = new Date().toISOString();
+
+  const saveMeasured = (nodeId: string, modelId: string, mb: number) => {
+    if (!Number.isFinite(mb) || mb <= 16) return;
+    const rounded = Math.round(mb);
+    const key = favoriteModelKey(nodeId, modelId);
+    const prev = store.byKey[key] || {};
+    if (prev.measuredVramMb == null || Math.abs(prev.measuredVramMb - rounded) >= 24) {
+      store.byKey[key] = { ...prev, measuredVramMb: rounded, measuredAt: nowIso };
+      changed = true;
+    }
+  };
+
+  for (const node of nodes) {
+    if (node.mode === 'demo' || node.status === 'offline') continue;
+    for (const provider of ['lmstudio', 'ollama'] as const) {
+      for (const m of (node.metrics[provider]?.loaded_models || [])) {
+        const modelId = `${provider}:${m.name}`;
+        const obsMb = (m.observed_gpus || []).reduce((s, g) => s + (g.memory_used_mb ?? 0), 0);
+        const vramMb = obsMb > 0 ? obsMb : (m.vram_bytes && m.vram_bytes > 0 ? m.vram_bytes / (1024 * 1024) : 0);
+        if (vramMb > 0) saveMeasured(node.id, modelId, vramMb);
+      }
+    }
+    for (const cm of (node.metrics.comfyui?.active_models || [])) {
+      const vramMb = cm.vram_bytes && cm.vram_bytes > 0 ? cm.vram_bytes / (1024 * 1024) : 0;
+      if (vramMb > 0) saveMeasured(node.id, `comfyui:${cm.name}`, vramMb);
+    }
+  }
+
+  const seenSet = new Set(store.seenJobs);
+  for (const job of jobs) {
+    if (seenSet.has(job.id)) continue;
+    if (job.status === 'cancelled' || job.status === 'failed') continue;
+    if (job.parameters.model_action && job.parameters.model_action !== 'load') continue;
+    if (!job.model || job.model === 'demo.progress' || job.model === 'comfyui:*') continue;
+    const targetNode = job.node_id || job.parameters.target_node_id;
+    const key = targetNode ? favoriteModelKey(targetNode, job.model) : `*::${job.model}`;
+    const prev = store.byKey[key] || {};
+    const jobTime = job.created_at || nowIso;
+    store.byKey[key] = {
+      ...prev,
+      useCount: (prev.useCount || 0) + 1,
+      lastUsedAt: !prev.lastUsedAt || jobTime > prev.lastUsedAt ? jobTime : prev.lastUsedAt,
+    };
+    seenSet.add(job.id);
+    store.seenJobs.push(job.id);
+    changed = true;
+  }
+
+  if (changed) writeModelMemory(store);
+}
+
+export function useModelMemory() {
+  const [store, setStore] = useState<ModelMemoryStore>(readModelMemory);
+
+  useEffect(() => {
+    const sync = () => setStore(readModelMemory());
+    window.addEventListener(MODEL_MEMORY_EVENT, sync);
+    window.addEventListener('storage', sync);
+    return () => {
+      window.removeEventListener(MODEL_MEMORY_EVENT, sync);
+      window.removeEventListener('storage', sync);
+    };
+  }, []);
+
+  const getRecordedVramMb = useCallback((nodeId: string, modelId: string): number | null => {
+    const direct = store.byKey[favoriteModelKey(nodeId, modelId)]?.measuredVramMb;
+    if (direct != null && Number.isFinite(direct) && direct > 0) return direct;
+    const suffix = `::${modelId}`;
+    for (const [k, v] of Object.entries(store.byKey)) {
+      if (k.endsWith(suffix) && v.measuredVramMb && v.measuredVramMb > 0) return v.measuredVramMb;
+    }
+    return null;
+  }, [store.byKey]);
+
+  const getUsageCount = useCallback((nodeId: string | null, modelId: string): number => {
+    if (nodeId) {
+      const exact = store.byKey[favoriteModelKey(nodeId, modelId)]?.useCount || 0;
+      const wildcard = store.byKey[`*::${modelId}`]?.useCount || 0;
+      return exact + wildcard;
+    }
+    const suffix = `::${modelId}`;
+    let total = 0;
+    for (const [k, v] of Object.entries(store.byKey)) {
+      if (k.endsWith(suffix)) total += v.useCount || 0;
+    }
+    return total;
+  }, [store.byKey]);
+
+  const getLastUsedAt = useCallback((nodeId: string, modelId: string): string => {
+    return store.byKey[favoriteModelKey(nodeId, modelId)]?.lastUsedAt || '';
+  }, [store.byKey]);
+
+  return { getRecordedVramMb, getUsageCount, getLastUsedAt };
+}
 export function formatBytes(bytes?: number | null): string {
   if (bytes == null || !Number.isFinite(bytes)) return '—';
   if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GiB`;
@@ -468,6 +814,16 @@ export interface EnergyAnalytics {
 }
 
 export type McpRole = 'read' | 'infer' | 'admin';
+export type AllowedApi = 'mcp' | 'api';
+
+export interface ApiEndpointSpec {
+  method: string;
+  path: string;
+  role: McpRole;
+  category: string;
+  summary_zh: string;
+  summary_en: string;
+}
 
 export interface McpToolInfo {
   name: string;
@@ -504,6 +860,8 @@ export interface McpInfo {
   tools: McpToolInfo[];
   resources: McpResourceInfo[];
   prompts: McpPromptInfo[];
+  api_endpoints?: ApiEndpointSpec[];
+  api_base_paths?: { openai: string; rest: string };
 }
 
 export interface McpToken {
@@ -511,6 +869,7 @@ export interface McpToken {
   name: string;
   source_tag: string;
   role: McpRole;
+  allowed_apis?: AllowedApi[];
   token_prefix: string;
   notes: string | null;
   request_count: number;

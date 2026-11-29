@@ -361,6 +361,72 @@ def test_comfyui_model_actions_validation_and_claim(client):
     assert unload.status_code == 201, unload.text
 
 
+def test_comfyui_model_action_source_and_clip_type_persistence(client):
+    te_spec = dict(
+        id='comfyui:qwen_3_4b.safetensors',
+        name='qwen_3_4b.safetensors',
+        runtime='comfyui',
+        model_type='text_encoder',
+        runtime_model='qwen_3_4b.safetensors',
+        capability='comfyui:qwen_3_4b.safetensors',
+    )
+    payload = {
+        'name': 'single-gpu-host', 'mode': 'host',
+        'capabilities': ['comfyui.model_control'],
+        'model_catalog': [te_spec],
+        'metrics': {
+            'gpus': [{'index': 0, 'name': 'RTX 5090'}],
+            'comfyui': {'status': 'online', 'gpu_placement_supported': True},
+        },
+    }
+    assert client.put('/api/agent/nodes/single-gpu-host', headers=AUTH, json=payload).status_code == 200
+
+    res = client.post(
+        '/api/nodes/single-gpu-host/model-actions',
+        json={
+            'model': 'comfyui:qwen_3_4b.safetensors',
+            'action': 'load',
+            'gpu_indices': [0],
+            'source': 'digital_KOL',
+            'clip_type': 'qwen_image',
+        },
+    )
+    assert res.status_code == 201, res.text
+    job = res.json()
+    assert job['source'] == 'digital_KOL'
+    assert job['parameters']['clip_type'] == 'qwen_image'
+    assert job['parameters']['gpu_indices'] == [0]
+
+    leased = claim(client, 'single-gpu-host')
+    assert leased['source'] == 'digital_KOL'
+    assert leased['parameters']['clip_type'] == 'qwen_image'
+    report(client, leased, status='completed', result={'loaded': True})
+
+    # Blank source falls back to 'model-control'; clip_type ignored on unload.
+    unload = client.post(
+        '/api/nodes/single-gpu-host/model-actions',
+        json={
+            'model': 'comfyui:*',
+            'action': 'unload',
+            'source': '   ',
+            'clip_type': 'qwen_image',
+        },
+    )
+    assert unload.status_code == 201, unload.text
+    unload_job = unload.json()
+    assert unload_job['source'] == 'model-control'
+    assert 'clip_type' not in unload_job['parameters']
+    report(client, claim(client, 'single-gpu-host'), status='completed', result={'loaded': False})
+
+    # Maintenance mode still rejects model-actions with 409.
+    assert client.patch('/api/nodes/single-gpu-host/maintenance', json={'enabled': True}).status_code == 200
+    blocked = client.post(
+        '/api/nodes/single-gpu-host/model-actions',
+        json={'model': 'comfyui:qwen_3_4b.safetensors', 'action': 'load', 'source': 'digital_KOL'},
+    )
+    assert blocked.status_code == 409
+
+
 def test_model_aliases_persist_across_heartbeat_and_clear(client):
     register_host(client)
     res = client.patch('/api/nodes/host/model-aliases', json={'model': 'lmstudio:test', 'alias': '我的測試模型'})
@@ -650,3 +716,197 @@ def test_per_host_unlock_isolation_and_rate_limit(client):
     assert client.post('/api/nodes/host-a/auth/unlock', json={'password': 'pass-aaaa'}).status_code == 429
     # Host B is unaffected.
     assert client.post('/api/nodes/host-b/auth/unlock', json={'password': 'pass-bbbb'}).status_code == 200
+
+
+def test_inference_job_persists_lmstudio_sampling_parameters_and_retry(client):
+    register_host(client, 'lms-host', runtime='lmstudio')
+    res = client.post('/api/jobs', json={
+        'name': 'Tuned LM Studio job',
+        'model': 'lmstudio:test',
+        'prompt': 'Write a haiku about GPUs.',
+        'system_prompt': 'You are a poet.',
+        'max_tokens': 4096,
+        'temperature': 0.8,
+        'top_p': 0.92,
+        'top_k': 50,
+        'min_p': 0.05,
+        'repeat_penalty': 1.15,
+        'presence_penalty': 0.1,
+        'frequency_penalty': -0.1,
+        'seed': 1337,
+        'stop': ['---', 'END'],
+        'num_ctx': 8192,
+        'reasoning_effort': 'medium',
+    })
+    assert res.status_code == 201, res.text
+    job = res.json()
+    params = job['parameters']
+    assert params['system_prompt'] == 'You are a poet.'
+    assert params['max_tokens'] == 4096
+    assert params['temperature'] == 0.8
+    assert params['top_p'] == 0.92
+    assert params['top_k'] == 50
+    assert params['min_p'] == 0.05
+    assert params['repeat_penalty'] == 1.15
+    assert params['presence_penalty'] == 0.1
+    assert params['frequency_penalty'] == -0.1
+    assert params['seed'] == 1337
+    assert params['stop'] == ['---', 'END']
+    assert params['num_ctx'] == 8192
+    assert params['reasoning_effort'] == 'medium'
+
+    leased = claim(client, 'lms-host')
+    assert leased['parameters'] == params
+    report(client, leased, status='failed', message='Test failure')
+    retried = client.post(f"/api/jobs/{job['id']}/retry")
+    assert retried.status_code == 201
+    assert retried.json()['parameters'] == params
+
+
+def test_lmstudio_model_action_load_config_validation_and_persistence(client):
+    register_host(client, 'lms-host', runtime='lmstudio')
+    register_host(client, 'oll-host', runtime='ollama')
+
+    # Ollama rejects LM Studio load_config.
+    assert client.post('/api/nodes/oll-host/model-actions', json={
+        'model': 'ollama:test',
+        'action': 'load',
+        'load_config': {'context_length': 8192},
+    }).status_code == 422
+
+    # Unload rejects load_config.
+    assert client.post('/api/nodes/lms-host/model-actions', json={
+        'model': 'lmstudio:test',
+        'action': 'unload',
+        'load_config': {'context_length': 8192},
+    }).status_code == 422
+
+    # Valid LM Studio load_config persists into job parameters.
+    res = client.post('/api/nodes/lms-host/model-actions', json={
+        'model': 'lmstudio:test',
+        'action': 'load',
+        'replace': True,
+        'load_config': {
+            'context_length': 16384,
+            'gpu_offload_ratio': 0.8,
+            'eval_batch_size': 512,
+            'flash_attention': True,
+            'offload_kv_cache_to_gpu': True,
+            'kv_cache_quantization': 'q8_0',
+            'keep_model_in_memory': False,
+            'try_mmap': True,
+            'seed': 7,
+        },
+    })
+    assert res.status_code == 201, res.text
+    job = res.json()
+    assert 'ctx 16384' in job['name']
+    assert job['parameters']['load_config'] == {
+        'context_length': 16384,
+        'gpu_offload_ratio': 0.8,
+        'eval_batch_size': 512,
+        'flash_attention': True,
+        'offload_kv_cache_to_gpu': True,
+        'kv_cache_quantization': 'q8_0',
+        'keep_model_in_memory': False,
+        'try_mmap': True,
+        'seed': 7,
+    }
+
+
+def test_comfyui_inference_job_and_load_options_via_central_api(client):
+    diff_spec = dict(
+        id='comfyui:minimax_img.safetensors',
+        name='minimax_img.safetensors',
+        runtime='comfyui',
+        model_type='diffusion',
+        runtime_model='minimax_img.safetensors',
+        capability='comfyui:minimax_img.safetensors',
+    )
+    te_spec = dict(
+        id='comfyui:qwen3vl.safetensors',
+        name='qwen3vl.safetensors',
+        runtime='comfyui',
+        model_type='text_encoder',
+        runtime_model='qwen3vl.safetensors',
+        capability='comfyui:qwen3vl.safetensors',
+    )
+    payload = {
+        'name': 'comfy-host', 'mode': 'host',
+        'capabilities': ['comfyui.model_control', 'comfyui.workflow', 'comfyui.txt2img', diff_spec['id']],
+        'model_catalog': [diff_spec, te_spec],
+        'metrics': {
+            'gpus': [{'index': 0, 'name': 'RTX 5090'}],
+            'comfyui': {'status': 'online', 'gpu_placement_supported': True},
+        },
+    }
+    assert client.put('/api/agent/nodes/comfy-host', headers=AUTH, json=payload).status_code == 200
+
+    # Text encoder cannot be used directly as txt2img job.
+    assert client.post('/api/jobs', json={
+        'name': 'Bad comfy',
+        'model': te_spec['id'],
+        'prompt': 'a cat',
+    }).status_code == 422
+
+    # ComfyUI diffusion image generation with full parameters works through POST /api/jobs.
+    res = client.post('/api/jobs', json={
+        'name': 'Comfy Diffusion Gen',
+        'model': diff_spec['id'],
+        'prompt': 'sunset over mountains',
+        'negative_prompt': 'blurry',
+        'width': 1280,
+        'height': 720,
+        'steps': 4,
+        'cfg': 1.5,
+        'sampler_name': 'euler',
+        'scheduler': 'simple',
+        'denoise': 0.9,
+        'batch_size': 2,
+        'seed': 42,
+        'weight_dtype': 'fp8_e4m3fn',
+        'clip_name': 'qwen3vl.safetensors',
+        'clip_type': 'minimax',
+        'vae_name': 'minimax_image_vae.safetensors',
+        'lora_name': 'turbo.safetensors',
+        'lora_strength_model': 1.0,
+        'lora_strength_clip': 0.8,
+        'gpu_index': 0,
+    })
+    assert res.status_code == 201, res.text
+    job = res.json()
+    p = job['parameters']
+    assert p['task_type'] == 'image_generate'
+    assert p['model_type'] == 'diffusion'
+    assert p['width'] == 1280 and p['height'] == 720
+    assert p['steps'] == 4 and p['cfg'] == 1.5
+    assert p['weight_dtype'] == 'fp8_e4m3fn'
+    assert p['clip_name'] == 'qwen3vl.safetensors'
+    assert p['vae_name'] == 'minimax_image_vae.safetensors'
+    assert p['lora_name'] == 'turbo.safetensors'
+
+    leased = claim(client, 'comfy-host')
+    assert leased['id'] == job['id']
+    report(client, leased, status='completed', result={'images': []})
+
+    # ComfyUI custom workflow job via POST /api/jobs.
+    wf_res = client.post('/api/jobs', json={
+        'name': 'Custom Comfy WF',
+        'model': 'comfyui:workflow',
+        'workflow': {'6': {'class_type': 'KSampler', 'inputs': {'seed': 1, 'steps': 10}}},
+        'overrides': {'6': {'seed': 99}},
+    })
+    assert wf_res.status_code == 201, wf_res.text
+    assert wf_res.json()['parameters']['task_type'] == 'comfy_workflow'
+    wf_leased = claim(client, 'comfy-host')
+    report(client, wf_leased, status='completed', result={'images': []})
+
+    # ComfyUI model-action accepts weight_dtype and clip_device.
+    load_res = client.post('/api/nodes/comfy-host/model-actions', json={
+        'model': diff_spec['id'],
+        'action': 'load',
+        'weight_dtype': 'fp8_e4m3fn_fast',
+    })
+    assert load_res.status_code == 201, load_res.text
+    assert load_res.json()['parameters']['weight_dtype'] == 'fp8_e4m3fn_fast'
+    assert 'fp8_e4m3fn_fast' in load_res.json()['name']

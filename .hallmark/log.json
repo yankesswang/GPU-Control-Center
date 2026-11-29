@@ -14,5 +14,21 @@
       "R": 4,
       "V": 4
     }
+  },
+  {
+    "date": "2026-11-28",
+    "macrostructure": "Workbench",
+    "theme": "obsidian-emerald",
+    "theme_axes": "dark / Inter+JetBrainsMono+NotoSansTC / emerald",
+    "enrichment": "Hallmark x UI/UX Pro Max minimal workbench: 5 user-centric destinations, clean headings, 1-line pulse strip, calm wide GPU card, single-GPU simplified actions, 4-card KPI rows, progressive sub-tabs",
+    "brief": "Human-centered minimal workbench redesign removing visual clutter, jargon, redundant eyebrows/subtitles, box-in-box nesting, and legacy CSS leaks across all views",
+    "critique": {
+      "P": 5,
+      "H": 5,
+      "E": 4,
+      "S": 5,
+      "R": 5,
+      "V": 5
+    }
   }
 ]

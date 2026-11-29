@@ -1,4 +1,6 @@
 import asyncio
+import base64
+import binascii
 import hmac
 import os
 from contextlib import asynccontextmanager, suppress
@@ -11,7 +13,9 @@ from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import and_, or_, func, inspect, select, text
 from sqlalchemy.dialects.postgresql import insert
 from .db import Session, engine
-from .models import ElectricityBill, Event, HardwareEvent, Job, McpToken, Node, SchedulerDecision, SchedulerPolicy, now
+from .models import ElectricityBill, Event, HardwareEvent, Job, JobArtifact, McpToken, Node, SchedulerDecision, SchedulerPolicy, now
+from .artifacts import delete_artifact_file, load_artifact_bytes, store_artifact_file
+from .webhooks import schedule_webhook_delivery
 from .energy import compute_energy_analytics, export_energy_csv, get_or_create_tariff, record_power_sample
 from .hardware_history import compute_hardware_analytics, export_hardware_csv, record_hardware_sample
 from .scheduler import (
@@ -26,12 +30,15 @@ from .scheduler import (
 )
 from .connections import AddConnectionInput, ConnectionInput, discover_services
 from .mcp_auth import (
+    API_ENDPOINT_CATALOG,
     PROMPT_CATALOG,
     RESOURCE_CATALOG,
     TOOL_CATALOG,
+    AllowedApi,
     McpRole,
     generate_token,
     hash_token,
+    normalize_allowed_apis,
     sanitize_source_tag,
     serialize_token,
 )
@@ -60,6 +67,16 @@ def record(db, job, message):
 
 def encode(obj):
     return {c.key: getattr(obj, c.key) for c in inspect(obj).mapper.column_attrs}
+
+
+def public_job_dict(job) -> dict:
+    data = encode(job)
+    params = data.get('parameters')
+    if isinstance(params, dict) and 'webhook_secret' in params:
+        clean_params = dict(params)
+        clean_params.pop('webhook_secret', None)
+        data['parameters'] = clean_params
+    return data
 
 
 def node_dict(node, request: Request | None = None):
@@ -123,19 +140,79 @@ def agent_auth(x_agent_token: str = Header(default='')):
         raise HTTPException(401, 'Invalid agent token')
 
 
+class LmStudioLoadConfig(BaseModel):
+    context_length: int | None = Field(default=None, ge=256, le=262144)
+    gpu_offload_ratio: float | None = Field(default=None, ge=0.0, le=1.0)
+    eval_batch_size: int | None = Field(default=None, ge=16, le=8192)
+    flash_attention: bool | None = None
+    offload_kv_cache_to_gpu: bool | None = None
+    kv_cache_quantization: Literal['f16', 'q8_0', 'q4_0'] | None = None
+    keep_model_in_memory: bool | None = None
+    try_mmap: bool | None = None
+    seed: int | None = Field(default=None, ge=0, le=2147483647)
+
+
 class JobInput(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     source: str = Field(default='console', min_length=1, max_length=80)
     model: str = Field(default='demo.progress', min_length=1, max_length=100)
     priority: int = Field(default=0, ge=0, le=10)
-    steps: int = Field(default=20, ge=5, le=120)
+    steps: int = Field(default=20, ge=1, le=150)
     prompt: str = Field(default='', max_length=32000)
-    max_tokens: int = Field(default=256, ge=1, le=2048)
+    system_prompt: str | None = Field(default=None, max_length=16000)
+    max_tokens: int = Field(default=256, ge=1, le=32768)
+    temperature: float | None = Field(default=None, ge=0.0, le=2.0)
+    top_p: float | None = Field(default=None, ge=0.0, le=1.0)
+    top_k: int | None = Field(default=None, ge=0, le=500)
+    min_p: float | None = Field(default=None, ge=0.0, le=1.0)
+    repeat_penalty: float | None = Field(default=None, ge=0.5, le=2.5)
+    presence_penalty: float | None = Field(default=None, ge=-2.0, le=2.0)
+    frequency_penalty: float | None = Field(default=None, ge=-2.0, le=2.0)
+    seed: int | None = Field(default=None, ge=0, le=2147483647)
+    stop: str | list[str] | None = None
+    num_ctx: int | None = Field(default=None, ge=256, le=262144)
+    reasoning_effort: Literal['off', 'on', 'low', 'medium', 'high'] | None = None
+    think: bool | None = None
+    # ComfyUI image / workflow parameters
+    task_type: Literal['text_generate', 'image_generate', 'comfy_workflow'] | None = None
+    negative_prompt: str | None = Field(default=None, max_length=16000)
+    width: int | None = Field(default=None, ge=256, le=2048)
+    height: int | None = Field(default=None, ge=256, le=2048)
+    cfg: float | None = Field(default=None, ge=0.0, le=30.0)
+    sampler_name: str | None = Field(default=None, max_length=64)
+    scheduler: str | None = Field(default=None, max_length=64)
+    denoise: float | None = Field(default=None, ge=0.05, le=1.0)
+    batch_size: int | None = Field(default=None, ge=1, le=8)
+    weight_dtype: Literal['default', 'fp8_e4m3fn', 'fp8_e4m3fn_fast', 'fp8_e5m2'] | None = None
+    clip_name: str | None = Field(default=None, max_length=200)
+    clip_type: str | None = Field(default=None, max_length=40)
+    vae_name: str | None = Field(default=None, max_length=200)
+    lora_name: str | None = Field(default=None, max_length=200)
+    lora_strength_model: float | None = Field(default=None, ge=-2.0, le=3.0)
+    lora_strength_clip: float | None = Field(default=None, ge=-2.0, le=3.0)
+    gpu_index: int | None = Field(default=None, ge=0, le=32)
+    input_image: str | None = None
+    workflow: dict | None = None
+    overrides: dict | None = None
     sla_class: Literal['realtime', 'interactive', 'standard', 'batch', 'background'] | None = None
     deadline_seconds: int | None = Field(default=None, ge=5, le=86400)
     preferred_node_id: str | None = Field(default=None, max_length=100)
     fallback_models: list[str] | None = Field(default=None, max_length=5)
     allow_defer: bool | None = None
+
+    @model_validator(mode='after')
+    def normalize_stop(self):
+        if self.stop is not None:
+            raw = [self.stop] if isinstance(self.stop, str) else list(self.stop)
+            cleaned = [s for s in raw if isinstance(s, str) and s != '']
+            if len(cleaned) > 16:
+                raise ValueError('stop supports at most 16 sequences')
+            if any(len(s) > 128 for s in cleaned):
+                raise ValueError('each stop sequence must be at most 128 characters')
+            self.stop = cleaned or None
+        if self.system_prompt is not None:
+            self.system_prompt = self.system_prompt.strip() or None
+        return self
 
 
 class SchedulerPolicyUpdate(BaseModel):
@@ -199,6 +276,8 @@ class ModelSpec(BaseModel):
     runtime_model: str = Field(min_length=1, max_length=90)
     capability: str = Field(min_length=1, max_length=100)
     description: str = Field(default='', max_length=500)
+    size_bytes: int | None = Field(default=None, ge=0)
+    max_context_length: int | None = Field(default=None, ge=1)
 
 
 class Heartbeat(BaseModel):
@@ -232,6 +311,11 @@ class ModelAction(BaseModel):
     action: Literal['load', 'unload']
     gpu_indices: list[int] | None = Field(default=None, max_length=32)
     replace: bool = False
+    source: str | None = Field(default=None, max_length=60)
+    clip_type: str | None = Field(default=None, max_length=40)
+    clip_device: Literal['default', 'cpu'] | None = None
+    weight_dtype: Literal['default', 'fp8_e4m3fn', 'fp8_e4m3fn_fast', 'fp8_e5m2'] | None = None
+    load_config: LmStudioLoadConfig | None = None
 
 
 class HostUnlockInput(BaseModel):
@@ -330,6 +414,7 @@ class McpTokenCreate(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     source_tag: str | None = Field(default=None, max_length=80)
     role: McpRole = 'infer'
+    allowed_apis: list[AllowedApi] | None = None
     notes: str | None = Field(default=None, max_length=500)
 
     @model_validator(mode='after')
@@ -339,12 +424,21 @@ class McpTokenCreate(BaseModel):
             raise ValueError('name cannot be blank')
         if self.notes is not None:
             self.notes = self.notes.strip() or None
-        self.source_tag = sanitize_source_tag(self.name, self.source_tag)
+        self.allowed_apis = normalize_allowed_apis(self.allowed_apis)
+        self.source_tag = sanitize_source_tag(self.name, self.source_tag, allowed_apis=self.allowed_apis)
         return self
 
 
 class McpTokenVerify(BaseModel):
     token: str = Field(default='', max_length=256)
+
+
+class AgentArtifactUpload(BaseModel):
+    node_id: str = Field(min_length=1, max_length=100)
+    attempt_id: str = Field(min_length=1, max_length=64)
+    filename: str = Field(min_length=1, max_length=255)
+    mime_type: str = Field(default='image/png', min_length=1, max_length=100)
+    data_base64: str = Field(min_length=1)
 
 
 @app.get('/health')
@@ -607,25 +701,42 @@ def model_action(node_id: str, body: ModelAction, request: Request):
             normalized_gpus = sorted(body.gpu_indices)
         if body.replace and (body.action != 'load' or provider not in ('lmstudio', 'comfyui')):
             raise HTTPException(422, '只有 LM Studio 或 ComfyUI 載入模型時可以切換配置。')
+        cleaned_load_config = body.load_config.model_dump(exclude_none=True) if body.load_config else {}
+        if cleaned_load_config and (body.action != 'load' or provider != 'lmstudio'):
+            raise HTTPException(422, '只有 LM Studio 載入模型時可以設定載入參數。')
+        if (body.weight_dtype or body.clip_device) and (body.action != 'load' or provider != 'comfyui'):
+            raise HTTPException(422, '只有 ComfyUI 載入模型時可以設定 weight_dtype 或 clip_device。')
         pending = db.scalars(select(Job).where(or_(Job.node_id == node_id, Job.parameters['target_node_id'].as_string() == node_id), Job.status.in_(('queued', *ACTIVE)))).all()
         if any(j.status in ACTIVE or j.parameters.get('model_action') for j in pending):
             raise HTTPException(409, '主機有執行中或待確認的工作，請等待完成後操作模型。')
         raw_short = 'ComfyUI 快取' if body.model == 'comfyui:*' else body.model.split(':', 1)[1]
         short_model = (node.model_aliases or {}).get(body.model) or raw_short
         gpu_suffix = f"（{'、'.join(f'GPU {i:02d}' for i in normalized_gpus)}）" if normalized_gpus is not None else ('（自動分配）' if body.replace and provider == 'lmstudio' else '')
-        job_title = f"{'切換 GPU 載入' if (body.replace and provider == 'lmstudio') else ('載入' if body.action == 'load' else '卸載')} {short_model}{gpu_suffix}"
+        ctx_suffix = f" · ctx {cleaned_load_config['context_length']}" if cleaned_load_config.get('context_length') else ''
+        comfy_suffix = f" · {body.weight_dtype}" if (provider == 'comfyui' and body.weight_dtype and body.weight_dtype != 'default') else ''
+        job_title = f"{'切換 GPU 載入' if (body.replace and provider == 'lmstudio' and not cleaned_load_config) else ('套用參數載入' if (cleaned_load_config and body.replace) else ('載入' if body.action == 'load' else '卸載'))} {short_model}{gpu_suffix}{ctx_suffix}{comfy_suffix}"
         params = {'model_action': body.action, 'target_node_id': node_id}
         if normalized_gpus is not None:
             params['gpu_indices'] = normalized_gpus
         if body.replace:
             params['replace'] = True
+        if cleaned_load_config:
+            params['load_config'] = cleaned_load_config
+        cleaned_clip_type = (body.clip_type or '').strip()
+        if cleaned_clip_type and provider == 'comfyui' and body.action == 'load':
+            params['clip_type'] = cleaned_clip_type
+        if body.clip_device and provider == 'comfyui' and body.action == 'load':
+            params['clip_device'] = body.clip_device
+        if body.weight_dtype and provider == 'comfyui' and body.action == 'load':
+            params['weight_dtype'] = body.weight_dtype
+        job_source = (body.source or '').strip() or 'model-control'
         job = Job(name=job_title[:120],
-                  source='model-control', model=body.model, priority=10,
+                  source=job_source, model=body.model, priority=10,
                   parameters=params)
         db.add(job)
         db.flush()
-        record(db, job, f'已請求模型{body.action}{gpu_suffix}，等待指定主機 Agent。')
-        return encode(job)
+        record(db, job, f'已請求模型{body.action}{gpu_suffix}{ctx_suffix}{comfy_suffix}，等待指定主機 Agent。')
+        return public_job_dict(job)
 
 
 @app.get('/api/jobs')
@@ -637,29 +748,44 @@ def jobs(limit: int = 100, status: str | None = None, source: str | None = None)
         if source:
             stmt = stmt.where(Job.source == source)
         stmt = stmt.order_by(Job.created_at.desc()).limit(max(1, min(limit, 500)))
-        return [encode(j) for j in db.scalars(stmt)]
+        return [public_job_dict(j) for j in db.scalars(stmt)]
 
 
 @app.post('/api/jobs', status_code=201)
 def create_job(body: JobInput):
     catalog = {m['id']: m for m in models()}
-    if body.model not in catalog:
-        raise HTTPException(422, 'Unknown model; select one from /api/models')
-    if catalog[body.model].get('model_type', 'llm') != 'llm':
-        raise HTTPException(422, '此模型不支援文字推論，僅提供載入與卸載。')
-    if body.model != 'demo.progress' and not body.prompt.strip():
-        raise HTTPException(422, 'A prompt is required for real inference')
-    cleaned_fallbacks: list[str] = []
-    if body.fallback_models:
-        for fb in body.fallback_models:
-            fb_id = fb.strip()
-            if not fb_id or fb_id == body.model or fb_id in cleaned_fallbacks:
-                continue
-            if fb_id not in catalog:
-                raise HTTPException(422, f'Unknown fallback model: {fb_id}')
-            if catalog[fb_id].get('model_type', 'llm') != 'llm':
-                raise HTTPException(422, f'備援模型 {fb_id} 不支援文字推論。')
-            cleaned_fallbacks.append(fb_id)
+    is_comfy = body.model.startswith('comfyui:') or body.task_type in ('image_generate', 'comfy_workflow')
+    if is_comfy:
+        is_workflow = body.model == 'comfyui:workflow' or body.task_type == 'comfy_workflow' or bool(body.workflow)
+        if body.model not in ('comfyui:workflow', 'comfyui:auto'):
+            if body.model not in catalog:
+                raise HTTPException(422, 'Unknown ComfyUI model; select one from /api/models')
+            if catalog[body.model].get('model_type') not in ('checkpoint', 'diffusion', 'diffusion_gguf'):
+                raise HTTPException(422, '此 ComfyUI 模型僅提供預載，請選擇 Checkpoint / Diffusion / GGUF 模型或自訂 Workflow。')
+        if is_workflow:
+            if not isinstance(body.workflow, dict) or not body.workflow:
+                raise HTTPException(422, 'A non-empty ComfyUI workflow object is required')
+        elif not body.prompt.strip():
+            raise HTTPException(422, 'A prompt is required for ComfyUI image generation')
+        cleaned_fallbacks: list[str] = []
+    else:
+        if body.model not in catalog:
+            raise HTTPException(422, 'Unknown model; select one from /api/models')
+        if catalog[body.model].get('model_type', 'llm') != 'llm':
+            raise HTTPException(422, '此模型不支援文字推論，僅提供載入與卸載。')
+        if body.model != 'demo.progress' and not body.prompt.strip():
+            raise HTTPException(422, 'A prompt is required for real inference')
+        cleaned_fallbacks = []
+        if body.fallback_models:
+            for fb in body.fallback_models:
+                fb_id = fb.strip()
+                if not fb_id or fb_id == body.model or fb_id in cleaned_fallbacks:
+                    continue
+                if fb_id not in catalog:
+                    raise HTTPException(422, f'Unknown fallback model: {fb_id}')
+                if catalog[fb_id].get('model_type', 'llm') != 'llm':
+                    raise HTTPException(422, f'備援模型 {fb_id} 不支援文字推論。')
+                cleaned_fallbacks.append(fb_id)
 
     rejection_reason: str | None = None
     with Session.begin() as db:
@@ -673,18 +799,92 @@ def create_job(body: JobInput):
         if not allowed:
             rejection_reason = reason
         else:
-            fields = body.model_dump(
-                exclude={
-                    'prompt',
-                    'max_tokens',
-                    'sla_class',
-                    'deadline_seconds',
-                    'preferred_node_id',
-                    'fallback_models',
-                    'allow_defer',
+            fields = {
+                'name': body.name,
+                'source': body.source,
+                'model': body.model,
+                'priority': body.priority,
+                'steps': body.steps,
+            }
+            if is_comfy:
+                is_workflow = body.model == 'comfyui:workflow' or body.task_type == 'comfy_workflow' or bool(body.workflow)
+                params: dict = {
+                    'task_type': 'comfy_workflow' if is_workflow else 'image_generate',
                 }
-            )
-            params: dict = {'prompt': body.prompt, 'max_tokens': body.max_tokens}
+                if is_workflow:
+                    params['workflow'] = body.workflow
+                    if body.prompt.strip():
+                        params['prompt'] = body.prompt.strip()
+                    if isinstance(body.overrides, dict) and body.overrides:
+                        params['overrides'] = body.overrides
+                else:
+                    params['prompt'] = body.prompt.strip()
+                    spec_type = catalog.get(body.model, {}).get('model_type')
+                    if spec_type in ('checkpoint', 'diffusion', 'diffusion_gguf'):
+                        params['model_type'] = spec_type
+                    if body.negative_prompt is not None and body.negative_prompt.strip():
+                        params['negative_prompt'] = body.negative_prompt.strip()
+                    params['width'] = max(256, min(2048, int(round((body.width or 1024) / 8.0) * 8)))
+                    params['height'] = max(256, min(2048, int(round((body.height or 1024) / 8.0) * 8)))
+                    params['steps'] = body.steps
+                    params['cfg'] = body.cfg if body.cfg is not None else 7.0
+                    params['batch_size'] = body.batch_size or 1
+                    if body.seed is not None:
+                        params['seed'] = body.seed
+                    if body.sampler_name and body.sampler_name.strip():
+                        params['sampler_name'] = body.sampler_name.strip()
+                    if body.scheduler and body.scheduler.strip():
+                        params['scheduler'] = body.scheduler.strip()
+                    if body.denoise is not None:
+                        params['denoise'] = body.denoise
+                    if body.weight_dtype:
+                        params['weight_dtype'] = body.weight_dtype
+                    if body.clip_name and body.clip_name.strip():
+                        params['clip_name'] = body.clip_name.strip()
+                    if body.clip_type and body.clip_type.strip():
+                        params['clip_type'] = body.clip_type.strip()
+                    if body.vae_name and body.vae_name.strip():
+                        params['vae_name'] = body.vae_name.strip()
+                    if body.lora_name and body.lora_name.strip():
+                        params['lora_name'] = body.lora_name.strip()
+                        if body.lora_strength_model is not None:
+                            params['lora_strength_model'] = body.lora_strength_model
+                            params['strength_model'] = body.lora_strength_model
+                        if body.lora_strength_clip is not None:
+                            params['lora_strength_clip'] = body.lora_strength_clip
+                            params['strength_clip'] = body.lora_strength_clip
+                    if body.gpu_index is not None:
+                        params['gpu_index'] = body.gpu_index
+                    if body.input_image and body.input_image.strip():
+                        params['input_image'] = body.input_image.strip()
+            else:
+                params = {'prompt': body.prompt, 'max_tokens': body.max_tokens}
+                if body.system_prompt is not None:
+                    params['system_prompt'] = body.system_prompt
+                if body.temperature is not None:
+                    params['temperature'] = body.temperature
+                if body.top_p is not None:
+                    params['top_p'] = body.top_p
+                if body.top_k is not None:
+                    params['top_k'] = body.top_k
+                if body.min_p is not None:
+                    params['min_p'] = body.min_p
+                if body.repeat_penalty is not None:
+                    params['repeat_penalty'] = body.repeat_penalty
+                if body.presence_penalty is not None:
+                    params['presence_penalty'] = body.presence_penalty
+                if body.frequency_penalty is not None:
+                    params['frequency_penalty'] = body.frequency_penalty
+                if body.seed is not None:
+                    params['seed'] = body.seed
+                if body.stop is not None:
+                    params['stop'] = body.stop
+                if body.num_ctx is not None:
+                    params['num_ctx'] = body.num_ctx
+                if body.reasoning_effort is not None:
+                    params['reasoning_effort'] = body.reasoning_effort
+                if body.think is not None:
+                    params['think'] = body.think
             if body.sla_class is not None:
                 params['sla_class'] = body.sla_class
             if body.deadline_seconds is not None:
@@ -700,7 +900,7 @@ def create_job(body: JobInput):
             db.flush()
             sla_note = f'（SLA={body.sla_class}）' if body.sla_class else ''
             record(db, job, f'任務已建立{sla_note}，交由動態排程引擎分配主機。')
-            return encode(job)
+            return public_job_dict(job)
     raise HTTPException(429, rejection_reason or 'Queue admission quota exceeded for this service')
 
 
@@ -710,27 +910,38 @@ def get_job(job_id: str):
         job = db.get(Job, job_id)
         if not job:
             raise HTTPException(404, 'Job not found')
-        return {**encode(job), 'events': [encode(e) for e in db.scalars(select(Event).where(Event.job_id == job_id).order_by(Event.id))]}
+        return {**public_job_dict(job), 'events': [encode(e) for e in db.scalars(select(Event).where(Event.job_id == job_id).order_by(Event.id))]}
 
 
 @app.post('/api/jobs/{job_id}/cancel')
 def cancel(job_id: str):
+    webhook_url: str | None = None
+    webhook_secret: str | None = None
+    result_snapshot: dict
     with Session.begin() as db:
         job = db.get(Job, job_id, with_for_update=True)
         if not job:
             raise HTTPException(404, 'Job not found')
+        became_cancelled = False
         if job.status == 'queued':
             job.cancel_requested = True
             job.status = 'cancelled'
             job.finished_at = now()
             record(db, job, '已取消排隊任務。')
+            became_cancelled = True
         elif job.status in ('running', 'unknown'):
             if job.parameters.get('model_action'):
                 raise HTTPException(409, '模型操作已送出，必須等待執行器確認完成。')
             job.cancel_requested = True
             job.status = 'cancelling'
             record(db, job, '已請求取消，等待 Agent 確認停止。')
-        return encode(job)
+        result_snapshot = public_job_dict(job)
+        if became_cancelled and isinstance(job.parameters, dict):
+            webhook_url = job.parameters.get('webhook_url')
+            webhook_secret = job.parameters.get('webhook_secret')
+    if webhook_url:
+        schedule_webhook_delivery(result_snapshot, webhook_url, webhook_secret)
+    return result_snapshot
 
 
 @app.get('/api/jobs/{job_id}/explain')
@@ -757,7 +968,30 @@ def retry(job_id: str):
         db.add(job)
         db.flush()
         record(db, job, f'重新建立自任務 {old.id}。')
-        return encode(job)
+        return public_job_dict(job)
+
+
+@app.get('/api/artifacts/{artifact_id}')
+def get_artifact(artifact_id: str):
+    with Session() as db:
+        art = db.get(JobArtifact, artifact_id)
+        if not art:
+            raise HTTPException(404, 'Artifact not found')
+        storage_path = art.storage_path
+        mime_type = art.mime_type
+        filename = art.filename
+    try:
+        raw = load_artifact_bytes(storage_path)
+    except (FileNotFoundError, ValueError) as exc:
+        raise HTTPException(404, 'Artifact file not found') from exc
+    return Response(
+        content=raw,
+        media_type=mime_type,
+        headers={
+            'Cache-Control': 'private, max-age=3600',
+            'Content-Disposition': f'inline; filename="{filename}"',
+        },
+    )
 
 
 @app.put('/api/agent/nodes/{node_id}', dependencies=[Depends(agent_auth)])
@@ -1000,6 +1234,8 @@ def mcp_info():
         'tools': TOOL_CATALOG,
         'resources': RESOURCE_CATALOG,
         'prompts': PROMPT_CATALOG,
+        'api_endpoints': API_ENDPOINT_CATALOG,
+        'api_base_paths': {'openai': '/v1', 'rest': '/api/v1'},
     }
 
 
@@ -1012,12 +1248,13 @@ def list_mcp_tokens():
 
 @app.post('/api/mcp/tokens', status_code=201)
 def create_mcp_token(body: McpTokenCreate):
-    raw, prefix, digest = generate_token()
+    raw, prefix, digest = generate_token(body.allowed_apis)
     with Session.begin() as db:
         tok = McpToken(
             name=body.name,
             source_tag=body.source_tag,
             role=body.role,
+            allowed_apis=body.allowed_apis,
             token_prefix=prefix,
             token_hash=digest,
             notes=body.notes,
@@ -1062,6 +1299,9 @@ def verify_mcp_token(body: McpTokenVerify):
             return {'valid': False, 'auth_required': active_count > 0, 'reason': 'invalid'}
         if tok.revoked_at is not None:
             return {'valid': False, 'auth_required': active_count > 0, 'reason': 'revoked'}
+        allowed_apis = list(tok.allowed_apis or ['mcp', 'api'])
+        if 'mcp' not in allowed_apis:
+            return {'valid': False, 'auth_required': True, 'reason': 'protocol_not_allowed'}
         tok.request_count = int(tok.request_count or 0) + 1
         tok.last_used_at = now()
         return {
@@ -1071,6 +1311,7 @@ def verify_mcp_token(body: McpTokenVerify):
             'name': tok.name,
             'source_tag': tok.source_tag,
             'role': tok.role,
+            'allowed_apis': allowed_apis,
         }
 
 
@@ -1154,7 +1395,7 @@ def claim(node_id: str):
         job.started_at = now()
         job.lease_until = now() + timedelta(seconds=30)
         record(db, job, dispatch_reason)
-        data = encode(job)
+        data = public_job_dict(job)
         data['scheduler_decision'] = decision_meta
         if not job.parameters.get('model_action'):
             last_control = db.scalar(select(Job).where(Job.node_id == node_id, Job.model == job.model, Job.status == 'completed', Job.parameters['model_action'].as_string().in_(('load', 'unload'))).order_by(Job.finished_at.desc(), Job.id).limit(1))
@@ -1162,8 +1403,66 @@ def claim(node_id: str):
         return {'job': data}
 
 
+@app.post('/api/agent/jobs/{job_id}/artifacts', status_code=201, dependencies=[Depends(agent_auth)])
+def upload_agent_artifact(job_id: str, body: AgentArtifactUpload):
+    try:
+        raw_bytes = base64.b64decode(body.data_base64.strip(), validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise HTTPException(422, 'Invalid base64 artifact payload') from exc
+    if not raw_bytes:
+        raise HTTPException(422, 'Artifact payload is empty')
+
+    artifact_id = str(uuid4())
+    stored_path: str | None = None
+    try:
+        with Session.begin() as db:
+            job = db.get(Job, job_id)
+            if not job:
+                raise HTTPException(404, 'Job not found')
+            if job.node_id != body.node_id or job.attempt_id != body.attempt_id:
+                raise HTTPException(409, 'Stale or mismatched execution attempt')
+            try:
+                meta = store_artifact_file(artifact_id, raw_bytes, body.filename, body.mime_type)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            stored_path = meta['storage_path']
+            art = JobArtifact(
+                id=artifact_id,
+                job_id=job.id,
+                filename=meta['filename'],
+                mime_type=meta['mime_type'],
+                size_bytes=meta['size_bytes'],
+                width=meta['width'],
+                height=meta['height'],
+                sha256=meta['sha256'],
+                storage_path=meta['storage_path'],
+            )
+            db.add(art)
+            db.flush()
+            return {
+                'artifact_id': art.id,
+                'job_id': art.job_id,
+                'url': f'/api/artifacts/{art.id}',
+                'api_url': f'/api/v1/artifacts/{art.id}',
+                'filename': art.filename,
+                'mime_type': art.mime_type,
+                'size_bytes': art.size_bytes,
+                'width': art.width,
+                'height': art.height,
+                'sha256': art.sha256,
+            }
+    except Exception:
+        if stored_path is not None:
+            delete_artifact_file(stored_path)
+        raise
+
+
 @app.post('/api/agent/jobs/{job_id}/report', dependencies=[Depends(agent_auth)])
 def report(job_id: str, body: Report):
+    webhook_url: str | None = None
+    webhook_secret: str | None = None
+    webhook_snapshot: dict | None = None
+    response_payload: dict
     with Session.begin() as db:
         job = db.get(Job, job_id, with_for_update=True)
         if not job:
@@ -1172,6 +1471,7 @@ def report(job_id: str, body: Report):
             raise HTTPException(409, 'Stale or mismatched execution attempt')
         if job.status not in ACTIVE:
             return {'status': job.status, 'terminal': True}
+        prev_status = job.status
         if body.runtime_state is not None:
             job.runtime_state = body.runtime_state
         if job.cancel_requested and body.status == 'running':
@@ -1192,4 +1492,20 @@ def report(job_id: str, body: Report):
             record(db, job, body.message or f'任務狀態：{job.status}')
         elif body.message:
             record(db, job, body.message)
-        return {'status': job.status, 'terminal': job.status not in ACTIVE}
+        should_notify = (
+            job.status in ('completed', 'cancelled', 'failed')
+            or (job.status == 'unknown' and prev_status != 'unknown')
+        )
+        if should_notify and isinstance(job.parameters, dict) and job.parameters.get('webhook_url'):
+            webhook_url = job.parameters.get('webhook_url')
+            webhook_secret = job.parameters.get('webhook_secret')
+            webhook_snapshot = public_job_dict(job)
+        response_payload = {'status': job.status, 'terminal': job.status not in ACTIVE}
+    if webhook_url and webhook_snapshot is not None:
+        schedule_webhook_delivery(webhook_snapshot, webhook_url, webhook_secret)
+    return response_payload
+
+
+from .external_api import router as external_api_router
+
+app.include_router(external_api_router)

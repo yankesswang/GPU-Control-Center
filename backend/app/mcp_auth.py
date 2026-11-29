@@ -5,7 +5,11 @@ import secrets
 from typing import Literal
 
 TOKEN_PREFIX = 'gcc_mcp_'
+API_TOKEN_PREFIX = 'gcc_api_'
 McpRole = Literal['read', 'infer', 'admin']
+AllowedApi = Literal['mcp', 'api']
+DEFAULT_ALLOWED_APIS: list[str] = ['mcp', 'api']
+_VALID_ALLOWED_APIS: tuple[str, ...] = ('mcp', 'api')
 ROLE_LEVEL: dict[str, int] = {'read': 1, 'infer': 2, 'admin': 3}
 
 TOOL_CATALOG: list[dict[str, str]] = [
@@ -161,6 +165,151 @@ PROMPT_CATALOG: list[dict[str, str]] = [
     },
 ]
 
+API_ENDPOINT_CATALOG: list[dict[str, str]] = [
+    {
+        'method': 'GET',
+        'path': '/v1/models',
+        'role': 'read',
+        'category': 'openai',
+        'summary_zh': 'OpenAI 相容端點：列出目前可用的文字與影像模型清單。',
+        'summary_en': 'OpenAI-compatible endpoint listing available text and image models.',
+    },
+    {
+        'method': 'POST',
+        'path': '/v1/chat/completions',
+        'role': 'infer',
+        'category': 'openai',
+        'summary_zh': 'OpenAI 相容對話補全端點，經由中央排程佇列執行文字生成（支援串流）。',
+        'summary_en': 'OpenAI-compatible chat completions routed through the central scheduler (supports streaming).',
+    },
+    {
+        'method': 'POST',
+        'path': '/v1/images/generations',
+        'role': 'infer',
+        'category': 'openai',
+        'summary_zh': 'OpenAI 相容影像生成端點，透過 ComfyUI / 本機影像工作節點生成圖片。',
+        'summary_en': 'OpenAI-compatible image generation endpoint backed by ComfyUI / local image workers.',
+    },
+    {
+        'method': 'POST',
+        'path': '/api/v1/text/generate',
+        'role': 'infer',
+        'category': 'text',
+        'summary_zh': '原生文字生成端點，支援同步等待、非同步入列、冪等鍵與 Webhook 通知。',
+        'summary_en': 'Native text generation endpoint supporting sync/async execution, idempotency keys, and webhooks.',
+    },
+    {
+        'method': 'POST',
+        'path': '/api/v1/images/generate',
+        'role': 'infer',
+        'category': 'image',
+        'summary_zh': '原生影像生成端點，支援工作流參數、尺寸設定、成品保存與 Webhook 回呼。',
+        'summary_en': 'Native image generation endpoint with workflow parameters, dimensions, artifact storage, and webhooks.',
+    },
+    {
+        'method': 'POST',
+        'path': '/api/v1/jobs',
+        'role': 'infer',
+        'category': 'jobs',
+        'summary_zh': '通用任務提交端點，可提交文字或影像推論任務至中央排程佇列。',
+        'summary_en': 'Submit a generic text or image inference job to the central scheduler queue.',
+    },
+    {
+        'method': 'GET',
+        'path': '/api/v1/jobs',
+        'role': 'read',
+        'category': 'jobs',
+        'summary_zh': '查詢任務列表，可依狀態、來源標籤與筆數上限篩選。',
+        'summary_en': 'List jobs with optional filtering by status, source tag, and limit.',
+    },
+    {
+        'method': 'GET',
+        'path': '/api/v1/jobs/{job_id}',
+        'role': 'read',
+        'category': 'jobs',
+        'summary_zh': '查詢單一任務的狀態、進度、生成結果、成品清單與事件日誌。',
+        'summary_en': 'Inspect a single job status, progress, result payload, artifacts, and event timeline.',
+    },
+    {
+        'method': 'GET',
+        'path': '/api/v1/jobs/{job_id}/stream',
+        'role': 'read',
+        'category': 'jobs',
+        'summary_zh': '以 Server-Sent Events (SSE) 即時串流任務進度、生成文字與終止事件。',
+        'summary_en': 'Stream real-time job progress, partial output, and terminal events over Server-Sent Events (SSE).',
+    },
+    {
+        'method': 'POST',
+        'path': '/api/v1/jobs/{job_id}/cancel',
+        'role': 'infer',
+        'category': 'jobs',
+        'summary_zh': '取消排隊中任務，或向執行中任務發送安全取消請求。',
+        'summary_en': 'Cancel a queued job or request graceful cancellation of a running job.',
+    },
+    {
+        'method': 'POST',
+        'path': '/api/v1/jobs/{job_id}/retry',
+        'role': 'infer',
+        'category': 'jobs',
+        'summary_zh': '重新提交已失敗或已取消的任務並保留原始提示詞與參數。',
+        'summary_en': 'Retry a failed or cancelled job with its original prompt and parameters.',
+    },
+    {
+        'method': 'GET',
+        'path': '/api/v1/artifacts/{artifact_id}',
+        'role': 'read',
+        'category': 'artifacts',
+        'summary_zh': '下載或讀取由影像生成任務產出的靜態成品檔案。',
+        'summary_en': 'Download or retrieve a generated image artifact file by artifact ID.',
+    },
+    {
+        'method': 'GET',
+        'path': '/api/v1/models',
+        'role': 'read',
+        'category': 'discovery',
+        'summary_zh': '查詢叢集內已安裝與可用的模型目錄與執行器資訊。',
+        'summary_en': 'List installed and available models with runtime and host metadata.',
+    },
+    {
+        'method': 'GET',
+        'path': '/api/v1/nodes',
+        'role': 'read',
+        'category': 'discovery',
+        'summary_zh': '查詢各運算主機狀態、GPU 顯存、負載與常駐模型。',
+        'summary_en': 'List compute hosts with status, GPU VRAM, load telemetry, and resident models.',
+    },
+    {
+        'method': 'GET',
+        'path': '/api/v1/scheduler/state',
+        'role': 'read',
+        'category': 'scheduler',
+        'summary_zh': '查詢動態排程器策略、佇列派送計畫、主機健康與公平性指標。',
+        'summary_en': 'Inspect dynamic scheduler policy, dispatch plan, node health, and fairness metrics.',
+    },
+    {
+        'method': 'POST',
+        'path': '/api/v1/nodes/{node_id}/model-actions',
+        'role': 'admin',
+        'category': 'admin',
+        'summary_zh': '在指定運算主機執行模型載入或卸載操作（需要 admin 權限）。',
+        'summary_en': 'Load or unload a model on a specific compute host (requires admin role).',
+    },
+]
+
+
+def normalize_allowed_apis(raw: list[str] | None) -> list[str]:
+    if raw is None or len(raw) == 0:
+        return list(DEFAULT_ALLOWED_APIS)
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            raise ValueError(f'Invalid allowed_api value: {item!r}')
+        val = item.strip().lower()
+        if val not in _VALID_ALLOWED_APIS:
+            raise ValueError(f'Unsupported allowed_api: {item!r}. Expected one of: mcp, api')
+        seen.add(val)
+    return [api for api in _VALID_ALLOWED_APIS if api in seen]
+
 
 def role_allows(granted_role: str, required_role: str) -> bool:
     return ROLE_LEVEL.get(granted_role, 0) >= ROLE_LEVEL.get(required_role, 99)
@@ -170,18 +319,28 @@ def hash_token(raw_token: str) -> str:
     return hashlib.sha256(raw_token.encode('utf-8')).hexdigest()
 
 
-def generate_token() -> tuple[str, str, str]:
+def generate_token(allowed_apis: list[str] | None = None) -> tuple[str, str, str]:
     """Return (raw_token, display_prefix, sha256_hex)."""
-    raw = TOKEN_PREFIX + secrets.token_urlsafe(32)
+    normalized = normalize_allowed_apis(allowed_apis) if allowed_apis is not None else None
+    prefix_tag = API_TOKEN_PREFIX if normalized == ['api'] else TOKEN_PREFIX
+    raw = prefix_tag + secrets.token_urlsafe(32)
     prefix = raw[:16]
     return raw, prefix, hash_token(raw)
 
 
-def sanitize_source_tag(name: str, source_tag: str | None = None) -> str:
+def sanitize_source_tag(
+    name: str,
+    source_tag: str | None = None,
+    allowed_apis: list[str] | None = None,
+) -> str:
     candidate = (source_tag or '').strip()
     if not candidate:
+        normalized = normalize_allowed_apis(allowed_apis) if allowed_apis is not None else None
         slug = re.sub(r'[^a-zA-Z0-9._-]+', '-', name.strip().lower()).strip('-')
-        candidate = f'mcp:{slug[:60]}' if slug else 'mcp-agent'
+        if normalized == ['api']:
+            candidate = f'api:{slug[:60]}' if slug else 'api-client'
+        else:
+            candidate = f'mcp:{slug[:60]}' if slug else 'mcp-agent'
     return candidate[:80]
 
 
@@ -191,6 +350,7 @@ def serialize_token(tok) -> dict:
         'name': tok.name,
         'source_tag': tok.source_tag,
         'role': tok.role,
+        'allowed_apis': list(getattr(tok, 'allowed_apis', None) or DEFAULT_ALLOWED_APIS),
         'token_prefix': tok.token_prefix,
         'notes': tok.notes,
         'request_count': tok.request_count,

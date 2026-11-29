@@ -451,7 +451,20 @@ async def get_energy_analytics(
 async def run_inference(
     prompt: Annotated[str, Field(min_length=1, max_length=32000)],
     model: Annotated[str, Field(max_length=100)] = '',
-    max_tokens: Annotated[int, Field(ge=1, le=2048)] = 512,
+    max_tokens: Annotated[int, Field(ge=1, le=32768)] = 512,
+    system_prompt: Annotated[str, Field(max_length=16000)] | None = None,
+    temperature: Annotated[float, Field(ge=0.0, le=2.0)] | None = None,
+    top_p: Annotated[float, Field(ge=0.0, le=1.0)] | None = None,
+    top_k: Annotated[int, Field(ge=0, le=500)] | None = None,
+    min_p: Annotated[float, Field(ge=0.0, le=1.0)] | None = None,
+    repeat_penalty: Annotated[float, Field(ge=0.5, le=2.5)] | None = None,
+    presence_penalty: Annotated[float, Field(ge=-2.0, le=2.0)] | None = None,
+    frequency_penalty: Annotated[float, Field(ge=-2.0, le=2.0)] | None = None,
+    seed: Annotated[int, Field(ge=0, le=2147483647)] | None = None,
+    stop: str | list[str] | None = None,
+    num_ctx: Annotated[int, Field(ge=256, le=262144)] | None = None,
+    reasoning_effort: Literal['off', 'on', 'low', 'medium', 'high'] | None = None,
+    think: bool | None = None,
     name: Annotated[str, Field(min_length=1, max_length=120)] = 'Agent inference',
     priority: Annotated[int, Field(ge=0, le=10)] = 0,
     timeout_seconds: Annotated[int, Field(ge=5, le=600)] = 120,
@@ -466,6 +479,7 @@ async def run_inference(
     """Submit a text inference prompt through the central dynamic GPU scheduler, wait for completion, and return the generated text.
 
     If `model` is omitted, automatically picks an available LLM matching an online host's preferred runtime.
+    Optional LM Studio / LLM sampling parameters (`system_prompt`, `temperature`, `top_p`, `top_k`, `min_p`, `repeat_penalty`, `presence_penalty`, `frequency_penalty`, `seed`, `stop`, `num_ctx`, `reasoning_effort`, `think`) tune generation.
     Optional scheduling hints (`sla_class`, `deadline_seconds`, `preferred_node_id`, `fallback_models`, `allow_defer`) guide dynamic routing.
     If the job does not finish within `timeout_seconds`, it remains queued/running and its job_id + wait explanation are returned.
     """
@@ -480,6 +494,23 @@ async def run_inference(
         'steps': 20,
         'priority': priority,
     }
+    for key, value in (
+        ('system_prompt', system_prompt),
+        ('temperature', temperature),
+        ('top_p', top_p),
+        ('top_k', top_k),
+        ('min_p', min_p),
+        ('repeat_penalty', repeat_penalty),
+        ('presence_penalty', presence_penalty),
+        ('frequency_penalty', frequency_penalty),
+        ('seed', seed),
+        ('stop', stop),
+        ('num_ctx', num_ctx),
+        ('reasoning_effort', reasoning_effort),
+        ('think', think),
+    ):
+        if value is not None:
+            payload[key] = value
     if sla_class is not None:
         payload['sla_class'] = sla_class
     if deadline_seconds is not None:
@@ -499,7 +530,20 @@ async def submit_job(
     name: Annotated[str, Field(min_length=1, max_length=120)],
     model: Annotated[str, Field(min_length=1, max_length=100)],
     prompt: Annotated[str, Field(max_length=32000)] = '',
-    max_tokens: Annotated[int, Field(ge=1, le=2048)] = 256,
+    max_tokens: Annotated[int, Field(ge=1, le=32768)] = 256,
+    system_prompt: Annotated[str, Field(max_length=16000)] | None = None,
+    temperature: Annotated[float, Field(ge=0.0, le=2.0)] | None = None,
+    top_p: Annotated[float, Field(ge=0.0, le=1.0)] | None = None,
+    top_k: Annotated[int, Field(ge=0, le=500)] | None = None,
+    min_p: Annotated[float, Field(ge=0.0, le=1.0)] | None = None,
+    repeat_penalty: Annotated[float, Field(ge=0.5, le=2.5)] | None = None,
+    presence_penalty: Annotated[float, Field(ge=-2.0, le=2.0)] | None = None,
+    frequency_penalty: Annotated[float, Field(ge=-2.0, le=2.0)] | None = None,
+    seed: Annotated[int, Field(ge=0, le=2147483647)] | None = None,
+    stop: str | list[str] | None = None,
+    num_ctx: Annotated[int, Field(ge=256, le=262144)] | None = None,
+    reasoning_effort: Literal['off', 'on', 'low', 'medium', 'high'] | None = None,
+    think: bool | None = None,
     source: Annotated[str, Field(min_length=1, max_length=80)] = 'mcp',
     steps: Annotated[int, Field(ge=5, le=120)] = 20,
     priority: Annotated[int, Field(ge=0, le=10)] = 0,
@@ -520,6 +564,23 @@ async def submit_job(
         steps=steps,
         priority=priority,
     )
+    for key, value in (
+        ('system_prompt', system_prompt),
+        ('temperature', temperature),
+        ('top_p', top_p),
+        ('top_k', top_k),
+        ('min_p', min_p),
+        ('repeat_penalty', repeat_penalty),
+        ('presence_penalty', presence_penalty),
+        ('frequency_penalty', frequency_penalty),
+        ('seed', seed),
+        ('stop', stop),
+        ('num_ctx', num_ctx),
+        ('reasoning_effort', reasoning_effort),
+        ('think', think),
+    ):
+        if value is not None:
+            payload[key] = value
     if sla_class is not None:
         payload['sla_class'] = sla_class
     if deadline_seconds is not None:
@@ -669,6 +730,10 @@ async def manage_model(
     action: Literal['load', 'unload'],
     gpu_indices: list[int] | None = None,
     replace: bool = False,
+    load_config: dict[str, Any] | None = None,
+    weight_dtype: Literal['default', 'fp8_e4m3fn', 'fp8_e4m3fn_fast', 'fp8_e5m2'] | None = None,
+    clip_type: str | None = None,
+    clip_device: Literal['default', 'cpu'] | None = None,
     wait: bool = False,
     timeout_seconds: Annotated[int, Field(ge=5, le=600)] = 120,
     host_password: str = '',
@@ -676,7 +741,7 @@ async def manage_model(
 ) -> dict[str, Any]:
     """Load or unload a model on a specific host through the central queue. Requires 'admin' role.
 
-    Supports optional `gpu_indices` and `replace=True` for LM Studio / ComfyUI hosts that expose GPU placement.
+    Supports optional `gpu_indices`, `replace=True`, LM Studio `load_config` (`context_length`, `gpu_offload_ratio`, `eval_batch_size`, `flash_attention`, `offload_kv_cache_to_gpu`, `kv_cache_quantization`, `keep_model_in_memory`, `try_mmap`, `seed`), and ComfyUI options (`weight_dtype`, `clip_type`, `clip_device`).
     If the host has operation-password protection enabled, pass `host_password` to unlock via the sanctioned auth API.
     """
     require_role('admin')
@@ -690,6 +755,14 @@ async def manage_model(
     body: dict[str, Any] = {'model': model, 'action': action, 'replace': replace}
     if gpu_indices is not None:
         body['gpu_indices'] = gpu_indices
+    if load_config is not None:
+        body['load_config'] = load_config
+    if weight_dtype is not None:
+        body['weight_dtype'] = weight_dtype
+    if clip_type:
+        body['clip_type'] = clip_type
+    if clip_device is not None:
+        body['clip_device'] = clip_device
     job = await request(f'/nodes/{encoded_node}/model-actions', 'POST', body, headers=headers)
     if not wait:
         return job

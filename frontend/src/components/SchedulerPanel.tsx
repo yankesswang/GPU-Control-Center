@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  CaretDown,
   Check,
   CircleNotch,
   DesktopTower,
@@ -273,7 +274,7 @@ export function SchedulerPanel({
 
       {/* Top KPI strip */}
       <div className="gcc-summary" aria-label={t('排程概況', 'Scheduler summary')}>
-        <div className="gcc-stat gcc-stat--online is-highlighted">
+        <div className="gcc-stat gcc-stat--online gcc-stat--text is-highlighted">
           <span>
             <span className="gcc-stat-icon" aria-hidden="true"><SlidersHorizontal size={15} /></span>
             {t('排程模式', 'Active Mode')}
@@ -303,7 +304,7 @@ export function SchedulerPanel({
             <span>{state.cluster.active_services} {t('個來源服務', 'services')}</span>
           </div>
         </div>
-        <div className="gcc-stat gcc-stat--completed">
+        <div className="gcc-stat gcc-stat--completed gcc-stat--text">
           <span>
             <span className="gcc-stat-icon" aria-hidden="true"><Lightning size={15} /></span>
             {t('即時電價時段', 'Tariff Tier')}
@@ -318,10 +319,7 @@ export function SchedulerPanel({
       {/* Policy Presets & Tuning */}
       <article className="gcc-mcp-card">
         <div className="gcc-panel-head">
-          <div>
-            <h2><SlidersHorizontal size={18} /> {t('動態決策策略與權重', 'Dynamic Policy & Scoring Weights')}</h2>
-            <p>{t('點擊預設策略立即切換，或展開細調多目標公式權重、服務公平權重與硬體保護護欄。', 'Switch presets instantly or tune multi-objective scoring weights, service weights, and thermal/VRAM guardrails.')}</p>
-          </div>
+          <h2><SlidersHorizontal size={18} /> {t('排程策略', 'Scheduling Policy')}</h2>
           <div className="gcc-sched-actions">
             {dirty && (
               <button
@@ -520,13 +518,16 @@ export function SchedulerPanel({
       </article>
 
       {/* Two-column live state: Host Health + Per-Service Fairness */}
+      <details className="gcc-accordion" open={state.queue_plan.length > 0}>
+        <summary>
+          <span className="gcc-accordion-title"><DesktopTower size={16} />{t('主機健康與佇列計畫', 'Host Health & Queue Plan')}</span>
+          <span className="gcc-accordion-meta">{state.nodes.length} {t('主機', 'hosts')} · {state.queue_plan.length} {t('排隊', 'queued')}<CaretDown size={15} className="gcc-accordion-chevron" /></span>
+        </summary>
+        <div className="gcc-accordion-body">
       <div className="gcc-mcp-grid">
         <article className="gcc-mcp-card">
           <div className="gcc-panel-head">
-            <div>
-              <h2><DesktopTower size={18} /> {t('主機即時健康度與熱模型', 'Live Host Health & Warm Models')}</h2>
-              <p>{t('排程演算法每輪即時評估的硬體與模型常駐狀態。', 'Live telemetry signals evaluated on every routing decision.')}</p>
-            </div>
+            <h2><DesktopTower size={18} /> {t('主機健康與熱模型', 'Host Health & Warm Models')}</h2>
           </div>
           {state.nodes.length ? (
             <div className="gcc-sched-node-list">
@@ -575,10 +576,8 @@ export function SchedulerPanel({
 
         <article className="gcc-mcp-card">
           <div className="gcc-panel-head">
-            <div>
-              <h2><Scales size={18} /> {t('多服務公平共享狀態', 'Multi-Service Fair-Share Monitor')}</h2>
-              <p>{t(`過去 ${draft.fairness_window_s} 秒內各來源服務的算力佔用與公平壓力（壓力越低越優先）。`, `Rolling ${draft.fairness_window_s}s compute share per source (lower pressure gets priority).`)}</p>
-            </div>
+            <h2><Scales size={18} /> {t('多服務公平', 'Fair-Share Monitor')}</h2>
+            <span className="gcc-subtle">{draft.fairness_window_s}s</span>
           </div>
           {state.services.length ? (
             <div className="gcc-desktop-table">
@@ -620,11 +619,8 @@ export function SchedulerPanel({
       {/* Live Queue Dispatch Plan */}
       <article className="gcc-mcp-card">
         <div className="gcc-panel-head">
-          <div>
-            <h2><Queue size={18} /> {t('即時動態派送順序預覽', 'Live Dynamic Queue Dispatch Plan')}</h2>
-            <p>{t('顯示目前佇列中每個任務的即時綜合評分、推薦主機與決策動作。', 'Live ranked order of queued jobs with recommended host, action, and score breakdown.')}</p>
-          </div>
-          <span className="gcc-subtle">{state.queue_plan.length} {t('筆排隊中', 'queued')}</span>
+          <h2><Queue size={18} /> {t('佇列派送順序', 'Queue Dispatch Plan')}</h2>
+          <span className="gcc-subtle">{state.queue_plan.length} {t('筆', 'queued')}</span>
         </div>
         {state.queue_plan.length ? (
           <div className="gcc-desktop-table">
@@ -686,14 +682,19 @@ export function SchedulerPanel({
           </Empty>
         )}
       </article>
+        </div>
+      </details>
 
       {/* What-If Simulator */}
+      <details className="gcc-accordion">
+        <summary>
+          <span className="gcc-accordion-title"><Play size={16} />{t('路由試算器', 'Dispatch Simulator')}</span>
+          <span className="gcc-accordion-meta">{t('Dry-Run', 'Dry-Run')}<CaretDown size={15} className="gcc-accordion-chevron" /></span>
+        </summary>
+        <div className="gcc-accordion-body">
       <article className="gcc-mcp-card">
         <div className="gcc-panel-head">
-          <div>
-            <h2><Play size={18} /> {t('動態決策試算器（What-If Simulator）', 'Dynamic Dispatch Simulator (Dry Run)')}</h2>
-            <p>{t('在不實際建立任務的前提下，測試某個外部服務此刻送出推論請求時，演算法會怎麼決定。', 'Preview which host and action the algorithm selects right now without queueing a real job.')}</p>
-          </div>
+          <h2><Play size={18} /> {t('路由試算器', 'Dispatch Simulator')}</h2>
         </div>
         <form className="gcc-sched-sim-form" onSubmit={e => void runSimulation(e)}>
           <label className="gcc-field">
@@ -795,14 +796,19 @@ export function SchedulerPanel({
           </div>
         )}
       </article>
+        </div>
+      </details>
 
       {/* Decision Audit Log */}
+      <details className="gcc-accordion">
+        <summary>
+          <span className="gcc-accordion-title"><ShieldCheck size={16} />{t('決策日誌', 'Decision Log')}</span>
+          <span className="gcc-accordion-meta">{decisions.length} {t('筆', 'entries')}<CaretDown size={15} className="gcc-accordion-chevron" /></span>
+        </summary>
+        <div className="gcc-accordion-body">
       <article className="gcc-mcp-card">
         <div className="gcc-panel-head">
-          <div>
-            <h2><ShieldCheck size={18} /> {t('動態決策追蹤日誌', 'Scheduler Decision Audit Log')}</h2>
-            <p>{t('完整紀錄每次派送、智慧讓位、保護暫緩、備援降級與限流拒絕的依據。', 'Audit trail of every dispatch, route yield, thermal/tariff defer, fallback, and quota rejection.')}</p>
-          </div>
+          <h2><ShieldCheck size={18} /> {t('決策日誌', 'Decision Log')}</h2>
           <div className="gcc-mcp-role-filter" role="group" aria-label={t('篩選決策類型', 'Filter decision actions')}>
             {['all', 'dispatch', 'yield', 'fallback', 'defer', 'reject'].map(act => (
               <button
@@ -859,6 +865,8 @@ export function SchedulerPanel({
           </Empty>
         )}
       </article>
+        </div>
+      </details>
       {/* Keep nodes prop referenced cleanly */}
       {nodes.length < 0 && null}
     </section>

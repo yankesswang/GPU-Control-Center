@@ -3,6 +3,7 @@ from contextlib import ExitStack
 from concurrent.futures import ThreadPoolExecutor
 import argparse
 import atexit
+import base64
 import logging
 import json
 import os
@@ -32,6 +33,7 @@ from .services import (
     comfyui_loaded_models_telemetry,
     comfyui_catalog_from_snapshot,
     control_comfyui,
+    generate_comfyui,
 )
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
@@ -282,7 +284,13 @@ def main():
                         if metrics['lmstudio'].get('status') == 'online':
                             capabilities.append('lmstudio.model_control')
                         if metrics['comfyui'].get('status') == 'online':
-                            capabilities.append('comfyui.model_control')
+                            capabilities.extend(['comfyui.model_control', 'comfyui.workflow', 'comfyui.txt2img'])
+                            for m in comfy_catalog:
+                                if (
+                                    m.get('model_type') in ('checkpoint', 'diffusion', 'diffusion_gguf')
+                                    and m['id'] not in capabilities
+                                ):
+                                    capabilities.append(m['id'])
                     central.put(f'/api/agent/nodes/{node_id}', json={'name': node_name, 'mode': args.mode, 'capabilities': capabilities, 'model_catalog': catalog, 'metrics': metrics}).raise_for_status()
                 except Exception as exc:
                     log.warning('Heartbeat failed: %s', type(exc).__name__)
@@ -378,7 +386,22 @@ def main():
                                 if job.get('parameters', {}).get('model_action'):
                                     control_comfyui(comfy, job, report)
                                 else:
-                                    report(status='failed', message='ComfyUI 僅支援模型載入與卸載控制。')
+                                    def upload_artifact(raw_bytes: bytes, filename: str, mime_type: str) -> dict:
+                                        res = central.post(
+                                            f"/api/agent/jobs/{job['id']}/artifacts",
+                                            json={
+                                                'node_id': node_id,
+                                                'attempt_id': job['attempt_id'],
+                                                'filename': filename,
+                                                'mime_type': mime_type,
+                                                'data_base64': base64.b64encode(raw_bytes).decode('ascii'),
+                                            },
+                                            timeout=60,
+                                        )
+                                        res.raise_for_status()
+                                        return res.json()
+
+                                    generate_comfyui(comfy, job, report, upload_artifact=upload_artifact)
                         else:
                             report(status='failed', message='Agent 不支援此執行器。')
                     except ExecutionUncertain as exc:

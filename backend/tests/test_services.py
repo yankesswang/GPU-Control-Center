@@ -20,6 +20,7 @@ from app.services import (
     comfyui_snapshot,
     comfyui_loaded_models_telemetry,
     comfyui_catalog_from_snapshot,
+    comfyui_select_device_options,
     control_comfyui,
 )
 
@@ -353,6 +354,153 @@ def test_comfyui_catalog_and_control_load_unload():
     assert unload_reports[-1]['result']['cleared_all_cache'] is True
 
 
+def test_comfyui_catalog_indexes_text_encoders_and_clip():
+    snap = {
+        'status': 'online',
+        'model_groups': [
+            {'folder': 'diffusion_models', 'status': 'online', 'files': ['flux.safetensors']},
+            {'folder': 'text_encoders', 'status': 'online', 'files': ['qwen_3_4b.safetensors']},
+            {'folder': 'clip', 'status': 'online', 'files': ['clip_l.safetensors', 'qwen_3_4b.safetensors']},
+            {'folder': 'loras', 'status': 'online', 'files': ['style.safetensors']},
+        ],
+    }
+    catalog = comfyui_catalog_from_snapshot(snap)
+    assert [(m['id'], m['model_type']) for m in catalog] == [
+        ('comfyui:flux.safetensors', 'diffusion'),
+        ('comfyui:qwen_3_4b.safetensors', 'text_encoder'),
+        ('comfyui:clip_l.safetensors', 'text_encoder'),
+    ]
+
+
+@pytest.mark.parametrize(
+    'model_file,folder,explicit_clip_type,expected_clip_type',
+    [
+        ('qwen_3_4b.safetensors', 'text_encoders', 'qwen_image', 'qwen_image'),
+        ('qwen3vl_fp8.safetensors', 'text_encoders', None, 'qwen_image'),
+        ('minimax_enc.safetensors', 'text_encoders', None, 'minimax'),
+        ('clip_l.safetensors', 'clip', None, 'stable_diffusion'),
+        ('clip_l.safetensors', 'clip', 'sd3', 'sd3'),
+    ],
+)
+def test_comfyui_control_loads_text_encoder_via_clip_loader_without_select_device(
+    model_file, folder, explicit_clip_type, expected_clip_type
+):
+    submitted_prompts = []
+    called_paths = []
+
+    def handler(request):
+        called_paths.append(request.url.path)
+        if request.url.path == f'/models/{folder}':
+            return httpx.Response(200, json=[model_file])
+        if request.url.path.startswith('/models/'):
+            return httpx.Response(200, json=[])
+        if request.url.path == '/prompt':
+            body = json.loads(request.content)['prompt']
+            submitted_prompts.append(body)
+            return httpx.Response(200, json={'prompt_id': 'clip-1', 'node_errors': {}})
+        if request.url.path == '/history/clip-1':
+            return httpx.Response(200, json={'clip-1': {'status': {'status_str': 'success', 'completed': True}}})
+        raise AssertionError(f'Unexpected path: {request.url.path}')
+
+    params = {'model_action': 'load', 'gpu_indices': [0]}
+    if explicit_clip_type is not None:
+        params['clip_type'] = explicit_clip_type
+
+    reports = []
+    with client_for(handler) as client:
+        control_comfyui(
+            client,
+            {'model': f'comfyui:{model_file}', 'parameters': params},
+            lambda **p: reports.append(p) or {'status': 'running'},
+        )
+
+    assert '/object_info/SelectModelDevice' not in called_paths
+    assert len(submitted_prompts) == 1
+    prompt = submitted_prompts[0]
+    assert list(prompt.keys()) == ['1', '2']
+    assert prompt['1'] == {
+        'class_type': 'CLIPLoader',
+        'inputs': {'clip_name': model_file, 'type': expected_clip_type, 'device': 'default'},
+    }
+    assert prompt['2'] == {
+        'class_type': 'PreviewAny',
+        'inputs': {'source': ['1', 0]},
+    }
+    assert reports[-1]['status'] == 'completed'
+    assert reports[-1]['result']['loaded'] is True
+    assert reports[-1]['result']['clip_type'] == expected_clip_type
+    assert reports[-1]['result']['target_device'] == 'default'
+
+
+def test_comfyui_single_gpu_select_model_device_fallback_and_rejection():
+    single_gpu_object_info = {
+        'SelectModelDevice': {
+            'input': {
+                'required': {
+                    'model': ['MODEL'],
+                    'device': [['default', 'cpu'], {'default': 'default'}],
+                }
+            }
+        }
+    }
+    submitted = []
+
+    def handler(request):
+        if request.url.path == '/models/diffusion_models':
+            return httpx.Response(200, json=['z_image.safetensors'])
+        if request.url.path == '/object_info/SelectModelDevice':
+            return httpx.Response(200, json=single_gpu_object_info)
+        if request.url.path == '/prompt':
+            body = json.loads(request.content)['prompt']
+            submitted.append(body)
+            return httpx.Response(200, json={'prompt_id': 'single-1', 'node_errors': {}})
+        if request.url.path == '/history/single-1':
+            return httpx.Response(200, json={'single-1': {'status': {'status_str': 'success', 'completed': True}}})
+        raise AssertionError(f'Unexpected path: {request.url.path}')
+
+    with client_for(handler) as client:
+        assert comfyui_select_device_options(client) == ['default', 'cpu']
+        reports = []
+        control_comfyui(
+            client,
+            {'model': 'comfyui:z_image.safetensors', 'parameters': {'model_action': 'load', 'gpu_indices': [0]}},
+            lambda **p: reports.append(p) or {'status': 'running'},
+        )
+    assert len(submitted) == 1
+    assert 'SelectModelDevice' not in json.dumps(submitted[0])
+    assert submitted[0]['1']['class_type'] == 'UNETLoader'
+    assert submitted[0]['2'] == {'class_type': 'PreviewAny', 'inputs': {'source': ['1', 0]}}
+    assert reports[-1]['status'] == 'completed'
+    assert reports[-1]['result']['target_device'] == 'gpu:0 (default)'
+    assert reports[-1]['result']['requested_gpu_indices'] == [0]
+
+    # Requesting gpu:1 on a single-GPU host must still fail cleanly.
+    with client_for(handler) as client:
+        with pytest.raises(RuntimeError, match='gpu:1'):
+            control_comfyui(
+                client,
+                {'model': 'comfyui:z_image.safetensors', 'parameters': {'model_action': 'load', 'gpu_indices': [1]}},
+                lambda **p: {'status': 'running'},
+            )
+
+    # Absent SelectModelDevice must still fail cleanly even for gpu_indices=[0].
+    def no_select_handler(request):
+        if request.url.path == '/models/diffusion_models':
+            return httpx.Response(200, json=['z_image.safetensors'])
+        if request.url.path == '/object_info/SelectModelDevice':
+            return httpx.Response(404)
+        raise AssertionError(f'Unexpected path: {request.url.path}')
+
+    with client_for(no_select_handler) as client:
+        assert comfyui_select_device_options(client) is None
+        with pytest.raises(RuntimeError, match='SelectModelDevice'):
+            control_comfyui(
+                client,
+                {'model': 'comfyui:z_image.safetensors', 'parameters': {'model_action': 'load', 'gpu_indices': [0]}},
+                lambda **p: {'status': 'running'},
+            )
+
+
 def test_other_gpu_processes_summarizes_safely_and_excludes_matched_llm():
     csv_output = '\n'.join([
         'GPU-AAA, 1001, /home/u/.lmstudio/.internal/utils/node, 3410',
@@ -614,3 +762,286 @@ def test_comfyui_internal_vram_telemetry_merges_and_routes_per_gpu():
     assert 'video_vae.safetensors' not in gpu0_names
     assert 'video_vae.safetensors' in gpu1_names
     assert 'minimax_h3.safetensors' not in gpu1_names
+
+
+def test_lmstudio_generate_forwards_all_sampling_parameters_and_system_prompt():
+    captured = []
+
+    def handler(request):
+        captured.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            text=(
+                'data: {"choices":[{"delta":{"reasoning_content":"Think..."}}]}\n\n'
+                'data: {"choices":[{"delta":{"content":"Answer"}}]}\n\n'
+                'data: {"choices":[],"usage":{"completion_tokens":12}}\n\n'
+                'data: [DONE]\n\n'
+            ),
+        )
+
+    reports = []
+    with client_for(handler) as client:
+        generate_lmstudio(
+            client,
+            {
+                'model': 'lmstudio:qwen3.5',
+                'parameters': {
+                    'prompt': 'Explain CUDA',
+                    'system_prompt': 'Be concise.',
+                    'max_tokens': 512,
+                    'temperature': 0.35,
+                    'top_p': 0.9,
+                    'top_k': 40,
+                    'min_p': 0.05,
+                    'repeat_penalty': 1.12,
+                    'presence_penalty': 0.2,
+                    'frequency_penalty': 0.1,
+                    'seed': 42,
+                    'stop': ['END', '###'],
+                    'reasoning_effort': 'high',
+                },
+            },
+            lambda **p: reports.append(p) or {'status': 'running'},
+        )
+
+    assert len(captured) == 1
+    body = captured[0]
+    assert body['messages'] == [
+        {'role': 'system', 'content': 'Be concise.'},
+        {'role': 'user', 'content': 'Explain CUDA'},
+    ]
+    assert body['max_tokens'] == 512
+    assert body['temperature'] == 0.35
+    assert body['top_p'] == 0.9
+    assert body['top_k'] == 40
+    assert body['min_p'] == 0.05
+    assert body['repeat_penalty'] == 1.12
+    assert body['presence_penalty'] == 0.2
+    assert body['frequency_penalty'] == 0.1
+    assert body['seed'] == 42
+    assert body['stop'] == ['END', '###']
+    assert body['reasoning_effort'] == 'high'
+    final = reports[-1]
+    assert final['status'] == 'completed'
+    assert final['result']['text'] == 'Answer'
+    assert final['result']['thinking'] == 'Think...'
+    assert final['result']['tokens_generated'] == 12
+    assert final['result']['tokens_per_second'] > 0
+
+
+def test_ollama_generate_forwards_all_sampling_parameters_and_system_prompt():
+    captured = []
+
+    def handler(request):
+        if request.method == 'GET':
+            return httpx.Response(200, json={'models': []})
+        captured.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            text='{"done":true,"message":{"content":"Hi"},"eval_count":5,"eval_duration":500000000}\n',
+        )
+
+    reports = []
+    with client_for(handler) as client:
+        generate_ollama(
+            client,
+            {
+                'model': 'ollama:llama3',
+                'parameters': {
+                    'prompt': 'Hello',
+                    'system_prompt': 'You are helpful.',
+                    'max_tokens': 300,
+                    'num_ctx': 8192,
+                    'temperature': 0.6,
+                    'top_p': 0.92,
+                    'top_k': 50,
+                    'min_p': 0.08,
+                    'repeat_penalty': 1.15,
+                    'presence_penalty': 0.1,
+                    'frequency_penalty': 0.2,
+                    'seed': 7,
+                    'stop': ['STOP'],
+                    'think': False,
+                },
+            },
+            lambda **p: reports.append(p) or {'status': 'running'},
+        )
+
+    assert len(captured) == 1
+    body = captured[0]
+    assert body['messages'] == [
+        {'role': 'system', 'content': 'You are helpful.'},
+        {'role': 'user', 'content': 'Hello'},
+    ]
+    assert body['think'] is False
+    opts = body['options']
+    assert opts['num_predict'] == 300
+    assert opts['num_ctx'] == 8192
+    assert opts['temperature'] == 0.6
+    assert opts['top_p'] == 0.92
+    assert opts['top_k'] == 50
+    assert opts['min_p'] == 0.08
+    assert opts['repeat_penalty'] == 1.15
+    assert opts['presence_penalty'] == 0.1
+    assert opts['frequency_penalty'] == 0.2
+    assert opts['seed'] == 7
+    assert opts['stop'] == ['STOP']
+
+
+def test_lmstudio_sdk_load_applies_custom_load_config():
+    loaded = False
+    current_cfg = {}
+    sdk_calls = []
+
+    def handler(request):
+        if request.method == 'GET':
+            return httpx.Response(200, json=inventory(loaded))
+        raise AssertionError(f'Unexpected REST path {request.url.path}')
+
+    def on_load(model_key, config):
+        nonlocal loaded, current_cfg
+        loaded = True
+        current_cfg = config
+
+    def factory(_url):
+        return FakeSdkClient(
+            sdk_calls,
+            lambda: [FakeSdkHandle('real-instance-id', 'unsloth/test/test.gguf', current_cfg)] if loaded else [],
+            on_load,
+        )
+
+    reports = []
+    with client_for(handler) as client:
+        control_lmstudio(
+            client,
+            {
+                'model': 'lmstudio:test',
+                'parameters': {
+                    'model_action': 'load',
+                    'gpu_indices': [0],
+                    'load_config': {
+                        'context_length': 16384,
+                        'gpu_offload_ratio': 0.75,
+                        'eval_batch_size': 1024,
+                        'flash_attention': True,
+                        'offload_kv_cache_to_gpu': True,
+                        'kv_cache_quantization': 'q8_0',
+                        'keep_model_in_memory': True,
+                        'try_mmap': False,
+                        'seed': 123,
+                    },
+                },
+            },
+            lambda **p: reports.append(p) or {'status': 'running'},
+            lmstudio_url='http://127.0.0.1:1234',
+            available_gpu_indices=[0, 1],
+            sdk_client_factory=factory,
+        )
+
+    assert len(sdk_calls) == 1
+    sent_cfg = sdk_calls[0][4]
+    assert sent_cfg['contextLength'] == 16384
+    assert sent_cfg['evalBatchSize'] == 1024
+    assert sent_cfg['flashAttention'] is True
+    assert sent_cfg['offloadKVCacheToGpu'] is True
+    assert sent_cfg['llamaKCacheQuantizationType'] == 'q8_0'
+    assert sent_cfg['llamaVCacheQuantizationType'] == 'q8_0'
+    assert sent_cfg['keepModelInMemory'] is True
+    assert sent_cfg['tryMmap'] is False
+    assert sent_cfg['seed'] == 123
+    assert sent_cfg['gpu']['ratio'] == 0.75
+    assert sent_cfg['gpu']['mainGpu'] == 0
+    assert sent_cfg['gpu']['disabledGpus'] == [1]
+
+    final = reports[-1]
+    assert final['status'] == 'completed'
+    assert final['result']['load_config']['context_length'] == 16384
+    assert final['result']['load_config']['kv_cache_quantization'] == 'q8_0'
+    assert final['result']['load_config']['gpu_offload_ratio'] == 0.75
+
+
+def test_comfyui_control_applies_weight_dtype_and_clip_device():
+    submitted = []
+
+    def handler(request):
+        if request.url.path == '/models/diffusion_models':
+            return httpx.Response(200, json=['minimax_img.safetensors'])
+        if request.url.path == '/models/text_encoders':
+            return httpx.Response(200, json=['qwen3vl.safetensors'])
+        if request.url.path.startswith('/models/'):
+            return httpx.Response(200, json=[])
+        if request.url.path == '/prompt':
+            body = json.loads(request.content)['prompt']
+            submitted.append(body)
+            return httpx.Response(200, json={'prompt_id': f'p-{len(submitted)}', 'node_errors': {}})
+        if request.url.path.startswith('/history/p-'):
+            pid = request.url.path.split('/')[-1]
+            return httpx.Response(200, json={pid: {'status': {'status_str': 'success', 'completed': True}}})
+        raise AssertionError(request.url.path)
+
+    reports = []
+    with client_for(handler) as client:
+        control_comfyui(
+            client,
+            {'model': 'comfyui:minimax_img.safetensors', 'parameters': {'model_action': 'load', 'weight_dtype': 'fp8_e4m3fn'}},
+            lambda **p: reports.append(p) or {'status': 'running'},
+        )
+        control_comfyui(
+            client,
+            {'model': 'comfyui:qwen3vl.safetensors', 'parameters': {'model_action': 'load', 'clip_type': 'minimax', 'clip_device': 'cpu'}},
+            lambda **p: reports.append(p) or {'status': 'running'},
+        )
+
+    assert submitted[0]['1']['class_type'] == 'UNETLoader'
+    assert submitted[0]['1']['inputs']['weight_dtype'] == 'fp8_e4m3fn'
+    assert submitted[1]['1']['class_type'] == 'CLIPLoader'
+    assert submitted[1]['1']['inputs']['type'] == 'minimax'
+    assert submitted[1]['1']['inputs']['device'] == 'cpu'
+
+
+def test_comfyui_generate_supports_split_diffusion_clip_vae_workflow():
+    from app.services import build_comfyui_txt2img_workflow
+
+    wf = build_comfyui_txt2img_workflow(
+        {
+            'prompt': 'neon city',
+            'negative_prompt': 'blurry',
+            'width': 1280,
+            'height': 720,
+            'steps': 4,
+            'cfg': 1.0,
+            'sampler_name': 'euler',
+            'scheduler': 'simple',
+            'seed': 77,
+            'weight_dtype': 'fp8_e4m3fn',
+            'lora_name': 'turbo_4step.safetensors',
+            'lora_strength_model': 1.0,
+            'lora_strength_clip': 0.9,
+        },
+        'minimax_img.safetensors',
+        loader_kind='diffusion',
+        clip_name='qwen3vl_minimax.safetensors',
+        clip_type='minimax',
+        vae_name='minimax_image_vae.safetensors',
+    )
+    assert wf['1']['class_type'] == 'UNETLoader'
+    assert wf['1']['inputs'] == {'unet_name': 'minimax_img.safetensors', 'weight_dtype': 'fp8_e4m3fn'}
+    assert wf['12']['class_type'] == 'CLIPLoader'
+    assert wf['12']['inputs'] == {'clip_name': 'qwen3vl_minimax.safetensors', 'type': 'minimax', 'device': 'default'}
+    assert wf['13']['class_type'] == 'VAELoader'
+    assert wf['13']['inputs'] == {'vae_name': 'minimax_image_vae.safetensors'}
+    assert wf['10']['class_type'] == 'LoraLoader'
+    assert wf['6']['inputs']['steps'] == 4
+    assert wf['6']['inputs']['cfg'] == 1.0
+    assert wf['4']['inputs']['width'] == 1280
+    assert wf['4']['inputs']['height'] == 720
+
+    gguf_wf = build_comfyui_txt2img_workflow(
+        {'prompt': 'cat', 'steps': 12, 'cfg': 5.0, 'seed': 1},
+        'qwen-image.gguf',
+        loader_kind='diffusion_gguf',
+        clip_name='qwen3vl.safetensors',
+        vae_name='image_vae.safetensors',
+    )
+    assert gguf_wf['1']['class_type'] == 'UnetLoaderGGUF'
+    assert gguf_wf['1']['inputs'] == {'unet_name': 'qwen-image.gguf'}

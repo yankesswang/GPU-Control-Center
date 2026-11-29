@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 from uuid import uuid4
-from sqlalchemy import BigInteger, Boolean, DateTime, Float, ForeignKey, Index, Integer, JSON, String, Text
+from sqlalchemy import BigInteger, Boolean, DateTime, Float, ForeignKey, Index, Integer, JSON, String, Text, text
 from sqlalchemy.orm import Mapped, mapped_column
 from .db import Base
 
@@ -30,9 +30,20 @@ class Node(Base):
 
 class Job(Base):
     __tablename__ = 'jobs'
+    __table_args__ = (
+        Index(
+            'uq_jobs_source_idempotency',
+            'source',
+            'idempotency_key',
+            unique=True,
+            postgresql_where=text('idempotency_key IS NOT NULL'),
+            sqlite_where=text('idempotency_key IS NOT NULL'),
+        ),
+    )
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
     name: Mapped[str] = mapped_column(String(120))
     source: Mapped[str] = mapped_column(String(80))
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
     model: Mapped[str] = mapped_column(String(100), default='demo.progress')
     priority: Mapped[int] = mapped_column(Integer, default=0)
     steps: Mapped[int] = mapped_column(Integer, default=20)
@@ -125,6 +136,7 @@ class McpToken(Base):
     name: Mapped[str] = mapped_column(String(100))
     source_tag: Mapped[str] = mapped_column(String(80))
     role: Mapped[str] = mapped_column(String(20), default='infer', server_default='infer')
+    allowed_apis: Mapped[list] = mapped_column(JSON, default=lambda: ['mcp', 'api'], server_default='["mcp", "api"]')
     token_prefix: Mapped[str] = mapped_column(String(24))
     token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -231,3 +243,20 @@ class SchedulerDecision(Base):
     policy_mode: Mapped[str] = mapped_column(String(32), default='balanced', server_default='balanced')
     reason: Mapped[str] = mapped_column(Text)
     breakdown: Mapped[dict] = mapped_column(JSON, default=dict, server_default='{}')
+
+
+class JobArtifact(Base):
+    __tablename__ = 'job_artifacts'
+    __table_args__ = (
+        Index('ix_job_artifacts_job_id', 'job_id'),
+    )
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    job_id: Mapped[str] = mapped_column(String(36), ForeignKey('jobs.id', ondelete='CASCADE'), nullable=False)
+    filename: Mapped[str] = mapped_column(String(255), nullable=False)
+    mime_type: Mapped[str] = mapped_column(String(100), nullable=False)
+    size_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    width: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    height: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    storage_path: Mapped[str] = mapped_column(String(500), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, nullable=False)

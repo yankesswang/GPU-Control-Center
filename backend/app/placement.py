@@ -215,27 +215,77 @@ def normalize_lmstudio_gpu_config(
     }
 
 
+def normalize_lmstudio_load_config(load_config: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Normalize LM Studio SDK load config into a compact snake_case dict for UI/API."""
+    if not isinstance(load_config, dict):
+        return None
+    out: dict[str, Any] = {}
+    ctx = load_config.get('contextLength')
+    if isinstance(ctx, int) and not isinstance(ctx, bool) and ctx > 0:
+        out['context_length'] = ctx
+    batch = load_config.get('evalBatchSize')
+    if isinstance(batch, int) and not isinstance(batch, bool) and batch > 0:
+        out['eval_batch_size'] = batch
+    fa = load_config.get('flashAttention')
+    if isinstance(fa, bool):
+        out['flash_attention'] = fa
+    kv_offload = load_config.get('offloadKVCacheToGpu')
+    if isinstance(kv_offload, bool):
+        out['offload_kv_cache_to_gpu'] = kv_offload
+    k_quant = load_config.get('llamaKCacheQuantizationType')
+    if isinstance(k_quant, str) and k_quant:
+        out['kv_cache_quantization'] = k_quant
+    keep_mem = load_config.get('keepModelInMemory')
+    if isinstance(keep_mem, bool):
+        out['keep_model_in_memory'] = keep_mem
+    mmap = load_config.get('tryMmap')
+    if isinstance(mmap, bool):
+        out['try_mmap'] = mmap
+    seed = load_config.get('seed')
+    if isinstance(seed, int) and not isinstance(seed, bool) and seed >= 0:
+        out['seed'] = seed
+    gpu = load_config.get('gpu')
+    if isinstance(gpu, dict):
+        ratio = gpu.get('ratio')
+        if ratio == 'off':
+            out['gpu_offload_ratio'] = 0.0
+        elif ratio == 'max':
+            out['gpu_offload_ratio'] = 1.0
+        elif isinstance(ratio, (int, float)) and not isinstance(ratio, bool):
+            out['gpu_offload_ratio'] = round(max(0.0, min(1.0, float(ratio))), 4)
+    return out or None
+
+
 def build_lmstudio_gpu_config(
     target_gpus: list[int] | None,
     available_gpu_indices: list[int],
+    *,
+    ratio: float | None = None,
 ) -> dict[str, Any]:
     """Build LM Studio SDK `gpu` config dict from requested target GPU indices."""
+    if ratio is not None:
+        clamped = round(max(0.0, min(1.0, float(ratio))), 4)
+        if clamped <= 0.0:
+            return {'ratio': 'off'}
+        effective_ratio: float | str = clamped
+    else:
+        effective_ratio = 1.0
     all_indices = sorted({idx for idx in available_gpu_indices if isinstance(idx, int) and idx >= 0})
     if target_gpus is None:
-        return {'ratio': 1.0, 'splitStrategy': 'evenly', 'disabledGpus': []}
+        return {'ratio': effective_ratio, 'splitStrategy': 'evenly', 'disabledGpus': []}
     selected = sorted({idx for idx in target_gpus if isinstance(idx, int) and idx >= 0})
     if not selected:
         raise ValueError('target_gpus must be non-empty when provided')
     disabled = [idx for idx in all_indices if idx not in selected]
     if len(selected) == 1:
         return {
-            'ratio': 1.0,
+            'ratio': effective_ratio,
             'mainGpu': selected[0],
             'splitStrategy': 'favorMainGpu',
             'disabledGpus': disabled,
         }
     return {
-        'ratio': 1.0,
+        'ratio': effective_ratio,
         'mainGpu': selected[0],
         'splitStrategy': 'evenly',
         'disabledGpus': disabled,

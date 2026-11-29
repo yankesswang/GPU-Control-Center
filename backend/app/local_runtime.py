@@ -165,6 +165,7 @@ def discover_disk_lmstudio_models(
                 model_type=model_type,
                 capability='lmstudio:' + key,
                 description=f'本機 GGUF（磁碟掃描）· {display_name} · {model_type}',
+                size_bytes=size_bytes or None,
             ))
     catalog.sort(key=lambda item: item['name'])
     return catalog, index, display_dir
@@ -303,6 +304,7 @@ class ManagedLlamaInstance:
     available_gpu_indices: list[int]
     size_bytes: int
     log_path: Path
+    load_config: dict[str, Any]
 
     @property
     def pid(self) -> int:
@@ -313,6 +315,16 @@ class ManagedLlamaInstance:
 
     def configured_placement(self) -> dict[str, Any]:
         all_indices = sorted({i for i in self.available_gpu_indices if isinstance(i, int) and i >= 0})
+        ratio = self.load_config.get('gpu_offload_ratio', 1.0)
+        if isinstance(ratio, (int, float)) and ratio <= 0.0:
+            return {
+                'mode': 'cpu',
+                'gpu_indices': [],
+                'main_gpu': None,
+                'disabled_gpus': all_indices,
+                'split_strategy': None,
+                'ratio': 'off',
+            }
         if self.target_gpus:
             selected = sorted(self.target_gpus)
             disabled = [i for i in all_indices if i not in selected]
@@ -322,7 +334,7 @@ class ManagedLlamaInstance:
                 'main_gpu': selected[0],
                 'disabled_gpus': disabled,
                 'split_strategy': 'favorMainGpu' if len(selected) == 1 else 'evenly',
-                'ratio': 1.0,
+                'ratio': ratio,
             }
         return {
             'mode': 'auto',
@@ -330,7 +342,7 @@ class ManagedLlamaInstance:
             'main_gpu': None,
             'disabled_gpus': [],
             'split_strategy': 'evenly',
-            'ratio': 1.0,
+            'ratio': ratio,
         }
 
 
@@ -404,17 +416,42 @@ class LocalLlamaManager:
         target_gpus: list[int] | None,
         available_gpu_indices: list[int],
         replace: bool = False,
+        load_config: dict[str, Any] | None = None,
         timeout_s: float = 180.0,
     ) -> ManagedLlamaInstance:
         normalized_gpus = sorted({i for i in target_gpus if isinstance(i, int) and i >= 0}) if target_gpus is not None else None
         if target_gpus is not None and not normalized_gpus:
             raise ValueError('target_gpus must be non-empty when provided')
+        cfg = dict(load_config) if isinstance(load_config, dict) else {}
+        model_type = model_info.get('model_type') or 'llm'
+        default_ctx = int(os.getenv('LLAMA_DIRECT_CTX_SIZE', '4096' if model_type != 'embedding' else '2048'))
+        ctx_val = cfg.get('context_length')
+        effective_ctx = int(ctx_val) if isinstance(ctx_val, int) and not isinstance(ctx_val, bool) and ctx_val > 0 else default_ctx
+        effective_cfg: dict[str, Any] = {'context_length': effective_ctx}
+        if isinstance(cfg.get('gpu_offload_ratio'), (int, float)) and not isinstance(cfg.get('gpu_offload_ratio'), bool):
+            effective_cfg['gpu_offload_ratio'] = round(max(0.0, min(1.0, float(cfg['gpu_offload_ratio']))), 4)
+        else:
+            effective_cfg['gpu_offload_ratio'] = 1.0
+        if isinstance(cfg.get('eval_batch_size'), int) and not isinstance(cfg.get('eval_batch_size'), bool) and cfg['eval_batch_size'] > 0:
+            effective_cfg['eval_batch_size'] = cfg['eval_batch_size']
+        if isinstance(cfg.get('flash_attention'), bool):
+            effective_cfg['flash_attention'] = cfg['flash_attention']
+        if isinstance(cfg.get('offload_kv_cache_to_gpu'), bool):
+            effective_cfg['offload_kv_cache_to_gpu'] = cfg['offload_kv_cache_to_gpu']
+        if isinstance(cfg.get('kv_cache_quantization'), str) and cfg['kv_cache_quantization'] in ('f16', 'q8_0', 'q4_0'):
+            effective_cfg['kv_cache_quantization'] = cfg['kv_cache_quantization']
+        if isinstance(cfg.get('keep_model_in_memory'), bool):
+            effective_cfg['keep_model_in_memory'] = cfg['keep_model_in_memory']
+        if isinstance(cfg.get('try_mmap'), bool):
+            effective_cfg['try_mmap'] = cfg['try_mmap']
+        if isinstance(cfg.get('seed'), int) and not isinstance(cfg.get('seed'), bool) and cfg['seed'] >= 0:
+            effective_cfg['seed'] = cfg['seed']
 
         with self._lock:
             self._prune_dead_locked()
             existing = self._instances.get(model_name)
             if existing is not None:
-                if not replace and existing.target_gpus == normalized_gpus:
+                if not replace and existing.target_gpus == normalized_gpus and (not cfg or existing.load_config == effective_cfg):
                     return existing
                 self._instances.pop(model_name, None)
         if existing is not None:
@@ -428,33 +465,50 @@ class LocalLlamaManager:
         if not model_path.is_file():
             raise RuntimeError(f'磁碟上找不到模型檔案：{model_path.name}')
 
-        model_type = model_info.get('model_type') or 'llm'
         port = _allocate_free_port()
         env = os.environ.copy()
         existing_ld = env.get('LD_LIBRARY_PATH', '')
         env['LD_LIBRARY_PATH'] = f'{lib_dir}:{existing_ld}' if existing_ld else str(lib_dir)
         env['CUDA_DEVICE_ORDER'] = 'PCI_BUS_ID'
-        if normalized_gpus is not None:
+        if effective_cfg['gpu_offload_ratio'] <= 0.0:
+            env['CUDA_VISIBLE_DEVICES'] = ''
+        elif normalized_gpus is not None:
             env['CUDA_VISIBLE_DEVICES'] = ','.join(str(i) for i in normalized_gpus)
         else:
             env.pop('CUDA_VISIBLE_DEVICES', None)
 
-        ctx_size = os.getenv('LLAMA_DIRECT_CTX_SIZE', '4096' if model_type != 'embedding' else '2048')
+        n_gpu_layers = '0' if effective_cfg['gpu_offload_ratio'] <= 0.0 else '999'
         cmd = [
             str(binary_path),
             '--model', str(model_path),
             '--alias', model_name,
             '--host', '127.0.0.1',
             '--port', str(port),
-            '--ctx-size', str(ctx_size),
-            '--n-gpu-layers', '999',
+            '--ctx-size', str(effective_ctx),
+            '--n-gpu-layers', n_gpu_layers,
         ]
+        if 'eval_batch_size' in effective_cfg:
+            cmd.extend(['--batch-size', str(effective_cfg['eval_batch_size'])])
+        if 'flash_attention' in effective_cfg:
+            cmd.extend(['--flash-attn', 'on' if effective_cfg['flash_attention'] else 'off'])
+        if effective_cfg.get('offload_kv_cache_to_gpu') is False:
+            cmd.append('--no-kv-offload')
+        if 'kv_cache_quantization' in effective_cfg:
+            kvq = effective_cfg['kv_cache_quantization']
+            cmd.extend(['--cache-type-k', kvq, '--cache-type-v', kvq])
+        if effective_cfg.get('keep_model_in_memory') is True:
+            cmd.append('--mlock')
+        if effective_cfg.get('try_mmap') is False:
+            cmd.append('--no-mmap')
+        if 'seed' in effective_cfg:
+            cmd.extend(['--seed', str(effective_cfg['seed'])])
         if model_type == 'embedding':
             cmd.append('--embeddings')
-        if normalized_gpus is not None and len(normalized_gpus) == 1:
-            cmd.extend(['--split-mode', 'none', '--main-gpu', '0'])
-        else:
-            cmd.extend(['--split-mode', 'layer'])
+        if effective_cfg['gpu_offload_ratio'] > 0.0:
+            if normalized_gpus is not None and len(normalized_gpus) == 1:
+                cmd.extend(['--split-mode', 'none', '--main-gpu', '0'])
+            else:
+                cmd.extend(['--split-mode', 'layer'])
 
         fd, raw_log = tempfile.mkstemp(prefix='gcc-llama-', suffix='.log')
         log_path = Path(raw_log)
@@ -481,6 +535,7 @@ class LocalLlamaManager:
             available_gpu_indices=list(available_gpu_indices),
             size_bytes=int(model_info.get('size_bytes') or 0),
             log_path=log_path,
+            load_config=effective_cfg,
         )
 
         deadline = time.monotonic() + timeout_s
@@ -528,6 +583,7 @@ class LocalLlamaManager:
                 'size_bytes': inst.size_bytes or None,
                 'vram_bytes': None,
                 'configured_placement': inst.configured_placement(),
+                'load_config': dict(inst.load_config),
             }
             if gpu_processes is None:
                 entry['observed_gpus'] = []
@@ -582,12 +638,14 @@ def control_direct_llama(
     if not model_info:
         raise RuntimeError(f'磁碟模型目錄中找不到 {model}。')
 
+    raw_load_config = params.get('load_config') if isinstance(params.get('load_config'), dict) else None
     inst = manager.load(
         model,
         model_info,
         target_gpus=target_gpus,
         available_gpu_indices=available_gpu_indices,
         replace=replace,
+        load_config=raw_load_config,
     )
     result: dict[str, Any] = {
         'runtime': 'lmstudio',
@@ -596,6 +654,7 @@ def control_direct_llama(
         'model_action': 'load',
         'loaded': True,
         'configured_placement': inst.configured_placement(),
+        'load_config': dict(inst.load_config),
     }
     if target_gpus is not None:
         result['requested_gpu_indices'] = target_gpus
@@ -620,6 +679,7 @@ def generate_direct_llama(
     from .services import generate_lmstudio
 
     model = job['model'].split(':', 1)[1]
+    params = job.get('parameters', {})
     inst = manager.get_instance(model)
     loaded_temporarily = False
     if inst is None:
@@ -630,12 +690,17 @@ def generate_direct_llama(
         if ack.get('status') == 'cancelling':
             report(status='cancelled', message='尚未啟動本地推論，已取消。')
             return
+        temp_load_cfg = {}
+        raw_ctx = params.get('num_ctx')
+        if isinstance(raw_ctx, int) and not isinstance(raw_ctx, bool) and raw_ctx > 0:
+            temp_load_cfg['context_length'] = raw_ctx
         inst = manager.load(
             model,
             model_info,
             target_gpus=None,
             available_gpu_indices=available_gpu_indices,
             replace=False,
+            load_config=temp_load_cfg or None,
         )
         loaded_temporarily = True
 
