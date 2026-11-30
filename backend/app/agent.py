@@ -348,11 +348,13 @@ def main():
                         continue
                     log.info('Executing %s job %s', job['model'], job['id'])
 
-                    def send(client, cancel_event=None, **updates):
-                        payload = {'node_id': node_id, 'attempt_id': job['attempt_id'], 'progress': 0, **updates}
+                    # Closures bind this iteration's job/event via defaults: a pulse thread that outlives
+                    # join(timeout=15) must never start renewing the *next* job's lease.
+                    def send(client, cancel_event=None, *, _job=job, **updates):
+                        payload = {'node_id': node_id, 'attempt_id': _job['attempt_id'], 'progress': 0, **updates}
                         while not stop.is_set() and not (cancel_event and cancel_event.is_set()):
                             try:
-                                result = client.post(f"/api/agent/jobs/{job['id']}/report", json=payload)
+                                result = client.post(f"/api/agent/jobs/{_job['id']}/report", json=payload)
                                 if result.status_code == 409:
                                     raise ExecutionUncertain('Execution attempt no longer accepted by central API')
                                 result.raise_for_status()
@@ -365,12 +367,12 @@ def main():
                         return send(central, **updates)
 
                     pulse_stop = threading.Event()
-                    def pulse():
+                    def pulse(stop_event=pulse_stop, send=send):
                         # Independent lease renewals cover model loading and prefill.
                         with httpx.Client(base_url=api, headers=headers, timeout=10) as pulse_client:
-                            while not pulse_stop.wait(5):
+                            while not stop_event.wait(5):
                                 try:
-                                    send(pulse_client, cancel_event=pulse_stop, status='running')
+                                    send(pulse_client, cancel_event=stop_event, status='running')
                                 except ExecutionUncertain:
                                     return
 
@@ -430,7 +432,7 @@ def main():
                                             _, runtime_state = lmstudio_inventory(client)
                                     except (httpx.HTTPError, ValueError, KeyError, TypeError):
                                         if not llama_manager.is_available():
-                                            raise RuntimeError('Cannot confirm local model residency; nothing deleted.')
+                                            raise RuntimeError('Cannot confirm local model residency; nothing deleted.') from None
                                         runtime_state = {'loaded_models_status': 'online', 'loaded_models': llama_manager.loaded_models()}
                                     if llama_manager.loaded_models():
                                         raise RuntimeError('Unload agent-managed models before deleting files.')
@@ -499,12 +501,12 @@ def main():
                                     control_comfyui(comfy, job, report)
                                 else:
                                     maybe_handoff_vram('comfyui', ollama_url=ollama_url, comfyui_url=comfyui_url, remote=remote, report=report)
-                                    def upload_artifact(raw_bytes: bytes, filename: str, mime_type: str) -> dict:
+                                    def upload_artifact(raw_bytes: bytes, filename: str, mime_type: str, _job=job) -> dict:
                                         res = central.post(
-                                            f"/api/agent/jobs/{job['id']}/artifacts",
+                                            f"/api/agent/jobs/{_job['id']}/artifacts",
                                             json={
                                                 'node_id': node_id,
-                                                'attempt_id': job['attempt_id'],
+                                                'attempt_id': _job['attempt_id'],
                                                 'filename': filename,
                                                 'mime_type': mime_type,
                                                 'data_base64': base64.b64encode(raw_bytes).decode('ascii'),

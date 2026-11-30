@@ -11,6 +11,7 @@ from typing import Any
 
 from sqlalchemy import desc, func, inspect, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from .config import demo_enabled
 from .models import (
     DEFAULT_TIERED_RATES,
     DEFAULT_TOU_SCHEDULE,
@@ -1747,7 +1748,7 @@ def compute_energy_analytics(
     # Available recorded node options (union of registered nodes + historical samples)
     seen_nodes: dict[str, str] = {}
     for n in db.scalars(select(Node).order_by(Node.name)).all():
-        if n.mode == 'demo' and not include_simulated and os.getenv('ENABLE_DEMO', 'true').lower() != 'true':
+        if n.mode == 'demo' and not include_simulated and not demo_enabled():
             continue
         seen_nodes[n.id] = n.name
     for nid, nname in db.execute(select(PowerSample.node_id, PowerSample.node_name).distinct()).all():

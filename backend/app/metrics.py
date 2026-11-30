@@ -11,6 +11,7 @@ from typing import Any
 from fastapi import HTTPException, Request
 from sqlalchemy import func, literal_column, select
 
+from .config import demo_enabled
 from .models import Job, Node, now
 
 PROMETHEUS_CONTENT_TYPE = 'text/plain; version=0.0.4; charset=utf-8'
@@ -195,7 +196,7 @@ def render_prometheus_metrics(db) -> str:
 
     current_time = now()
     online_cutoff = current_time - timedelta(seconds=20)
-    enable_demo = os.getenv('ENABLE_DEMO', 'true').lower() == 'true'
+    enable_demo = demo_enabled()
 
     all_nodes = db.scalars(select(Node).order_by(Node.id)).all()
     nodes = [n for n in all_nodes if n.mode != 'demo' or enable_demo]

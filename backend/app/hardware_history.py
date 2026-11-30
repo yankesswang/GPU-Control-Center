@@ -3,11 +3,11 @@ from __future__ import annotations
 
 import csv
 import io
-import os
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from sqlalchemy import desc, func, inspect, select
+from .config import demo_enabled
 from .energy import RANGE_SPECS, _bucket_label, _finite_number, _local_datetime, _percentile, get_or_create_tariff
 from .models import HardwareEvent, HardwareSample, Job, Node, now
 
@@ -939,7 +939,7 @@ def compute_hardware_analytics(
     # Available filter options
     seen_nodes: dict[str, str] = {}
     for n in db.scalars(select(Node).order_by(Node.name)).all():
-        if n.mode == 'demo' and not include_simulated and os.getenv('ENABLE_DEMO', 'true').lower() != 'true':
+        if n.mode == 'demo' and not include_simulated and not demo_enabled():
             continue
         seen_nodes[n.id] = n.name
     for nid, nname in db.execute(select(HardwareSample.node_id, HardwareSample.node_name).distinct()).all():

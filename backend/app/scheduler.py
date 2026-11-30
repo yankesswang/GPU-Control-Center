@@ -15,12 +15,12 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import hashlib
 import math
-import os
 from typing import Any
 
 from sqlalchemy import desc, func, inspect, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
+from .config import demo_enabled
 from .energy import get_or_create_tariff, rate_at_timestamp
 from .models import Event, Job, Node, SchedulerDecision, SchedulerPolicy, now
 
@@ -1729,7 +1729,7 @@ def evaluate_job_on_node(
 
 
 def _visible_nodes(db) -> list[Node]:
-    enable_demo = os.getenv('ENABLE_DEMO', 'true').lower() == 'true'
+    enable_demo = demo_enabled()
     rows = db.scalars(select(Node).order_by(Node.name)).all()
     return [n for n in rows if enable_demo or n.mode != 'demo']
 
@@ -2099,6 +2099,10 @@ def select_job_for_claim(
 
     Returns (locked_job, event_message, decision_meta) or None if no job should be claimed.
     """
+    # Idle agents poll every second; skip the full cluster snapshot (all jobs, 500-job
+    # throughput history, per-node evaluation) when there is nothing to dispatch.
+    if db.scalar(select(Job.id).where(Job.status == 'queued').limit(1)) is None:
+        return None
     ts = now_ts or now()
     policy, _tariff, tariff_tier, node_states, _active_jobs, queued_jobs, service_usage, throughput = _cluster_snapshot(db, ts)
     claiming_state = node_states.get(claiming_node.id)

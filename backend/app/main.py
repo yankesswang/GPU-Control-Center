@@ -3,6 +3,7 @@ import base64
 import binascii
 import hmac
 import os
+import time
 from contextlib import asynccontextmanager, suppress
 from datetime import date, timedelta
 from typing import Literal
@@ -12,6 +13,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import or_, func, select, text
 from sqlalchemy.dialects.postgresql import insert
+from .config import demo_enabled
 from .db import Session, engine
 from .models import (
     DEFAULT_TIERED_RATES,
@@ -26,7 +28,7 @@ from .models import (
     SchedulerDecision,
     now,
 )
-from .artifacts import delete_artifact_file, load_artifact_bytes, store_artifact_file
+from .artifacts import MAX_ARTIFACT_BYTES, delete_artifact_file, load_artifact_bytes, store_artifact_file
 from .webhooks import schedule_webhook_delivery
 from .energy import (
     TARIFF_PRESETS,
@@ -77,6 +79,7 @@ from .host_auth import (
 )
 from .metrics import PROMETHEUS_CONTENT_TYPE, render_prometheus_metrics, verify_metrics_access
 from .remote_connections import supervise_remote_connections
+from .retention import run_retention
 from .ssh_telemetry import SSHLogin, SSHOverviewLogin, TelemetryError, public_key_info, ssh_telemetry
 from . import web_auth
 from .errors import ApiError, install_error_handlers
@@ -172,7 +175,11 @@ async def lifespan(app):
     ssh_task = asyncio.create_task(
         ssh_telemetry.run(fetch_ssh_autoconnect_targets, persist_ssh_autoconnect_metrics)
     )
+    retention_task = asyncio.create_task(run_retention(lambda: Session))
     yield
+    retention_task.cancel()
+    with suppress(asyncio.CancelledError):
+        await retention_task
     ssh_task.cancel()
     with suppress(asyncio.CancelledError):
         await ssh_task
@@ -627,7 +634,7 @@ def web_auth_logout(request: Request, response: Response):
 def models():
     with Session() as db:
         catalog = {}
-        if os.getenv('ENABLE_DEMO', 'true').lower() == 'true':
+        if demo_enabled():
             catalog['demo.progress'] = {**MODELS[0], 'available': True, 'nodes': []}
         for node in db.scalars(select(Node)):
             aliases = node.model_aliases or {}
@@ -648,7 +655,7 @@ def models():
 def nodes(request: Request):
     with Session() as db:
         return [node_dict(n, request) for n in db.scalars(select(Node).order_by(Node.name))
-                if n.mode != 'demo' or os.getenv('ENABLE_DEMO', 'true').lower() == 'true']
+                if n.mode != 'demo' or demo_enabled()]
 
 
 @app.post('/api/connections/test')
@@ -967,12 +974,17 @@ class StorageDelete(BaseModel):
     entry_id: str = Field(min_length=1, max_length=200)
 
 
-def storage_snapshot(node):
+def fetch_remote_storage(node_id: str) -> dict:
+    """SSH inventory of a remote host's model files. Never call this while holding a DB row lock."""
+    try:
+        return ssh_telemetry.model_storage(node_id)
+    except (TelemetryError, OSError, ValueError) as exc:
+        return {'entries': [], 'warnings': [str(exc)]}
+
+
+def storage_snapshot(node, remote_snapshot: dict | None = None):
     if node.connection_host:
-        try:
-            snapshot = ssh_telemetry.model_storage(node.id)
-        except (TelemetryError, OSError, ValueError) as exc:
-            snapshot = {'entries': [], 'warnings': [str(exc)]}
+        snapshot = remote_snapshot if remote_snapshot is not None else fetch_remote_storage(node.id)
     else:
         snapshot = dict(node.metrics.get('model_storage') or {'entries': [], 'warnings': ['Update the native host agent to inspect model files.']})
     entries = [dict(entry) for entry in snapshot.get('entries', [])]
@@ -1006,6 +1018,12 @@ def get_model_storage(node_id: str):
 
 @app.post('/api/nodes/{node_id}/storage/deletions', status_code=201)
 def delete_stored_model(node_id: str, body: StorageDelete, request: Request):
+    # Inventory over SSH can take up to the SSH command timeout; fetch it before taking the node lock.
+    # The host re-verifies the file identity immediately before unlinking, so a stale read cannot delete the wrong file.
+    with Session() as db:
+        probe = db.get(Node, node_id)
+        remote_host = probe.connection_host if probe else None
+    remote_snapshot = fetch_remote_storage(node_id) if remote_host else None
     with Session.begin() as db:
         node = db.get(Node, node_id, with_for_update=True)
         if not node:
@@ -1019,7 +1037,7 @@ def delete_stored_model(node_id: str, body: StorageDelete, request: Request):
             Job.status.in_(('queued', *ACTIVE))).limit(1))
         if pending:
             raise ApiError(409, 'host_busy', 'The host still has queued, running or unconfirmed jobs; wait for them to finish.')
-        entry = next((e for e in storage_snapshot(node)['entries'] if e['id'] == body.entry_id), None)
+        entry = next((e for e in storage_snapshot(node, remote_snapshot)['entries'] if e['id'] == body.entry_id), None)
         if not entry or not entry['deletable']:
             if not entry:
                 raise ApiError(409, 'storage_entry_changed', 'The model file changed; refresh the inventory.')
@@ -1034,33 +1052,63 @@ def delete_stored_model(node_id: str, body: StorageDelete, request: Request):
         return public_job_dict(job)
 
 
+STORAGE_DELETE_CLAIM_S = 90  # > SSH command timeout; a stale claim may be retried
+
+
 @app.post('/api/agent/jobs/{job_id}/storage-delete', dependencies=[Depends(agent_auth)])
 def execute_remote_storage_delete(job_id: str, body: Report):
     from .model_storage import require_idle
-    with Session.begin() as db:
+
+    def load_active_job(db):
         job = db.get(Job, job_id, with_for_update=True)
         if (not job or job.node_id != body.node_id or job.attempt_id != body.attempt_id
                 or job.status != 'running' or not job.lease_until or job.lease_until < now()
                 or not job.parameters.get('storage_delete')):
-            raise HTTPException(409, 'Storage deletion attempt is no longer active.')
-        node = db.get(Node, job.node_id, with_for_update=True)
+            raise ApiError(409, 'attempt_not_active', 'Storage deletion attempt is no longer active.')
+        return job
+
+    # Phase 1 (short transaction): validate, return an earlier result, and claim the deletion.
+    with Session.begin() as db:
+        job = load_active_job(db)
+        node = db.get(Node, job.node_id)
         if not node or not node.connection_host:
-            raise HTTPException(409, 'Remote host required.')
+            raise ApiError(409, 'remote_host_required', 'Remote host required.')
         entry = job.parameters['storage_delete']
         if entry.get('kind') != 'file':
-            raise HTTPException(422, 'File deletion required.')
-        if (job.runtime_state or {}).get('storage_deleted'):
-            return job.runtime_state['storage_deleted']
+            raise ApiError(422, 'file_deletion_required', 'File deletion required.')
+        state = dict(job.runtime_state or {})
+        if state.get('storage_deleted'):
+            return state['storage_deleted']
+        started = state.get('storage_delete_started_at')
+        if isinstance(started, (int, float)) and time.time() - started < STORAGE_DELETE_CLAIM_S:
+            raise ApiError(409, 'storage_delete_in_progress', 'This deletion is already in progress.')
         try:
             require_idle(entry['provider'], node_dict(node)['metrics'])
         except RuntimeError as exc:
-            raise HTTPException(409, str(exc)) from exc
-        try:
-            result = ssh_telemetry.model_storage(node.id, entry['id'])
-        except (TelemetryError, OSError, ValueError) as exc:
-            raise HTTPException(502, 'Remote deletion could not be confirmed. Refresh storage inventory.') from exc
-        job.runtime_state = {**(job.runtime_state or {}), 'storage_deleted': result}
-        return result
+            raise ApiError(409, 'runtime_busy', str(exc)) from exc
+        job.runtime_state = {**state, 'storage_delete_started_at': time.time()}
+        node_id, entry_id = node.id, entry['id']
+
+    # Phase 2: remote deletion over SSH without holding any row lock.
+    try:
+        result = ssh_telemetry.model_storage(node_id, entry_id)
+        error = None
+    except (TelemetryError, OSError, ValueError) as exc:
+        result, error = None, exc
+
+    # Phase 3 (short transaction): record the outcome on the same attempt.
+    with Session.begin() as db:
+        job = db.get(Job, job_id, with_for_update=True)
+        state = dict((job.runtime_state if job else None) or {})
+        state.pop('storage_delete_started_at', None)
+        if result is not None:
+            state['storage_deleted'] = result
+        if job and job.attempt_id == body.attempt_id:
+            job.runtime_state = state
+    if error is not None:
+        raise ApiError(502, 'storage_delete_unconfirmed',
+                       'Remote deletion could not be confirmed. Refresh storage inventory.') from error
+    return result
 
 
 @app.get('/api/overview')
@@ -1068,7 +1116,7 @@ def overview():
     with Session() as db:
         counts = dict(db.execute(select(Job.status, func.count()).group_by(Job.status)).all())
         online = select(func.count()).select_from(Node).where(Node.last_seen >= now() - timedelta(seconds=20), Node.maintenance.is_(False))
-        if os.getenv('ENABLE_DEMO', 'true').lower() != 'true':
+        if not demo_enabled():
             online = online.where(Node.mode != 'demo')
         return {'jobs': counts, 'total': sum(counts.values()), 'online_nodes': db.scalar(online)}
 
@@ -1811,6 +1859,9 @@ def claim(node_id: str):
 
 @app.post('/api/agent/jobs/{job_id}/artifacts', status_code=201, dependencies=[Depends(agent_auth)])
 def upload_agent_artifact(job_id: str, body: AgentArtifactUpload):
+    # Reject oversized payloads before decoding a second in-memory copy (base64 is ~4/3 of the bytes).
+    if len(body.data_base64) > (MAX_ARTIFACT_BYTES + 2) // 3 * 4 + 1024:
+        raise ApiError(413, 'artifact_too_large', f'Artifact exceeds maximum allowed size of {MAX_ARTIFACT_BYTES} bytes')
     try:
         raw_bytes = base64.b64decode(body.data_base64.strip(), validate=True)
     except (binascii.Error, ValueError) as exc:
@@ -1822,11 +1873,13 @@ def upload_agent_artifact(job_id: str, body: AgentArtifactUpload):
     stored_path: str | None = None
     try:
         with Session.begin() as db:
-            job = db.get(Job, job_id)
+            job = db.get(Job, job_id, with_for_update=True)
             if not job:
                 raise HTTPException(404, 'Job not found')
             if job.node_id != body.node_id or job.attempt_id != body.attempt_id:
                 raise HTTPException(409, 'Stale or mismatched execution attempt')
+            if job.status not in ACTIVE:
+                raise ApiError(409, 'attempt_not_active', 'Artifacts can only be attached while the execution attempt is active.')
             try:
                 meta = store_artifact_file(artifact_id, raw_bytes, body.filename, body.mime_type)
             except ValueError as exc:
