@@ -25,6 +25,8 @@ from app.db import Base, engine
 
 AGENT_TOKEN = 'ext-api-test-agent-token'
 AGENT_HEADERS = {'X-Agent-Token': AGENT_TOKEN}
+INTERNAL_TOKEN = 'ext-api-internal-token'
+INTERNAL_HEADERS = {'X-Internal-Token': INTERNAL_TOKEN}
 
 
 def _make_png(width: int = 16, height: int = 12) -> bytes:
@@ -53,6 +55,8 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setenv('GCC_ARTIFACTS_DIR', str(tmp_path))
     monkeypatch.setenv('ENABLE_REMOTE_WORKERS', 'false')
     monkeypatch.setenv('AGENT_TOKEN', AGENT_TOKEN)
+    monkeypatch.setenv('INTERNAL_API_TOKEN', INTERNAL_TOKEN)
+    monkeypatch.delenv('WEB_AUTH_PASSWORD', raising=False)
     monkeypatch.setenv('ENABLE_DEMO', 'true')
     monkeypatch.delenv('MCP_API_KEY', raising=False)
     monkeypatch.delenv('EXTERNAL_API_KEY', raising=False)
@@ -222,7 +226,7 @@ def test_unified_auth_scopes_rbac_and_source_locking(env):
     assert client.get('/v1/models', headers={'X-API-Key': api_only['token']}).status_code == 200
 
     # Rejected by MCP verify with reason == 'protocol_not_allowed'
-    mcp_v = client.post('/api/mcp/tokens/verify', headers=AGENT_HEADERS, json={'token': api_only['token']})
+    mcp_v = client.post('/api/mcp/tokens/verify', headers=INTERNAL_HEADERS, json={'token': api_only['token']})
     assert mcp_v.status_code == 200
     assert mcp_v.json()['valid'] is False
     assert mcp_v.json()['reason'] == 'protocol_not_allowed'
@@ -235,7 +239,7 @@ def test_unified_auth_scopes_rbac_and_source_locking(env):
     }).json()
     assert mcp_only['token'].startswith('gcc_mcp_')
     assert mcp_only['source_tag'] == 'mcp:claude-desktop'
-    mcp_v_ok = client.post('/api/mcp/tokens/verify', headers=AGENT_HEADERS, json={'token': mcp_only['token']}).json()
+    mcp_v_ok = client.post('/api/mcp/tokens/verify', headers=INTERNAL_HEADERS, json={'token': mcp_only['token']}).json()
     assert mcp_v_ok['valid'] is True
     assert mcp_v_ok['allowed_apis'] == ['mcp']
     assert client.get('/v1/models', headers={'Authorization': f"Bearer {mcp_only['token']}"}).status_code == 403
@@ -247,7 +251,7 @@ def test_unified_auth_scopes_rbac_and_source_locking(env):
         'role': 'read',
         'allowed_apis': ['mcp', 'api'],
     }).json()
-    assert client.post('/api/mcp/tokens/verify', headers=AGENT_HEADERS, json={'token': dual['token']}).json()['valid'] is True
+    assert client.post('/api/mcp/tokens/verify', headers=INTERNAL_HEADERS, json={'token': dual['token']}).json()['valid'] is True
     assert client.get('/v1/models', headers={'Authorization': f"Bearer {dual['token']}"}).status_code == 200
     assert client.get('/api/v1/models', headers={'Authorization': f"Bearer {dual['token']}"}).status_code == 200
 

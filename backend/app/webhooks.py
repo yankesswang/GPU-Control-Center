@@ -30,7 +30,69 @@ def _is_disallowed_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bo
         or addr.is_reserved
         or addr.is_multicast
         or addr.is_unspecified
+        or not addr.is_global  # e.g. CGNAT 100.64.0.0/10 and other non-routable ranges
     )
+
+
+def _block_private_enabled() -> bool:
+    return os.getenv('GCC_WEBHOOK_BLOCK_PRIVATE', 'false').strip().lower() == 'true'
+
+
+def _resolve_public_addresses(hostname: str, port: int) -> list[str]:
+    """Resolve `hostname` and return its addresses, failing closed on errors or any private address."""
+    host = hostname.lower().rstrip('.')
+    if host == 'localhost' or host.endswith('.localhost'):
+        raise ValueError('Webhook URL host cannot be loopback/private')
+    try:
+        literal = ipaddress.ip_address(host)
+    except ValueError:
+        literal = None
+    if literal is not None:
+        if _is_disallowed_ip(literal):
+            raise ValueError('Webhook URL IP cannot be private, loopback, or link-local')
+        return [str(literal)]
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError('Webhook URL host could not be resolved') from exc
+    addresses: list[str] = []
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        try:
+            resolved_ip = ipaddress.ip_address(sockaddr[0])
+        except ValueError:
+            continue
+        if _is_disallowed_ip(resolved_ip):
+            raise ValueError('Webhook URL resolves to a private, loopback, or link-local IP')
+        if str(resolved_ip) not in addresses:
+            addresses.append(str(resolved_ip))
+    if not addresses:
+        raise ValueError('Webhook URL host could not be resolved')
+    return addresses
+
+
+def _pinned_request_target(url: str) -> tuple[str, dict[str, str], dict[str, str]]:
+    """Resolve once at send time and connect to that vetted IP, closing the DNS-rebinding window.
+
+    Returns (request_url, extra_headers, extensions). The Host header and TLS SNI keep the
+    original hostname so virtual hosting and certificate verification are unchanged.
+    """
+    if not _block_private_enabled():
+        return url, {}, {}
+    target = httpx.URL(url)
+    hostname = target.host
+    addresses = _resolve_public_addresses(hostname, target.port or (443 if target.scheme == 'https' else 80))
+    try:
+        ipaddress.ip_address(hostname)
+        return url, {}, {}  # Already an IP literal, validated above.
+    except ValueError:
+        pass
+    pinned = target.copy_with(host=addresses[0])
+    host_header = hostname if target.port is None else f'{hostname}:{target.port}'
+    extensions = {'sni_hostname': hostname} if target.scheme == 'https' else {}
+    return str(pinned), {'Host': host_header}, extensions
 
 
 def validate_webhook_url(url: str) -> str:
@@ -50,34 +112,8 @@ def validate_webhook_url(url: str) -> str:
     if parsed.username is not None or parsed.password is not None:
         raise ValueError('Webhook URL must not contain embedded credentials')
 
-    if os.getenv('GCC_WEBHOOK_BLOCK_PRIVATE', 'false').lower() == 'true':
-        host = parsed.hostname.lower().rstrip('.')
-        if host == 'localhost' or host.endswith('.localhost'):
-            raise ValueError('Webhook URL host cannot be loopback/private')
-        try:
-            ip = ipaddress.ip_address(host)
-        except ValueError:
-            ip = None
-        if ip is not None:
-            if _is_disallowed_ip(ip):
-                raise ValueError('Webhook URL IP cannot be private, loopback, or link-local')
-        else:
-            port = parsed.port or (443 if parsed.scheme == 'https' else 80)
-            try:
-                infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-            except OSError:
-                infos = []
-            for info in infos:
-                sockaddr = info[4]
-                if not sockaddr:
-                    continue
-                resolved_ip_str = sockaddr[0]
-                try:
-                    resolved_ip = ipaddress.ip_address(resolved_ip_str)
-                except ValueError:
-                    continue
-                if _is_disallowed_ip(resolved_ip):
-                    raise ValueError('Webhook URL resolves to a private, loopback, or link-local IP')
+    if _block_private_enabled():
+        _resolve_public_addresses(parsed.hostname, parsed.port or (443 if parsed.scheme == 'https' else 80))
 
     return cleaned
 
@@ -138,17 +174,25 @@ def deliver_webhook(
         headers['X-GCC-Signature'] = sign_webhook_payload(body_bytes, webhook_secret)
 
     owns_client = client is None
-    http_client = client or httpx.Client(timeout=_WEBHOOK_TIMEOUT_S)
+    http_client = client or httpx.Client(timeout=_WEBHOOK_TIMEOUT_S, follow_redirects=False)
     max_attempts = 1 + len(_RETRY_DELAYS_S)
 
     try:
         for attempt in range(max_attempts):
             try:
+                request_url, pin_headers, extensions = _pinned_request_target(cleaned_url)
+            except ValueError as exc:
+                # Send-time resolution no longer passes the private-address policy (e.g. DNS rebinding).
+                logger.warning('Refusing webhook delivery to %s for job %s: %s', cleaned_url, payload['job_id'], exc)
+                return False
+            try:
                 response = http_client.post(
-                    cleaned_url,
+                    request_url,
                     content=body_bytes,
-                    headers=headers,
+                    headers={**headers, **pin_headers},
                     timeout=_WEBHOOK_TIMEOUT_S,
+                    follow_redirects=False,
+                    extensions=extensions or None,
                 )
                 status_code = response.status_code
                 if 200 <= status_code < 300:

@@ -298,6 +298,31 @@ function App() {
     }
     void runAction();
   };
+  const toggleMaintenance = (node:Node) => {
+    const enabled = !node.maintenance;
+    const label = enabled ? t('停止接單', 'Pause scheduling') : t('恢復接單', 'Resume scheduling');
+    const run = async () => {
+      setBusy(true); setActionError('');
+      try {
+        await api<Node>(`/nodes/${node.id}/maintenance`, 'PATCH', {enabled});
+        await refresh();
+      } catch (e) {
+        if (e instanceof ApiError && e.webAuthRequired) return;
+        if (e instanceof ApiError && e.authRequired) {
+          setUnlockTarget({node, pendingAction: {label, run}});
+          return;
+        }
+        setActionError(e instanceof Error ? translateApiText(e.message) : t('操作失敗', 'Action failed'));
+      } finally {
+        setBusy(false);
+      }
+    };
+    if (node.auth_required && !node.auth_unlocked) {
+      setUnlockTarget({node, pendingAction: {label, run}});
+      return;
+    }
+    void run();
+  };
   const renameModel = (node:Node, model:string, alias:string) => {
     void action(`/nodes/${node.id}/model-aliases`, 'PATCH', {model, alias});
   };
@@ -455,7 +480,7 @@ function App() {
               </div>
               <button type="button" className="gcc-button gcc-btn-sm" onClick={() => openJob(activeJobs[0].id)}>{t('查看輸出', 'Inspect')}<ArrowRight size={13}/></button>
             </div>}
-            <HardwarePanel nodes={orderedHosts} onMoveHost={moveHost} orderNotice={hostOrderNotice} jobs={data.jobs} onModelAction={triggerModelAction} onRename={renameModel} onHiddenChange={updateHiddenModels} onManageModels={(tab, node) => { if (node) setModelHostId(node.id); if (tab && node) setModelTabByNode(prev => ({ ...prev, [node.id]: tab === 'comfyui' ? 'comfyui' : (node.default_runtime || 'lmstudio') })); navigate('models'); }} onUnlockHost={unlockHardwareHost} onNodeChange={updateHost} onLockHost={lockHost} onManageHostPassword={node => setPasswordTarget(node)} busy={busy} onMaintenance={node => void action(`/nodes/${node.id}/maintenance`,'PATCH',{enabled:!node.maintenance})} />
+            <HardwarePanel nodes={orderedHosts} onMoveHost={moveHost} orderNotice={hostOrderNotice} jobs={data.jobs} onModelAction={triggerModelAction} onRename={renameModel} onHiddenChange={updateHiddenModels} onManageModels={(tab, node) => { if (node) setModelHostId(node.id); if (tab && node) setModelTabByNode(prev => ({ ...prev, [node.id]: tab === 'comfyui' ? 'comfyui' : (node.default_runtime || 'lmstudio') })); navigate('models'); }} onUnlockHost={unlockHardwareHost} onNodeChange={updateHost} onLockHost={lockHost} onManageHostPassword={node => setPasswordTarget(node)} busy={busy} onMaintenance={toggleMaintenance} />
             <JobsPanel {...jobProps} compact />
           </>}
           {page==='models' && <section className="gcc-model-workspace gcc-model-library" aria-label={t('模型庫', 'Model library')}>

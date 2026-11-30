@@ -38,6 +38,13 @@ services:
       GCC_SSH_KNOWN_HOSTS: ${GCC_SSH_KNOWN_HOSTS:-}
       GCC_SSH_PRIVATE_KEY_PATH: ${GCC_SSH_PRIVATE_KEY_PATH:-/app/data/ssh/id_ed25519}
       WEB_AUTH_TTL_SECONDS: ${WEB_AUTH_TTL_SECONDS:-43200}
+      WEB_AUTH_SECRET: ${WEB_AUTH_SECRET:?Run ./scripts/start.sh or ./scripts/demo.sh first}
+      HOST_AUTH_SECRET: ${HOST_AUTH_SECRET:?Run ./scripts/start.sh or ./scripts/demo.sh first}
+      HOST_AUTH_TTL_SECONDS: ${HOST_AUTH_TTL_SECONDS:-1800}
+      INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN:?Run ./scripts/start.sh or ./scripts/demo.sh first}
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-127.0.0.0/8,::1/128,172.16.0.0/12}
+      GCC_WEBHOOK_BLOCK_PRIVATE: ${GCC_WEBHOOK_BLOCK_PRIVATE:-false}
+      GCC_MAX_ARTIFACT_BYTES: ${GCC_MAX_ARTIFACT_BYTES:-26214400}
       METRICS_API_KEY: ${METRICS_API_KEY:-}
       TARIFF_PRESET: ${TARIFF_PRESET:-}
       TARIFF_CURRENCY: ${TARIFF_CURRENCY:-}
@@ -98,7 +105,7 @@ services:
     image: ghcr.io/${GCC_IMAGE_OWNER:-yankesswang}/gpu-control-center-backend:${GCC_IMAGE_TAG:-latest}
     environment:
       API_URL: http://api:8000
-      AGENT_TOKEN: ${AGENT_TOKEN:?Run ./scripts/start.sh or ./scripts/demo.sh first}
+      INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN:?Run ./scripts/start.sh or ./scripts/demo.sh first}
       MCP_API_KEY: ${MCP_API_KEY:-}
       MCP_REQUIRE_AUTH: ${MCP_REQUIRE_AUTH:-false}
       MCP_DEFAULT_ROLE: ${MCP_DEFAULT_ROLE:-admin}

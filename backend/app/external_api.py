@@ -24,7 +24,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
-from . import main
+from . import main, web_auth
 from .artifacts import load_artifact_bytes
 from .host_auth import (
     HEADER_NAME as HOST_AUTH_HEADER,
@@ -95,7 +95,8 @@ def _default_api_role() -> str:
 
 def _auth_enforced_by_env() -> bool:
     return (
-        bool(os.getenv('EXTERNAL_API_KEY', '').strip())
+        web_auth.is_enabled()
+        or bool(os.getenv('EXTERNAL_API_KEY', '').strip())
         or bool(os.getenv('MCP_API_KEY', '').strip())
         or os.getenv('EXTERNAL_API_REQUIRE_AUTH', 'false').strip().lower() == 'true'
         or os.getenv('MCP_REQUIRE_AUTH', 'false').strip().lower() == 'true'
@@ -118,15 +119,8 @@ def _authenticate_request(authorization: str | None, x_api_key: str | None) -> A
             )
 
     with main.Session.begin() as db:
-        active_count = db.scalar(
-            select(func.count()).select_from(McpToken).where(McpToken.revoked_at.is_(None))
-        ) or 0
-
         if raw:
-            digest = hash_token(raw)
-            tok = db.scalar(
-                select(McpToken).where(McpToken.token_hash == digest).with_for_update()
-            )
+            tok = main.find_api_token(db, raw)
             if not tok or tok.revoked_at is not None:
                 raise HTTPException(
                     401,
@@ -139,8 +133,7 @@ def _authenticate_request(authorization: str | None, x_api_key: str | None) -> A
                     403,
                     'This token is not authorized for External API access',
                 )
-            tok.request_count = int(tok.request_count or 0) + 1
-            tok.last_used_at = now()
+            main.record_token_use(db, tok)
             return ApiCaller(
                 authenticated=True,
                 role=tok.role,
@@ -149,7 +142,7 @@ def _authenticate_request(authorization: str | None, x_api_key: str | None) -> A
                 token_id=tok.id,
             )
 
-        enforced = active_count > 0 or _auth_enforced_by_env()
+        enforced = _auth_enforced_by_env() or main.active_token_exists(db)
         if enforced:
             raise HTTPException(
                 401,

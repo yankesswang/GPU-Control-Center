@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from pydantic import BaseModel, Field, model_validator
-from sqlalchemy import and_, or_, func, inspect, select, text
+from sqlalchemy import and_, or_, func, inspect, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from .db import Session, engine
 from .models import (
@@ -210,6 +210,13 @@ def agent_auth(x_agent_token: str = Header(default='')):
     expected = os.getenv('AGENT_TOKEN', '')
     if not expected or not hmac.compare_digest(expected, x_agent_token):
         raise HTTPException(401, 'Invalid agent token')
+
+
+def internal_auth(x_internal_token: str = Header(default='')):
+    """Server-to-server auth for the MCP container; GPU hosts never receive this token."""
+    expected = os.getenv('INTERNAL_API_TOKEN', '').strip()
+    if not expected or not hmac.compare_digest(expected.encode('utf-8'), x_internal_token.encode('utf-8')):
+        raise HTTPException(401, 'Invalid internal token')
 
 
 class LmStudioLoadConfig(BaseModel):
@@ -901,6 +908,8 @@ def maintenance(node_id: str, body: Maintenance, request: Request):
         node = db.get(Node, node_id, with_for_update=True)
         if not node:
             raise HTTPException(404, 'Node not found')
+        if node.auth_password_hash and get_node_unlock_expiry(request, node) is None:
+            raise HTTPException(403, '請先解鎖主機，再切換接單狀態。', headers={'X-Host-Auth-Required': 'true'})
         changed = node.maintenance != body.enabled
         node.maintenance = body.enabled
         if changed:
@@ -1746,8 +1755,9 @@ def mcp_info():
         'default_port': mcp_port,
         'api_port': api_port,
         'path': '/mcp',
-        'auth_enabled': active_tokens > 0 or static_key or require_auth_env,
+        'auth_enabled': active_tokens > 0 or static_key or require_auth_env or web_auth.is_enabled(),
         'auth_enforced_by_tokens': active_tokens > 0,
+        'auth_enforced_by_web_login': web_auth.is_enabled(),
         'static_api_key_configured': static_key,
         'require_auth_env': require_auth_env,
         'default_role': os.getenv('MCP_DEFAULT_ROLE', 'admin'),
@@ -1809,24 +1819,43 @@ def delete_mcp_token(token_id: str):
         return {'ok': True, 'id': token_id}
 
 
-@app.post('/api/mcp/tokens/verify', dependencies=[Depends(agent_auth)])
+def active_token_exists(db) -> bool:
+    return bool(db.scalar(select(McpToken.id).where(McpToken.revoked_at.is_(None)).limit(1)))
+
+
+def client_auth_required(db) -> bool:
+    """Token auth is mandatory once any token exists or the console itself is password protected."""
+    return web_auth.is_enabled() or active_token_exists(db)
+
+
+def find_api_token(db, raw: str) -> McpToken | None:
+    return db.scalar(select(McpToken).where(McpToken.token_hash == hash_token(raw)))
+
+
+def record_token_use(db, tok: McpToken) -> None:
+    # Atomic increment: no SELECT ... FOR UPDATE, so concurrent requests on one token do not queue on a row lock.
+    db.execute(
+        update(McpToken)
+        .where(McpToken.id == tok.id)
+        .values(request_count=func.coalesce(McpToken.request_count, 0) + 1, last_used_at=now())
+    )
+
+
+@app.post('/api/mcp/tokens/verify', dependencies=[Depends(internal_auth)])
 def verify_mcp_token(body: McpTokenVerify):
     raw = body.token.strip()
     with Session.begin() as db:
-        active_count = db.scalar(select(func.count()).select_from(McpToken).where(McpToken.revoked_at.is_(None))) or 0
         if not raw:
-            return {'valid': False, 'auth_required': active_count > 0, 'active_tokens': active_count}
-        digest = hash_token(raw)
-        tok = db.scalar(select(McpToken).where(McpToken.token_hash == digest).with_for_update())
+            return {'valid': False, 'auth_required': client_auth_required(db)}
+        tok = find_api_token(db, raw)
         if not tok:
-            return {'valid': False, 'auth_required': active_count > 0, 'reason': 'invalid'}
+            return {'valid': False, 'auth_required': client_auth_required(db), 'reason': 'invalid'}
         if tok.revoked_at is not None:
-            return {'valid': False, 'auth_required': active_count > 0, 'reason': 'revoked'}
+            return {'valid': False, 'auth_required': client_auth_required(db), 'reason': 'revoked'}
         allowed_apis = list(tok.allowed_apis or ['mcp', 'api'])
         if 'mcp' not in allowed_apis:
             return {'valid': False, 'auth_required': True, 'reason': 'protocol_not_allowed'}
-        tok.request_count = int(tok.request_count or 0) + 1
-        tok.last_used_at = now()
+        record_token_use(db, tok)
         return {
             'valid': True,
             'auth_required': True,

@@ -11,6 +11,8 @@ import time
 
 from fastapi import HTTPException, Request, Response
 
+from .net_trust import client_ip, is_secure_request
+
 COOKIE_NAME = 'gcc_host_auth'
 HEADER_NAME = 'X-Host-Auth-Token'
 DEFAULT_TTL_SECONDS = 1800  # 30 minutes
@@ -65,7 +67,8 @@ def verify_password(password: str, stored_hash: str | None) -> bool:
 
 
 def _signing_key() -> bytes:
-    secret = os.getenv('HOST_AUTH_SECRET') or os.getenv('AGENT_TOKEN') or _EPHEMERAL_FALLBACK
+    # Independent of AGENT_TOKEN, which every GPU host holds and must not be able to forge unlocks.
+    secret = os.getenv('HOST_AUTH_SECRET', '').strip() or _EPHEMERAL_FALLBACK
     return hmac.new(b'gcc-host-auth-v1', secret.encode('utf-8'), hashlib.sha256).digest()
 
 
@@ -99,8 +102,7 @@ def _verify_payload(token: str | None) -> dict | None:
 
 
 def _is_secure_request(request: Request) -> bool:
-    proto = request.headers.get('x-forwarded-proto', '').split(',')[0].strip().lower()
-    return proto == 'https' or request.url.scheme == 'https'
+    return is_secure_request(request)
 
 
 def _read_cookie_entries(request: Request, now_ts: float | None = None) -> dict[str, tuple[int, int]]:
@@ -200,9 +202,7 @@ def get_node_unlock_expiry(request: Request | None, node) -> str | None:
 
 
 def _rate_key(request: Request, node_id: str) -> tuple[str, str]:
-    forwarded = request.headers.get('x-forwarded-for', '').split(',')[0].strip()
-    client = forwarded or (request.client.host if request.client else 'unknown')
-    return (client, node_id)
+    return (client_ip(request), node_id)
 
 
 def check_rate_limit(request: Request, node_id: str) -> None:

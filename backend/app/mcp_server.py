@@ -54,8 +54,9 @@ def _api_url() -> str:
     return os.getenv('API_URL', API_URL).rstrip('/')
 
 
-def _agent_token() -> str:
-    return os.getenv('AGENT_TOKEN', '').strip()
+def _internal_token() -> str:
+    # Server-to-server credential shared only with the central API (not with GPU host agents).
+    return os.getenv('INTERNAL_API_TOKEN', '').strip()
 
 
 def _static_api_key() -> str:
@@ -151,9 +152,9 @@ async def request(
     timeout: float = 15.0,
 ) -> Any:
     req_headers = dict(headers or {})
-    agent_token = _agent_token()
-    if agent_token and 'X-Agent-Token' not in req_headers:
-        req_headers['X-Agent-Token'] = agent_token
+    internal_token = _internal_token()
+    if internal_token and 'X-Internal-Token' not in req_headers:
+        req_headers['X-Internal-Token'] = internal_token
     async with httpx.AsyncClient(base_url=_api_url(), timeout=timeout) as client:
         try:
             response = await client.request(method, '/api' + path, json=body, params=params, headers=req_headers or None)
@@ -899,13 +900,13 @@ async def authenticate_http_token(raw_token: str) -> tuple[McpCaller | None, int
             '',
         )
 
-    agent_tok = _agent_token()
-    if agent_tok:
+    internal_tok = _internal_token()
+    if internal_tok:
         try:
             async with httpx.AsyncClient(base_url=_api_url(), timeout=5.0) as client:
                 res = await client.post(
                     '/api/mcp/tokens/verify',
-                    headers={'X-Agent-Token': agent_tok},
+                    headers={'X-Internal-Token': internal_tok},
                     json={'token': raw_token},
                 )
         except httpx.RequestError:
@@ -936,7 +937,7 @@ async def authenticate_http_token(raw_token: str) -> tuple[McpCaller | None, int
             '',
         )
 
-    # Fallback when AGENT_TOKEN is not provided (e.g., standalone local MCP without central token DB sync)
+    # Fallback when INTERNAL_API_TOKEN is not provided (e.g., standalone local MCP without central token DB sync)
     if raw_token:
         return None, 401, 'Invalid MCP API token.'
     if static_key or _require_auth_env():

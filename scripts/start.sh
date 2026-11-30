@@ -1,16 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-if [[ ! -f .env ]]; then
-  umask 077
-  cp .env.example .env
-  python3 - <<'PY'
-from pathlib import Path
-import secrets
-p = Path('.env')
-p.write_text(p.read_text().replace('replace-with-random-password', secrets.token_hex(24)).replace('replace-with-random-agent-token', secrets.token_hex(32)))
-PY
-fi
+python3 scripts/ensure_env.py
 # If the stack is already running, shut it down first via stop.sh. Recreating
 # containers in place can fail on hosts where AppArmor blocks the Docker daemon
 # from sending stop signals ("cannot stop container: permission denied").

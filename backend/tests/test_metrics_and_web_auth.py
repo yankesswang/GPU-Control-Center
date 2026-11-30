@@ -12,6 +12,9 @@ from app.db import Base, engine
 from app.models import Node, now
 
 AUTH = {'X-Agent-Token': 'integration-test-token'}
+INTERNAL = {'X-Internal-Token': 'integration-internal-token'}
+NGINX_PEER = ('172.18.0.5', 41000)  # bundled nginx container on the Docker bridge (trusted proxy)
+LAN_PEER = ('192.168.1.50', 42000)  # client reaching the API port directly (untrusted)
 
 
 @pytest.fixture
@@ -27,6 +30,12 @@ def client(monkeypatch):
     monkeypatch.setattr(main, 'engine', test_engine)
     monkeypatch.setenv('ENABLE_REMOTE_WORKERS', 'false')
     monkeypatch.setenv('AGENT_TOKEN', 'integration-test-token')
+    monkeypatch.setenv('INTERNAL_API_TOKEN', 'integration-internal-token')
+    monkeypatch.delenv('TRUSTED_PROXIES', raising=False)
+    monkeypatch.delenv('EXTERNAL_API_KEY', raising=False)
+    monkeypatch.delenv('MCP_API_KEY', raising=False)
+    monkeypatch.setenv('EXTERNAL_API_REQUIRE_AUTH', 'false')
+    monkeypatch.setenv('MCP_REQUIRE_AUTH', 'false')
     monkeypatch.setenv('ENABLE_DEMO', 'true')
     monkeypatch.delenv('METRICS_API_KEY', raising=False)
     monkeypatch.delenv('WEB_AUTH_PASSWORD', raising=False)
@@ -238,16 +247,20 @@ def test_web_auth_lifecycle_exemptions_and_agent_bypass(client, monkeypatch):
     # Exempt endpoints remain accessible
     assert client.get('/health').status_code == 200
     assert client.get('/metrics').status_code == 200
-    assert client.get('/v1/models').status_code == 200
-    assert client.get('/api/v1/models').status_code == 200
+
+    # External / OpenAI-compatible APIs never fall back to anonymous admin once the console is password protected
+    assert client.get('/v1/models').status_code == 401
+    assert client.get('/api/v1/models').status_code == 401
+    assert client.post('/api/v1/nodes/n1/model-actions', json={'model': 'ollama:x', 'action': 'load'}).status_code == 401
 
     # Agent endpoints remain unaffected by Web Auth (guarded by agent_auth)
     agent_ok = client.put('/api/agent/nodes/n1', headers=AUTH, json={'name': 'N1', 'mode': 'host'})
     assert agent_ok.status_code == 200
 
-    # Valid X-Agent-Token bypasses Web Auth on /api/* for MCP/internal automation
-    assert client.get('/api/overview', headers=AUTH).status_code == 200
-    assert client.get('/api/overview', headers={'X-Agent-Token': 'wrong-token'}).status_code == 401
+    # Only the server-to-server internal token bypasses Web Auth; the GPU-host agent token does not
+    assert client.get('/api/overview', headers=INTERNAL).status_code == 200
+    assert client.get('/api/overview', headers={'X-Internal-Token': 'wrong-token'}).status_code == 401
+    assert client.get('/api/overview', headers=AUTH).status_code == 401
 
     # Auth status reports enabled & unauthenticated
     status_before = client.get('/api/auth/status')
@@ -262,14 +275,23 @@ def test_web_auth_lifecycle_exemptions_and_agent_bypass(client, monkeypatch):
     bad_user = client.post('/api/auth/login', json={'username': 'root', 'password': 'super-secret-pass'})
     assert bad_user.status_code == 401
 
-    # Valid login with X-Forwarded-Proto: https sets Secure attribute on cookie
-    https_login = client.post(
+    # X-Forwarded-Proto: https from the trusted nginx peer sets the Secure attribute on the cookie
+    https_login = TestClient(main.app, client=NGINX_PEER).post(
         '/api/auth/login',
         json={'username': 'admin', 'password': 'super-secret-pass'},
         headers={'X-Forwarded-Proto': 'https'},
     )
     assert https_login.status_code == 200
     assert 'Secure' in https_login.headers.get('set-cookie', '')
+
+    # ...but the same header from an untrusted direct client is ignored
+    spoofed_proto = TestClient(main.app, client=LAN_PEER).post(
+        '/api/auth/login',
+        json={'username': 'admin', 'password': 'super-secret-pass'},
+        headers={'X-Forwarded-Proto': 'https'},
+    )
+    assert spoofed_proto.status_code == 200
+    assert 'Secure' not in spoofed_proto.headers.get('set-cookie', '')
 
     # Valid login over HTTP sets HttpOnly cookie and unlocks /api/overview
     login = client.post(
@@ -306,16 +328,17 @@ def test_web_auth_lifecycle_exemptions_and_agent_bypass(client, monkeypatch):
 
 def test_web_auth_rate_limiting(client, monkeypatch):
     monkeypatch.setenv('WEB_AUTH_PASSWORD', 'rate-limit-secret')
+    via_nginx = TestClient(main.app, client=NGINX_PEER)
 
     for _ in range(web_auth.RATE_LIMIT_MAX_FAILURES):
-        res = client.post(
+        res = via_nginx.post(
             '/api/auth/login',
             json={'username': 'admin', 'password': 'wrong'},
             headers={'X-Forwarded-For': '10.0.0.42'},
         )
         assert res.status_code == 401
 
-    throttled = client.post(
+    throttled = via_nginx.post(
         '/api/auth/login',
         json={'username': 'admin', 'password': 'rate-limit-secret'},
         headers={'X-Forwarded-For': '10.0.0.42'},
@@ -323,13 +346,126 @@ def test_web_auth_rate_limiting(client, monkeypatch):
     assert throttled.status_code == 429
     assert throttled.json() == {'detail': 'Too many failed login attempts. Try again later.'}
 
-    # Different IP is unaffected
-    other_ip = client.post(
+    # A different client address forwarded by the trusted proxy is unaffected
+    other_ip = via_nginx.post(
         '/api/auth/login',
         json={'username': 'admin', 'password': 'rate-limit-secret'},
         headers={'X-Forwarded-For': '10.0.0.99'},
     )
     assert other_ip.status_code == 200
+
+
+def test_web_auth_rate_limit_ignores_spoofed_forwarded_for(client, monkeypatch):
+    """A direct (untrusted) client cannot reset its bucket by rotating X-Forwarded-For."""
+    monkeypatch.setenv('WEB_AUTH_PASSWORD', 'rate-limit-secret')
+    attacker = TestClient(main.app, client=LAN_PEER)
+
+    for i in range(web_auth.RATE_LIMIT_MAX_FAILURES):
+        res = attacker.post(
+            '/api/auth/login',
+            json={'username': 'admin', 'password': 'wrong'},
+            headers={'X-Forwarded-For': f'203.0.113.{i}'},
+        )
+        assert res.status_code == 401
+
+    still_blocked = attacker.post(
+        '/api/auth/login',
+        json={'username': 'admin', 'password': 'rate-limit-secret'},
+        headers={'X-Forwarded-For': '198.51.100.77'},
+    )
+    assert still_blocked.status_code == 429
+
+    # Host operation-password rate limiting uses the same trusted-proxy resolution
+    assert host_auth._rate_key(_fake_request(LAN_PEER[0], '203.0.113.9'), 'n1') == ('192.168.1.50', 'n1')
+
+
+def _fake_request(peer: str, xff: str | None = None, proto: str | None = None):
+    from types import SimpleNamespace
+    headers = {}
+    if xff is not None:
+        headers['x-forwarded-for'] = xff
+    if proto is not None:
+        headers['x-forwarded-proto'] = proto
+    return SimpleNamespace(client=SimpleNamespace(host=peer), headers=headers, url=SimpleNamespace(scheme='http'))
+
+
+def test_client_ip_walks_only_trusted_hops(monkeypatch):
+    from app import net_trust
+    monkeypatch.delenv('TRUSTED_PROXIES', raising=False)
+    # Untrusted peer: header ignored entirely
+    assert net_trust.client_ip(_fake_request('192.168.1.50', '1.2.3.4')) == '192.168.1.50'
+    # Trusted nginx peer: single overwritten hop is the client
+    assert net_trust.client_ip(_fake_request('172.18.0.5', '192.168.1.50')) == '192.168.1.50'
+    # Appending proxies (vite xfwd): rightmost untrusted hop wins over a spoofed leftmost value
+    assert net_trust.client_ip(_fake_request('127.0.0.1', '6.6.6.6, 192.168.1.50')) == '192.168.1.50'
+    # Malformed chain falls back to the peer
+    assert net_trust.client_ip(_fake_request('127.0.0.1', 'not-an-ip')) == '127.0.0.1'
+    # No header: peer
+    assert net_trust.client_ip(_fake_request('172.18.0.5')) == '172.18.0.5'
+    # Operators can add their own proxy
+    monkeypatch.setenv('TRUSTED_PROXIES', '10.9.0.0/16')
+    assert net_trust.client_ip(_fake_request('10.9.1.1', '8.8.8.8')) == '8.8.8.8'
+    assert net_trust.client_ip(_fake_request('172.18.0.5', '8.8.8.8')) == '172.18.0.5'
+    assert net_trust.is_secure_request(_fake_request('10.9.1.1', proto='https')) is True
+    assert net_trust.is_secure_request(_fake_request('192.168.1.50', proto='https')) is False
+
+
+def test_session_and_unlock_signing_keys_are_independent_of_agent_token(client, monkeypatch):
+    """A leaked AGENT_TOKEN (present on every GPU host) must not be able to forge console sessions or unlocks."""
+    import hashlib
+    import hmac as _hmac
+    import json as _json
+    import time as _time
+    monkeypatch.setenv('WEB_AUTH_PASSWORD', 'forge-test-pass')
+    monkeypatch.setenv('WEB_AUTH_SECRET', 'web-secret-only-on-central')
+    monkeypatch.setenv('HOST_AUTH_SECRET', 'host-secret-only-on-central')
+
+    def forge(prefix: bytes, secret: str, payload: dict) -> str:
+        key = _hmac.new(prefix, secret.encode(), hashlib.sha256).digest()
+        body = web_auth._b64url_encode(_json.dumps(payload, separators=(',', ':'), sort_keys=True).encode())
+        sig = web_auth._b64url_encode(_hmac.new(key, body.encode(), hashlib.sha256).digest())
+        return f'{body}.{sig}'
+
+    # Old behaviour derived the key from AGENT_TOKEN when WEB_AUTH_SECRET was unset; it must not verify now.
+    material = b'admin:forge-test-pass'
+    agent_key = _hmac.new(b'gcc-web-auth-v1', b'integration-test-token', hashlib.sha256).digest()
+    fp = _hmac.new(agent_key, material, hashlib.sha256).hexdigest()[:16]
+    forged = forge(b'gcc-web-auth-v1', 'integration-test-token', {'u': 'admin', 'e': int(_time.time()) + 3600, 'f': fp})
+    client.cookies.set(web_auth.COOKIE_NAME, forged)
+    assert client.get('/api/overview').status_code == 401
+    client.cookies.clear()
+
+    # Without any secret configured, AGENT_TOKEN still is not used as the key.
+    monkeypatch.delenv('WEB_AUTH_SECRET', raising=False)
+    monkeypatch.delenv('HOST_AUTH_SECRET', raising=False)
+    assert web_auth._signing_key() != agent_key
+    host_agent_key = _hmac.new(b'gcc-host-auth-v1', b'integration-test-token', hashlib.sha256).digest()
+    assert host_auth._signing_key() != host_agent_key
+
+
+def test_web_auth_enforces_mcp_and_external_api_tokens(client, monkeypatch):
+    monkeypatch.setenv('WEB_AUTH_PASSWORD', 'console-pass')
+    # MCP server asks the API whether anonymous access is allowed: not when the console is protected.
+    verify = client.post('/api/mcp/tokens/verify', headers=INTERNAL, json={'token': ''})
+    assert verify.status_code == 200
+    assert verify.json()['auth_required'] is True
+    # The agent token cannot reach the internal verification endpoint.
+    assert client.post('/api/mcp/tokens/verify', headers=AUTH, json={'token': ''}).status_code == 401
+
+    # A properly scoped token still works on the External API.
+    client.post('/api/auth/login', json={'username': 'admin', 'password': 'console-pass'})
+    created = client.post('/api/mcp/tokens', json={'name': 'ci-reader', 'role': 'read'})
+    assert created.status_code == 201, created.text
+    raw = created.json()['token']
+    client.cookies.clear()
+    ok = client.get('/api/v1/models', headers={'Authorization': f'Bearer {raw}'})
+    assert ok.status_code == 200
+    info = client.get('/api/v1/info', headers={'Authorization': f'Bearer {raw}'}).json()
+    assert info['auth_enabled'] is True
+    # Request counting uses an atomic increment
+    client.post('/api/auth/login', json={'username': 'admin', 'password': 'console-pass'})
+    listed = client.get('/api/mcp/tokens').json()
+    assert listed[0]['request_count'] == 2
 
 
 def test_web_auth_scrypt_hash_and_custom_username(client, monkeypatch):
@@ -346,3 +482,19 @@ def test_web_auth_scrypt_hash_and_custom_username(client, monkeypatch):
     assert ok.status_code == 200
     assert ok.json() == {'enabled': True, 'authenticated': True, 'username': 'operator'}
     assert client.get('/api/overview').status_code == 200
+
+
+def test_maintenance_toggle_requires_host_unlock(client):
+    assert client.put('/api/agent/nodes/locked-box', headers=AUTH,
+                      json={'name': 'Locked', 'mode': 'host'}).status_code == 200
+    assert client.patch('/api/nodes/locked-box/auth/password',
+                        json={'new_password': 'host-op-pass'}).status_code == 200
+    fresh = TestClient(main.app)  # new browser without the unlock cookie
+    blocked = fresh.patch('/api/nodes/locked-box/maintenance', json={'enabled': True})
+    assert blocked.status_code == 403
+    assert blocked.headers.get('X-Host-Auth-Required') == 'true'
+    unlock = fresh.post('/api/nodes/locked-box/auth/unlock', json={'password': 'host-op-pass'})
+    assert unlock.status_code == 200
+    ok = fresh.patch('/api/nodes/locked-box/maintenance', json={'enabled': True})
+    assert ok.status_code == 200
+    assert ok.json()['maintenance'] is True
