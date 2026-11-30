@@ -249,6 +249,7 @@ def cancel(job_id: str):
 
 @router.get('/api/jobs/{job_id}/explain')
 def explain_wait(job_id: str):
+    """A snapshot of dynamic scheduling scores and constraints, not an execution time guarantee."""
     return job_service.explain_job(job_id)
 
 
