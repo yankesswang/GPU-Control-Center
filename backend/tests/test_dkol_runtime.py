@@ -51,7 +51,7 @@ def test_real_queue_respects_lora_capabilities_idempotency_and_one_host_slot(cli
 def test_missing_runner_is_explicit_and_does_not_create_an_unexecutable_job(client):
     response = submit(client)
     assert response.status_code == 503
-    assert '尚無 GCC 主機' in response.json()['detail']
+    assert response.json()['code'] == 'dkol_capability_unavailable'
     assert client.get('/api/jobs').json() == []
 
 

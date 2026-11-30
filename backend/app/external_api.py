@@ -576,7 +576,7 @@ def enqueue_dkol_image(
     with main.Session() as db:
         hosts = db.scalars(select(Node)).all()
         if not any({body.model, *required}.issubset(set(n.capabilities or [])) for n in hosts):
-            raise HTTPException(503, '尚無 GCC 主機回報所需的 Digital KOL runner、模型、LoRA 或姿勢能力。')
+            raise ApiError(503, 'dkol_capability_unavailable', 'No host reports the Digital KOL runner, model, LoRA or pose capability this request needs.')
     if body.reference_image:
         try:
             base64.b64decode(body.reference_image, validate=True)

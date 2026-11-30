@@ -178,9 +178,9 @@ async def request(
 
 async def request_bytes(path: str, timeout: float = 30.0) -> tuple[bytes, str]:
     headers: dict[str, str] = {}
-    agent_token = _agent_token()
-    if agent_token:
-        headers['X-Agent-Token'] = agent_token
+    internal_token = _internal_token()
+    if internal_token:
+        headers['X-Internal-Token'] = internal_token
     async with httpx.AsyncClient(base_url=_api_url(), timeout=timeout) as client:
         try:
             response = await client.get('/api' + path, headers=headers or None)

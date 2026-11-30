@@ -1204,7 +1204,7 @@ def create_job(body: JobInput):
         if catalog[resolved_model].get('runtime') not in ('demo', 'ollama', 'lmstudio', 'vllm', 'llamacpp'):
             raise HTTPException(422, 'Unsupported runtime for text inference')
         if catalog[resolved_model].get('model_type', 'llm') != 'llm':
-            raise HTTPException(422, '此模型不支援文字推論，僅提供載入與卸載。')
+            raise ApiError(422, 'model_not_text_capable', 'This model does not support text inference; it can only be loaded or unloaded.')
         has_messages = any(m.content.strip() for m in (body.messages or []) if m.role != 'system')
         if resolved_model != 'demo.progress' and not body.prompt.strip() and not has_messages:
             raise HTTPException(422, 'A prompt or non-empty messages are required for real inference')
@@ -1217,7 +1217,7 @@ def create_job(body: JobInput):
                 if fb_id not in catalog:
                     raise HTTPException(422, f'Unknown fallback model: {fb_id}')
                 if catalog[fb_id].get('model_type', 'llm') != 'llm':
-                    raise HTTPException(422, f'備援模型 {fb_id} 不支援文字推論。')
+                    raise ApiError(422, 'fallback_not_text_capable', f'Fallback model {fb_id} does not support text inference.')
                 cleaned_fallbacks.append(fb_id)
 
     rejection_reason: str | None = None

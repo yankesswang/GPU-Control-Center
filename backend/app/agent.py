@@ -466,9 +466,9 @@ def main():
                             execute_resource_recovery(job, report, manager=llama_manager,
                                 comfyui_url=comfyui_url, collect_metrics=host_metrics, remote=remote)
                         elif args.mode == 'host' and not remote and job['model'].startswith('dkol:'):
-                            def upload_dkol_artifact(raw_bytes, filename, mime_type):
-                                response = central.post(f"/api/agent/jobs/{job['id']}/artifacts", json={
-                                    'node_id': node_id, 'attempt_id': job['attempt_id'], 'filename': filename,
+                            def upload_dkol_artifact(raw_bytes, filename, mime_type, _job=job):
+                                response = central.post(f"/api/agent/jobs/{_job['id']}/artifacts", json={
+                                    'node_id': node_id, 'attempt_id': _job['attempt_id'], 'filename': filename,
                                     'mime_type': mime_type, 'data_base64': base64.b64encode(raw_bytes).decode('ascii')}, timeout=60)
                                 response.raise_for_status()
                                 return response.json()
