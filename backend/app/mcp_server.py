@@ -4,7 +4,8 @@ Supports:
 - Streamable HTTP (/mcp), legacy SSE (/sse), and stdio transports
 - Bearer token / X-API-Key authentication backed by central API tokens (with RBAC: read / infer / admin)
 - Configurable host/origin allowlists for LAN, VPN, or reverse-proxy exposure
-- 15 agent-ready tools (sync + async inference, job lifecycle, node/model discovery, energy analytics, model/host control)
+- 23 agent-ready tools (sync + async + multi-turn inference, image generation, job lifecycle, node/model discovery,
+  energy & hardware analytics, model/host control)
 - MCP resources (gpu://overview, gpu://nodes, gpu://models) and prompt templates
 """
 import argparse
@@ -21,7 +22,7 @@ from urllib.parse import quote
 from uuid import UUID
 
 import httpx
-from mcp.server.fastmcp import Context, FastMCP
+from mcp.server.fastmcp import Context, FastMCP, Image
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import Field
 from starlette.requests import Request
@@ -117,10 +118,12 @@ def require_role(required: Literal['read', 'infer', 'admin']) -> McpCaller:
 
 def resolve_source(requested: str) -> str:
     caller = current_caller()
-    cleaned = (requested or '').strip()
-    if caller.source_tag and cleaned in ('', 'mcp'):
+    # A token bound to a source_tag always schedules under that tag (same rule as the REST API),
+    # so callers cannot borrow another service's fair-share budget by passing `source`.
+    if caller.source_tag:
         return caller.source_tag
-    return cleaned or 'mcp'
+    cleaned = (requested or '').strip()
+    return cleaned[:80] or 'mcp'
 
 
 mcp = FastMCP(
@@ -133,7 +136,8 @@ mcp = FastMCP(
     instructions=(
         'Manage centrally scheduled local/LAN GPU workloads across Ollama, LM Studio, and ComfyUI hosts. '
         'Use list_models or list_nodes to discover online hosts, GPU VRAM, and exact model IDs. '
-        'For single-turn text generation, prefer run_inference (submits, waits, and returns generated text directly). '
+        'For single-turn text generation, prefer run_inference (submits, waits, and returns generated text directly); '
+        'for multi-turn conversations use chat; for ComfyUI images use generate_image then get_artifact. '
         'For async/batch execution, use submit_job followed by wait_for_job, get_job, or explain_wait. '
         'Demo metrics/execution exist only when explicitly enabled and are marked simulated. '
         'Never infer that an offline worker has stopped running; unknown jobs retain their host slot until confirmed. '
@@ -169,6 +173,28 @@ async def request(
                 pass
             raise ValueError(f'Central API returned HTTP {response.status_code}: {detail}')
         return response.json()
+
+
+async def request_bytes(path: str, timeout: float = 30.0) -> tuple[bytes, str]:
+    headers: dict[str, str] = {}
+    agent_token = _agent_token()
+    if agent_token:
+        headers['X-Agent-Token'] = agent_token
+    async with httpx.AsyncClient(base_url=_api_url(), timeout=timeout) as client:
+        try:
+            response = await client.get('/api' + path, headers=headers or None)
+        except httpx.RequestError as exc:
+            raise ValueError('Central API is unavailable.') from exc
+        if response.is_error:
+            raise ValueError(f'Central API returned HTTP {response.status_code}: {response.text[:300]}')
+        return response.content, response.headers.get('content-type', 'application/octet-stream').split(';')[0].strip()
+
+
+def safe_uuid(value: str, label: str) -> str:
+    try:
+        return str(UUID(value))
+    except ValueError as exc:
+        raise ValueError(f'{label} must be a UUID') from exc
 
 
 def safe_id(value: str) -> str:
@@ -399,7 +425,7 @@ async def list_nodes(
 
 @mcp.tool(annotations={'readOnlyHint': True})
 async def list_models(
-    runtime: Literal['all', 'ollama', 'lmstudio', 'comfyui', 'demo'] = 'all',
+    runtime: Literal['all', 'ollama', 'lmstudio', 'comfyui', 'vllm', 'llamacpp', 'demo'] = 'all',
     only_available: bool = True,
     only_llm: bool = False,
     include_hidden: bool = False,
@@ -721,6 +747,269 @@ async def retry_job(job_id: str) -> dict[str, Any]:
     """Retry a confirmed failed or cancelled inference job, creating a new queued job with the original prompt and parameters."""
     require_role('infer')
     return await request('/jobs/' + safe_id(job_id) + '/retry', 'POST')
+
+
+@mcp.tool()
+async def chat(
+    messages: Annotated[list[dict[str, str]], Field(min_length=1, max_length=200)],
+    model: Annotated[str, Field(max_length=100)] = '',
+    max_tokens: Annotated[int, Field(ge=1, le=32768)] = 512,
+    system_prompt: Annotated[str, Field(max_length=16000)] | None = None,
+    temperature: Annotated[float, Field(ge=0.0, le=2.0)] | None = None,
+    top_p: Annotated[float, Field(ge=0.0, le=1.0)] | None = None,
+    seed: Annotated[int, Field(ge=0, le=2147483647)] | None = None,
+    stop: str | list[str] | None = None,
+    num_ctx: Annotated[int, Field(ge=256, le=262144)] | None = None,
+    reasoning_effort: Literal['off', 'on', 'low', 'medium', 'high'] | None = None,
+    think: bool | None = None,
+    session_id: Annotated[str, Field(max_length=128)] | None = None,
+    name: Annotated[str, Field(min_length=1, max_length=120)] = 'Agent chat',
+    priority: Annotated[int, Field(ge=0, le=10)] = 0,
+    timeout_seconds: Annotated[int, Field(ge=5, le=600)] = 120,
+    source: Annotated[str, Field(min_length=1, max_length=80)] = 'mcp',
+    sla_class: Literal['realtime', 'interactive', 'standard', 'batch', 'background'] | None = None,
+    deadline_seconds: Annotated[int, Field(ge=5, le=86400)] | None = None,
+    preferred_node_id: Annotated[str, Field(max_length=100)] | None = None,
+    fallback_models: list[str] | None = None,
+    allow_defer: bool | None = None,
+    ctx: Context | None = None,
+) -> dict[str, Any]:
+    """Multi-turn chat through the central GPU scheduler: send the full conversation and wait for the assistant reply.
+
+    `messages` is a list of {"role": "system"|"user"|"assistant", "content": "..."} in order; the last turn is usually "user".
+    Append the returned `text` as an assistant turn to continue the conversation. Reuse the same `session_id`
+    across turns so the scheduler can prefer the host that already holds this conversation's KV cache.
+    If `model` is omitted, an available LLM is picked automatically.
+    """
+    require_role('infer')
+    cleaned: list[dict[str, str]] = []
+    for i, msg in enumerate(messages):
+        role = str(msg.get('role') or 'user').strip().lower()
+        if role not in ('system', 'user', 'assistant'):
+            raise ValueError(f"messages[{i}].role must be system, user or assistant (got '{role}')")
+        content = msg.get('content')
+        if not isinstance(content, str):
+            raise ValueError(f'messages[{i}].content must be a string')
+        cleaned.append({'role': role, 'content': content})
+    if not any(m['content'].strip() for m in cleaned if m['role'] != 'system'):
+        raise ValueError('messages must contain at least one non-empty user or assistant turn')
+    chosen_model = model.strip() or await _pick_default_model()
+    payload: dict[str, Any] = {
+        'name': name,
+        'source': resolve_source(source),
+        'model': chosen_model,
+        'messages': cleaned,
+        'max_tokens': max_tokens,
+        'priority': priority,
+    }
+    for key, value in (
+        ('system_prompt', system_prompt),
+        ('temperature', temperature),
+        ('top_p', top_p),
+        ('seed', seed),
+        ('stop', stop),
+        ('num_ctx', num_ctx),
+        ('reasoning_effort', reasoning_effort),
+        ('think', think),
+        ('sla_class', sla_class),
+        ('deadline_seconds', deadline_seconds),
+        ('allow_defer', allow_defer),
+    ):
+        if value is not None:
+            payload[key] = value
+    if session_id and session_id.strip():
+        payload['session_id'] = session_id.strip()
+    if preferred_node_id:
+        payload['preferred_node_id'] = preferred_node_id.strip()
+    if fallback_models:
+        payload['fallback_models'] = fallback_models
+    job = await request('/jobs', 'POST', payload)
+    return await _poll_job_until_done(job['id'], timeout_seconds=timeout_seconds, poll_interval_seconds=0.4, ctx=ctx)
+
+
+IMAGE_MODEL_TYPES = ('checkpoint', 'diffusion', 'diffusion_gguf')
+
+
+async def _pick_image_model() -> str:
+    models = await request('/models')
+    candidates = sorted(
+        m['id'] for m in models
+        if m.get('runtime') == 'comfyui'
+        and m.get('model_type') in IMAGE_MODEL_TYPES
+        and m.get('available')
+        and not m.get('hidden')
+    )
+    return candidates[0] if candidates else 'comfyui:auto'
+
+
+@mcp.tool()
+async def generate_image(
+    prompt: Annotated[str, Field(min_length=1, max_length=16000)],
+    model: Annotated[str, Field(max_length=100)] = '',
+    negative_prompt: Annotated[str, Field(max_length=16000)] | None = None,
+    width: Annotated[int, Field(ge=256, le=2048)] = 1024,
+    height: Annotated[int, Field(ge=256, le=2048)] = 1024,
+    steps: Annotated[int, Field(ge=1, le=100)] = 20,
+    cfg: Annotated[float, Field(ge=1.0, le=20.0)] = 7.0,
+    seed: Annotated[int, Field(ge=0, le=2147483647)] | None = None,
+    sampler_name: Annotated[str, Field(max_length=64)] | None = None,
+    scheduler: Annotated[str, Field(max_length=64)] | None = None,
+    batch_size: Annotated[int, Field(ge=1, le=4)] = 1,
+    lora_name: Annotated[str, Field(max_length=200)] | None = None,
+    lora_strength: Annotated[float, Field(ge=-2.0, le=3.0)] | None = None,
+    name: Annotated[str, Field(min_length=1, max_length=120)] = 'Agent image',
+    priority: Annotated[int, Field(ge=0, le=10)] = 0,
+    timeout_seconds: Annotated[int, Field(ge=10, le=600)] = 300,
+    source: Annotated[str, Field(min_length=1, max_length=80)] = 'mcp',
+    sla_class: Literal['realtime', 'interactive', 'standard', 'batch', 'background'] | None = None,
+    preferred_node_id: Annotated[str, Field(max_length=100)] | None = None,
+    ctx: Context | None = None,
+) -> dict[str, Any]:
+    """Generate images with ComfyUI through the central GPU scheduler and wait for completion.
+
+    If `model` is omitted, the first available ComfyUI checkpoint/diffusion model is used (see list_models(runtime="comfyui")).
+    Returns image metadata including `artifact_id`; call get_artifact(artifact_id) to view the image itself.
+    """
+    require_role('infer')
+    chosen_model = model.strip() or await _pick_image_model()
+    if not chosen_model.startswith('comfyui:'):
+        chosen_model = 'comfyui:' + chosen_model
+    payload: dict[str, Any] = {
+        'name': name,
+        'source': resolve_source(source),
+        'model': chosen_model,
+        'task_type': 'image_generate',
+        'prompt': prompt,
+        'width': width,
+        'height': height,
+        'steps': steps,
+        'cfg': cfg,
+        'batch_size': batch_size,
+        'priority': priority,
+    }
+    for key, value in (
+        ('negative_prompt', negative_prompt),
+        ('seed', seed),
+        ('sampler_name', sampler_name),
+        ('scheduler', scheduler),
+        ('sla_class', sla_class),
+    ):
+        if value is not None:
+            payload[key] = value
+    if lora_name and lora_name.strip():
+        payload['lora_name'] = lora_name.strip()
+        if lora_strength is not None:
+            payload['lora_strength_model'] = lora_strength
+            payload['lora_strength_clip'] = lora_strength
+    if preferred_node_id:
+        payload['preferred_node_id'] = preferred_node_id.strip()
+    job = await request('/jobs', 'POST', payload)
+    outcome = await _poll_job_until_done(job['id'], timeout_seconds=timeout_seconds, poll_interval_seconds=1.0, ctx=ctx)
+    result = outcome.get('result') if isinstance(outcome.get('result'), dict) else {}
+    images = [img for img in (result.get('images') or []) if isinstance(img, dict)]
+    return {
+        'job_id': outcome['job_id'],
+        'status': outcome['status'],
+        'completed': outcome['completed'],
+        'timed_out': outcome['timed_out'],
+        'model': result.get('model') or outcome.get('model'),
+        'node_id': outcome.get('node_id'),
+        'source': outcome.get('source'),
+        'images': images,
+        'seed': result.get('seed'),
+        'error': outcome.get('error'),
+        'explanation': outcome.get('explanation'),
+    }
+
+
+MAX_ARTIFACT_INLINE_BYTES = 8 * 1024 * 1024
+
+
+@mcp.tool(annotations={'readOnlyHint': True}, structured_output=False)
+async def get_artifact(artifact_id: str) -> list[Any]:
+    """Fetch a generated artifact (e.g. a ComfyUI image from generate_image or get_job) and return it as MCP image content plus metadata."""
+    require_role('read')
+    safe = safe_uuid(artifact_id, 'artifact_id')
+    raw, mime_type = await request_bytes('/artifacts/' + safe)
+    meta = {
+        'artifact_id': safe,
+        'mime_type': mime_type,
+        'size_bytes': len(raw),
+        'url': f'/api/artifacts/{safe}',
+    }
+    if not mime_type.startswith('image/'):
+        return [json.dumps({**meta, 'note': 'Not an image; download it from the url instead.'}, ensure_ascii=False)]
+    if len(raw) > MAX_ARTIFACT_INLINE_BYTES:
+        return [json.dumps({**meta, 'note': 'Image too large to inline; download it from the url instead.'}, ensure_ascii=False)]
+    return [json.dumps(meta, ensure_ascii=False), Image(data=raw, format=mime_type.split('/', 1)[1])]
+
+
+@mcp.tool(annotations={'readOnlyHint': True})
+async def get_hardware_events(
+    severity: Literal['all', 'info', 'warning', 'critical'] = 'all',
+    node_id: Annotated[str, Field(max_length=100)] = '',
+    only_unacknowledged: bool = False,
+    limit: Annotated[int, Field(ge=1, le=500)] = 50,
+    include_simulated: bool = False,
+) -> dict[str, Any]:
+    """List recent hardware alerts (GPU over-temperature, VRAM pressure, host offline, etc.), newest first."""
+    require_role('read')
+    params: dict[str, Any] = {'limit': limit, 'include_simulated': str(include_simulated).lower()}
+    if only_unacknowledged:
+        params['only_unacknowledged'] = 'true'
+    if severity != 'all':
+        params['severity'] = severity
+    if node_id.strip():
+        params['node_id'] = node_id.strip()
+    rows = await request('/hardware/events', params=params)
+    if only_unacknowledged:
+        rows = [r for r in rows if not r.get('acknowledged')]
+    unacked = sum(1 for r in rows if not r.get('acknowledged'))
+    return {'count': len(rows), 'unacknowledged': unacked, 'events': rows}
+
+
+@mcp.tool(annotations={'readOnlyHint': True})
+async def get_hardware_analytics(
+    range: Literal['1h', '6h', '24h', '7d', '30d', '90d', 'all'] = '24h',
+    node_id: Annotated[str, Field(max_length=100)] = '',
+    gpu_index: Annotated[int, Field(ge=0, le=32)] | None = None,
+    include_timeseries: bool = False,
+    include_simulated: bool = False,
+) -> dict[str, Any]:
+    """Summarize GPU temperature/utilization/VRAM history: fleet health score, per-GPU and per-host profiles, thermal curve and insights.
+
+    Raw time series are omitted unless `include_timeseries=True` (they can be large).
+    """
+    require_role('read')
+    params: dict[str, Any] = {'range': range, 'include_simulated': str(include_simulated).lower()}
+    if node_id.strip():
+        params['node_id'] = node_id.strip()
+    if gpu_index is not None:
+        params['gpu_index'] = gpu_index
+    data = await request('/hardware/analytics', params=params)
+    if not include_timeseries:
+        data.pop('timeseries', None)
+        data.pop('thermal_curve', None)
+    return data
+
+
+@mcp.tool()
+async def acknowledge_hardware_events(
+    event_ids: list[str] | None = None,
+    all_unacknowledged: bool = False,
+    node_id: Annotated[str, Field(max_length=100)] = '',
+) -> dict[str, Any]:
+    """Acknowledge hardware alerts by id, or all unacknowledged alerts (optionally for one host). Requires 'admin' role."""
+    require_role('admin')
+    if event_ids:
+        acked = []
+        for eid in event_ids:
+            acked.append(await request('/hardware/events/' + safe_uuid(eid, 'event_id') + '/ack', 'PATCH', {'acknowledged': True}))
+        return {'ok': True, 'acknowledged_count': len(acked), 'events': acked}
+    if not all_unacknowledged:
+        raise ValueError('Pass event_ids, or set all_unacknowledged=True to acknowledge every open alert.')
+    params = {'node_id': node_id.strip()} if node_id.strip() else None
+    return await request('/hardware/events/ack-all', 'POST', params=params)
 
 
 # ---------------------------------------------------------------------------

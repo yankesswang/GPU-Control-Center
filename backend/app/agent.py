@@ -10,6 +10,7 @@ import json
 import os
 import signal
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -44,6 +45,7 @@ from .services import (
 from .vram_handoff import maybe_handoff_vram
 from .model_storage import inventory as storage_inventory, delete_file, require_idle
 from .resource_recovery import execute_resource_recovery, is_local_runtime_url
+from . import dkol_runtime
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
 log = logging.getLogger('agent')
@@ -68,6 +70,10 @@ def _format_agent_error(exc: Exception) -> str:
                         detail = str(body.get('detail') or body.get('message') or '').strip()
             except ValueError:
                 detail = (exc.response.text or '').strip().splitlines()[0] if (exc.response.text or '').strip() else ''
+            except httpx.StreamError:
+                # Streaming responses closed before their body was read: report the status code only.
+                # Never let error formatting crash the agent loop and strand the job as `unknown`.
+                detail = ''
         if detail:
             low = detail.lower()
             if any(k in low for k in ('out of memory', 'unable to allocate', 'insufficient memory', 'not enough memory')):
@@ -250,6 +256,7 @@ def main():
                         'loaded_models': None,
                     }
             storage_cache, storage_sampled = {}, 0.0
+            dkol_cache, dkol_sampled = {'models': [], 'capabilities': []}, 0.0
             while not stop.is_set():
                 heartbeat_now.clear()
                 with heartbeat_epoch_lock:
@@ -316,6 +323,15 @@ def main():
                                 ):
                                     capabilities.append(m['id'])
                     if args.mode == 'host' and not remote:
+                        if time.monotonic() - dkol_sampled > 60:
+                            try:
+                                dkol_cache = dkol_runtime.inventory()
+                            except (OSError, ValueError, subprocess.SubprocessError):
+                                dkol_cache = {'models': [], 'capabilities': []}
+                            dkol_sampled = time.monotonic()
+                        catalog.extend(dkol_cache['models'])
+                        capabilities.extend(dkol_cache['capabilities'])
+                        metrics['dkol'] = {'status': 'online' if dkol_cache['models'] else 'offline', 'models': len(dkol_cache['models'])}
                         comfy_metrics = metrics.get('comfyui') or {}
                         metrics['resource_recovery'] = {
                             'supported': True,
@@ -447,6 +463,14 @@ def main():
                         elif args.mode == 'host' and job.get('parameters', {}).get('resource_recovery'):
                             execute_resource_recovery(job, report, manager=llama_manager,
                                 comfyui_url=comfyui_url, collect_metrics=host_metrics, remote=remote)
+                        elif args.mode == 'host' and not remote and job['model'].startswith('dkol:'):
+                            def upload_dkol_artifact(raw_bytes, filename, mime_type):
+                                response = central.post(f"/api/agent/jobs/{job['id']}/artifacts", json={
+                                    'node_id': node_id, 'attempt_id': job['attempt_id'], 'filename': filename,
+                                    'mime_type': mime_type, 'data_base64': base64.b64encode(raw_bytes).decode('ascii')}, timeout=60)
+                                response.raise_for_status()
+                                return response.json()
+                            dkol_runtime.execute(job, report, upload_dkol_artifact, stop=stop)
                         elif args.mode == 'host' and job['model'].startswith('ollama:'):
                             with httpx.Client(base_url=ollama_url, timeout=httpx.Timeout(30, connect=5), trust_env=not remote) as runtime:
                                 if job.get('parameters', {}).get('model_action'):
@@ -523,7 +547,7 @@ def main():
                         pulse_stop.set()
                         pulse_thread.join(timeout=15)
                         report(status='unknown', message=str(exc))
-                    except (httpx.HTTPStatusError, RuntimeError, KeyError) as exc:
+                    except (httpx.HTTPStatusError, RuntimeError, KeyError, ValueError, OSError, subprocess.SubprocessError) as exc:
                         report(status='failed', message=_format_agent_error(exc))
                     finally:
                         pulse_stop.set()

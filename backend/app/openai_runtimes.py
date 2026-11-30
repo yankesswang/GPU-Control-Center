@@ -12,7 +12,7 @@ from typing import Any, Callable
 
 import httpx
 
-from .runtimes import ExecutionUncertain
+from .runtimes import ExecutionUncertain, apply_openai_reasoning_controls
 
 
 def _positive_int(val: Any) -> int | None:
@@ -322,9 +322,7 @@ def generate_openai_compat(
     response_format = params.get('response_format')
     if isinstance(response_format, dict) and response_format:
         payload['response_format'] = response_format
-    reasoning_effort = params.get('reasoning_effort')
-    if isinstance(reasoning_effort, str) and reasoning_effort.strip():
-        payload['reasoning_effort'] = reasoning_effort.strip()
+    apply_openai_reasoning_controls(payload, params)
 
     raw_timeout = params.get('timeout_seconds', 180)
     if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool) and raw_timeout > 0:
@@ -362,6 +360,8 @@ def generate_openai_compat(
         ) as response:
             if response.status_code in (400, 422) and 'stream_options' in req_payload:
                 return False
+            if response.is_error:
+                response.read()  # buffer the error body so the agent can report its detail
             response.raise_for_status()
             content_type = (response.headers.get('content-type') or '').lower()
             if 'application/json' in content_type and 'text/event-stream' not in content_type:

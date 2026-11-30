@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import tempfile
 import threading
@@ -31,6 +32,17 @@ _QUANT_SUFFIX_RE = re.compile(
 )
 _SHARD_RE = re.compile(r'-(\d{5})-of-(\d{5})$', re.IGNORECASE)
 _EMBED_HINTS = ('embed', 'bge-m3', 'minilm', 'e5-small', 'e5-base', 'e5-large')
+_RERANK_RE = re.compile(r're[-_. ]?rank|cross[-_. ]?encoder', re.IGNORECASE)
+_AUDIO_RE = re.compile(r'(?:^|[/_.\s-])(?:tts|stt|asr|whisper)(?:[/_.\s-]|$)', re.IGNORECASE)
+_AUDIO_ARCH_HINTS = ('tts', 'stt', 'asr', 'whisper', 'audio', 'wav', 'snac', 'encodec', 'codec')
+# llama.cpp `<arch>.pooling_type`: 0 none, 1 mean, 2 cls, 3 last, 4 rank.
+_EMBED_POOLING = {1, 2, 3}
+_RANK_POOLING = 4
+_GGUF_SCALAR_SIZES = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+_GGUF_SCALAR_FMT = {0: 'B', 1: 'b', 2: 'H', 3: 'h', 4: 'I', 5: 'i', 6: 'f', 7: '?', 10: 'Q', 11: 'q', 12: 'd'}
+_GGUF_MAX_STR = 1 << 20
+_GGUF_MAX_KV = 100_000
+_gguf_header_cache: dict[tuple[str, int, int], dict[str, Any]] = {}
 _COMFY_MODEL_EXTS = {'.safetensors', '.gguf', '.ckpt', '.pt', '.pth', '.bin', '.onnx', '.sft'}
 _COMFY_SKIP_DIRS = {'custom_nodes', 'configs', 'datasets', '__pycache__'}
 _VERSION_RE = re.compile(r'(\d+)\.(\d+)\.(\d+)')
@@ -82,13 +94,110 @@ def resolve_lmstudio_model_dirs() -> tuple[list[Path], str]:
     return existing, display
 
 
+def read_gguf_header(path: Path) -> dict[str, Any]:
+    """Read the small classification-relevant subset of a GGUF header.
+
+    Returns {'architecture', 'pooling_type', 'causal'} (values may be None). Parsing stops at the
+    tokenizer section, so huge vocab arrays are never scanned. Results are cached by (path, size, mtime).
+    Any malformed or unreadable file yields an empty dict instead of raising.
+    """
+    try:
+        st = path.stat()
+    except OSError:
+        return {}
+    cache_key = (str(path), st.st_size, int(st.st_mtime_ns))
+    cached = _gguf_header_cache.get(cache_key)
+    if cached is not None:
+        return cached
+    info: dict[str, Any] = {'architecture': None, 'pooling_type': None, 'causal': None}
+
+    def read_exact(f, n: int) -> bytes:
+        data = f.read(n)
+        if len(data) != n:
+            raise EOFError
+        return data
+
+    def read_str(f) -> str:
+        (n,) = struct.unpack('<Q', read_exact(f, 8))
+        if n > _GGUF_MAX_STR:
+            raise ValueError('GGUF string too long')
+        return read_exact(f, n).decode('utf-8', 'replace')
+
+    def skip_value(f, vtype: int, depth: int = 0) -> None:
+        if depth > 4:
+            raise ValueError('GGUF array nesting too deep')
+        if vtype == 8:
+            (n,) = struct.unpack('<Q', read_exact(f, 8))
+            if n > _GGUF_MAX_STR:
+                raise ValueError('GGUF string too long')
+            f.seek(n, 1)
+        elif vtype == 9:
+            (etype,) = struct.unpack('<I', read_exact(f, 4))
+            (count,) = struct.unpack('<Q', read_exact(f, 8))
+            if etype in _GGUF_SCALAR_SIZES:
+                f.seek(_GGUF_SCALAR_SIZES[etype] * count, 1)
+            else:
+                if count > _GGUF_MAX_KV:
+                    raise ValueError('GGUF array too large')
+                for _ in range(count):
+                    skip_value(f, etype, depth + 1)
+        elif vtype in _GGUF_SCALAR_SIZES:
+            f.seek(_GGUF_SCALAR_SIZES[vtype], 1)
+        else:
+            raise ValueError(f'Unknown GGUF value type {vtype}')
+
+    try:
+        with open(path, 'rb') as f:
+            if read_exact(f, 4) != b'GGUF':
+                raise ValueError('not a GGUF file')
+            read_exact(f, 4)  # version
+            _n_tensors, n_kv = struct.unpack('<QQ', read_exact(f, 16))
+            for _ in range(min(n_kv, _GGUF_MAX_KV)):
+                key = read_str(f)
+                (vtype,) = struct.unpack('<I', read_exact(f, 4))
+                if key.startswith('tokenizer.'):
+                    break
+                wanted = key == 'general.architecture' or key.endswith('.pooling_type') or key.endswith('.attention.causal')
+                if wanted and vtype == 8:
+                    val: Any = read_str(f)
+                elif wanted and vtype in _GGUF_SCALAR_FMT:
+                    (val,) = struct.unpack('<' + _GGUF_SCALAR_FMT[vtype], read_exact(f, _GGUF_SCALAR_SIZES[vtype]))
+                else:
+                    skip_value(f, vtype)
+                    continue
+                if key == 'general.architecture':
+                    info['architecture'] = str(val).lower()
+                elif key.endswith('.pooling_type'):
+                    info['pooling_type'] = int(val)
+                else:
+                    info['causal'] = bool(val)
+    except (OSError, EOFError, ValueError, struct.error):
+        info = {}
+    _gguf_header_cache[cache_key] = info
+    return info
+
+
+def classify_gguf_model(path: Path, header: dict[str, Any] | None = None) -> str:
+    """Classify a GGUF file as llm / embedding / reranker / audio using header metadata, then name hints."""
+    header = read_gguf_header(path) if header is None else header
+    arch = str(header.get('architecture') or '')
+    pooling = header.get('pooling_type')
+    hint_text = f'{path.name} {path.parent.name}'.lower()
+    if any(h in arch for h in _AUDIO_ARCH_HINTS) or _AUDIO_RE.search(hint_text):
+        return 'audio'
+    if pooling == _RANK_POOLING or _RERANK_RE.search(hint_text):
+        return 'reranker'
+    if pooling in _EMBED_POOLING or header.get('causal') is False or any(h in hint_text for h in _EMBED_HINTS):
+        return 'embedding'
+    return 'llm'
+
+
 def _derive_gguf_metadata(path: Path) -> tuple[str, str, str]:
     """Return (model_key, display_name, model_type) from a GGUF file path."""
     stem = path.stem
     stem = _SHARD_RE.sub('', stem)
     cleaned = _QUANT_SUFFIX_RE.sub('', stem).strip(' -._') or stem
-    hint_text = f'{path.name} {path.parent.name}'.lower()
-    model_type = 'embedding' if any(h in hint_text for h in _EMBED_HINTS) else 'llm'
+    model_type = classify_gguf_model(path)
     key = cleaned.lower().replace(' ', '-')
     if model_type == 'embedding' and not key.startswith('text-embedding-'):
         key = 'text-embedding-' + key
@@ -600,6 +709,8 @@ class LocalLlamaManager:
             cmd.extend(['--seed', str(effective_cfg['seed'])])
         if model_type == 'embedding':
             cmd.append('--embeddings')
+        elif model_type == 'reranker':
+            cmd.append('--reranking')
         if effective_cfg['gpu_offload_ratio'] > 0.0:
             if normalized_gpus is not None and len(normalized_gpus) == 1:
                 cmd.extend(['--split-mode', 'none', '--main-gpu', '0'])

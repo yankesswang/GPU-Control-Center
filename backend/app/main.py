@@ -224,6 +224,11 @@ class LmStudioLoadConfig(BaseModel):
     seed: int | None = Field(default=None, ge=0, le=2147483647)
 
 
+class JobChatMessage(BaseModel):
+    role: Literal['system', 'user', 'assistant'] = 'user'
+    content: str = Field(default='', max_length=32000)
+
+
 class JobInput(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     source: str = Field(default='console', min_length=1, max_length=80)
@@ -232,6 +237,8 @@ class JobInput(BaseModel):
     steps: int = Field(default=20, ge=1, le=150)
     prompt: str = Field(default='', max_length=32000)
     system_prompt: str | None = Field(default=None, max_length=16000)
+    # Optional multi-turn conversation for text jobs; when set, runtimes use it instead of `prompt`.
+    messages: list[JobChatMessage] | None = Field(default=None, max_length=200)
     max_tokens: int = Field(default=256, ge=1, le=32768)
     temperature: float | None = Field(default=None, ge=0.0, le=2.0)
     top_p: float | None = Field(default=None, ge=0.0, le=1.0)
@@ -358,7 +365,7 @@ class SchedulerSimulateInput(BaseModel):
 class ModelSpec(BaseModel):
     id: str = Field(min_length=1, max_length=100)
     name: str = Field(min_length=1, max_length=100)
-    runtime: Literal['ollama', 'lmstudio', 'comfyui', 'vllm', 'llamacpp']
+    runtime: Literal['ollama', 'lmstudio', 'comfyui', 'vllm', 'llamacpp', 'dkol']
     model_type: str = Field(default='llm', max_length=30)
     runtime_model: str = Field(min_length=1, max_length=90)
     capability: str = Field(min_length=1, max_length=100)
@@ -370,7 +377,7 @@ class ModelSpec(BaseModel):
 class Heartbeat(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     mode: Literal['demo', 'host']
-    capabilities: list[str] = Field(default_factory=list, max_length=200)
+    capabilities: list[str] = Field(default_factory=list, max_length=1024)
     model_catalog: list[ModelSpec] = Field(default_factory=list, max_length=200)
     metrics: dict = Field(default_factory=dict)
 
@@ -1269,8 +1276,9 @@ def create_job(body: JobInput):
             raise HTTPException(422, 'Unsupported runtime for text inference')
         if catalog[resolved_model].get('model_type', 'llm') != 'llm':
             raise HTTPException(422, '此模型不支援文字推論，僅提供載入與卸載。')
-        if resolved_model != 'demo.progress' and not body.prompt.strip():
-            raise HTTPException(422, 'A prompt is required for real inference')
+        has_messages = any(m.content.strip() for m in (body.messages or []) if m.role != 'system')
+        if resolved_model != 'demo.progress' and not body.prompt.strip() and not has_messages:
+            raise HTTPException(422, 'A prompt or non-empty messages are required for real inference')
         cleaned_fallbacks = []
         if body.fallback_models:
             for fb in body.fallback_models:
@@ -1355,6 +1363,13 @@ def create_job(body: JobInput):
                         params['input_image'] = body.input_image.strip()
             else:
                 params = {'prompt': body.prompt, 'max_tokens': body.max_tokens}
+                if body.messages:
+                    messages = [m.model_dump() for m in body.messages]
+                    params['messages'] = messages
+                    if not body.prompt.strip():
+                        # Keep a readable preview (last user turn) for queue views and cache routing.
+                        last_user = next((m['content'] for m in reversed(messages) if m['role'] == 'user'), '')
+                        params['prompt'] = last_user or messages[-1]['content']
                 if body.system_prompt is not None:
                     params['system_prompt'] = body.system_prompt
                 if body.temperature is not None:
@@ -1634,6 +1649,7 @@ def list_hardware_events(
     limit: int = 100,
     node_id: str | None = None,
     severity: Literal['info', 'warning', 'critical'] | None = None,
+    only_unacknowledged: bool = False,
     include_simulated: bool = False,
 ):
     with Session() as db:
@@ -1642,6 +1658,8 @@ def list_hardware_events(
             stmt = stmt.where(HardwareEvent.node_id == node_id)
         if severity:
             stmt = stmt.where(HardwareEvent.severity == severity)
+        if only_unacknowledged:
+            stmt = stmt.where(HardwareEvent.acknowledged.is_(False))
         if not include_simulated:
             stmt = stmt.where(HardwareEvent.simulated.is_(False))
         return [encode(e) for e in db.scalars(stmt).all()]

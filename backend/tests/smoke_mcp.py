@@ -26,6 +26,12 @@ EXPECTED_TOOLS = {
     'manage_model',
     'set_default_runtime',
     'set_node_maintenance',
+    'chat',
+    'generate_image',
+    'get_artifact',
+    'get_hardware_events',
+    'get_hardware_analytics',
+    'acknowledge_hardware_events',
 }
 
 
@@ -149,7 +155,7 @@ async def main():
             invalid = await session.call_tool('get_job', {'job_id': '../nodes'})
             assert invalid.isError
             print(
-                f"MCP PASS ({model['id']}): health, initialize, 17 tools, 3 resources, 2 prompts, "
+                f"MCP PASS ({model['id']}): health, initialize, 23 tools, 3 resources, 2 prompts, "
                 'sync inference, explain, cancel, retry, energy, invalid-id rejection'
             )
 

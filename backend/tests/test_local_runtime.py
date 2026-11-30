@@ -221,3 +221,78 @@ def test_summarize_llama_error_formats_cuda_oom_and_strips_noise(tmp_path):
     formatted_http = _format_agent_error(httpx.HTTPStatusError('bad', request=req, response=resp))
     assert '顯存不足' in formatted_http
     assert 'developer.mozilla.org' not in formatted_http
+
+
+def _write_gguf(path: Path, kv: dict) -> None:
+    """Write a minimal GGUF v3 header with string / uint32 / bool metadata and a large tokenizer array."""
+    import struct
+
+    def s(text: str) -> bytes:
+        raw = text.encode()
+        return struct.pack('<Q', len(raw)) + raw
+
+    items = list(kv.items()) + [('tokenizer.ggml.tokens', ['tok'] * 1000)]
+    body = b''
+    for key, val in items:
+        body += s(key)
+        if isinstance(val, bool):
+            body += struct.pack('<I', 7) + struct.pack('<?', val)
+        elif isinstance(val, int):
+            body += struct.pack('<I', 4) + struct.pack('<I', val)
+        elif isinstance(val, list):
+            body += struct.pack('<I', 9) + struct.pack('<I', 8) + struct.pack('<Q', len(val)) + b''.join(s(v) for v in val)
+        else:
+            body += struct.pack('<I', 8) + s(val)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b'GGUF' + struct.pack('<I', 3) + struct.pack('<QQ', 0, len(items)) + body)
+
+
+def test_disk_scan_classifies_gguf_by_header_metadata(tmp_path):
+    from app.local_runtime import classify_gguf_model, read_gguf_header
+
+    _write_gguf(tmp_path / 'OpenVoiceOS' / 'qwen3-tts-0.6b' / 'qwen3-tts-tokenizer-0.6b-q4-k-m.gguf',
+                {'general.architecture': 'qwen3-tts-tokenizer'})
+    _write_gguf(tmp_path / 'DevQuasar' / 'Qwen.Qwen3-Reranker-4B-GGUF' / 'Qwen.Qwen3-Reranker-4B.Q4_K_S.gguf',
+                {'general.architecture': 'qwen3'})
+    _write_gguf(tmp_path / 'acme' / 'mystery-GGUF' / 'mystery-ranker.gguf',
+                {'general.architecture': 'qwen3', 'qwen3.pooling_type': 4})
+    _write_gguf(tmp_path / 'Qwen' / 'Qwen3-Embedding-0.6B-GGUF' / 'Qwen3-Embedding-0.6B-Q8_0.gguf',
+                {'general.architecture': 'qwen3', 'qwen3.pooling_type': 3})
+    _write_gguf(tmp_path / 'acme' / 'enc-GGUF' / 'sentence-encoder-Q8_0.gguf',
+                {'general.architecture': 'bert', 'bert.attention.causal': False, 'bert.pooling_type': 1})
+    _write_gguf(tmp_path / 'unsloth' / 'Qwen3.5-4B-GGUF' / 'Qwen3.5-4B-Q4_K_S.gguf',
+                {'general.architecture': 'qwen35'})
+
+    catalog, _, _ = discover_disk_lmstudio_models([tmp_path])
+    types = {m['name']: m['model_type'] for m in catalog}
+    assert types['qwen3-tts-tokenizer-0.6b'] == 'audio'
+    assert types['qwen.qwen3-reranker-4b'] == 'reranker'
+    assert types['mystery-ranker'] == 'reranker'
+    assert types['text-embedding-qwen3-embedding-0.6b'] == 'embedding'
+    assert types['text-embedding-sentence-encoder'] == 'embedding'
+    assert types['qwen3.5-4b'] == 'llm'
+
+    hdr = read_gguf_header(tmp_path / 'Qwen' / 'Qwen3-Embedding-0.6B-GGUF' / 'Qwen3-Embedding-0.6B-Q8_0.gguf')
+    assert hdr == {'architecture': 'qwen3', 'pooling_type': 3, 'causal': None}
+
+    # Non-GGUF / truncated files never raise and fall back to name hints.
+    junk = tmp_path / 'junk' / 'whisper-small.gguf'
+    junk.parent.mkdir()
+    junk.write_bytes(b'GGUF\x03\x00')
+    assert read_gguf_header(junk) == {}
+    assert classify_gguf_model(junk) == 'audio'
+
+    # Malformed GGUF with absurd non-scalar array length must fail fast instead of hanging.
+    import struct
+    bogus = tmp_path / 'junk' / 'corrupt-array.gguf'
+    key = b'general.tags'
+    bogus.write_bytes(
+        b'GGUF'
+        + struct.pack('<I', 3)
+        + struct.pack('<QQ', 0, 1)
+        + struct.pack('<Q', len(key)) + key
+        + struct.pack('<I', 9)      # array
+        + struct.pack('<I', 8)      # string element type
+        + struct.pack('<Q', 1 << 50)
+    )
+    assert read_gguf_header(bogus) == {}

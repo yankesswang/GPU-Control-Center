@@ -8,7 +8,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](backend/requirements.txt)
 [![React + TypeScript](https://img.shields.io/badge/Frontend-React%20%2B%20TypeScript-61DAFB?logo=react&logoColor=black)](frontend/package.json)
-[![MCP Ready](https://img.shields.io/badge/MCP-17%20Tools%20%7C%20Streamable%20HTTP%20%2B%20uvx-6E56CF)](docs/mcp.en.md)
+[![MCP Ready](https://img.shields.io/badge/MCP-23%20Tools%20%7C%20Streamable%20HTTP%20%2B%20uvx-6E56CF)](docs/mcp.en.md)
 [![OpenAI Compatible](https://img.shields.io/badge/API-OpenAI%20%2Fv1%20%2B%20ComfyUI-10A37F)](docs/external-api.en.md)
 
 **English** | [繁體中文](README.zh-TW.md)
@@ -45,7 +45,7 @@ If you run 1–3+ local GPU workstations or hybrid fleets (e.g., an **RTX Linux/
 
 - **No more GPU collisions or silent queue starvation** — Route chatbots, batch image workflows, and coding agents (Claude Code, Cursor, Codex) through **one PostgreSQL-backed central queue** with SLA tiers, Fair-Share app weights, Peak-EWMA TTFT & KV-cache prefix routing, circuit breakers, host responsiveness guards, bounded idle-model recovery, and opt-in **Cooperative VRAM Handoff (`AUTO_VRAM_HANDOFF=true`)** instead of letting background jobs stall interactive requests.
 - **Keep your existing runtimes & model folders** — Connects directly to the **Ollama**, **LM Studio** (plus direct agent-managed `llama-server` GGUF execution), **ComfyUI**, **vLLM**, and **llama.cpp (`llama-server`)** instances you already run (locally or over LAN, across Linux, macOS Apple Silicon, and Windows), with persistent **SSH Key remote telemetry** and safe **disk & model file storage management**. No proprietary model format, no moving weights, and no Docker socket mounting required.
-- **Built for both Apps (`/v1`) and AI Agents (`/mcp`)** — Give backend apps an OpenAI-compatible API (+ native ComfyUI workflow & webhook endpoints) and give coding agents **17 RBAC-scoped MCP tools**, all governed by the exact same scheduler and visible in one live UI.
+- **Built for both Apps (`/v1`) and AI Agents (`/mcp`)** — Give backend apps an OpenAI-compatible API (+ native ComfyUI workflow & webhook endpoints) and give coding agents **23 RBAC-scoped MCP tools**, all governed by the exact same scheduler and visible in one live UI.
 - **Know what your GPUs are actually costing you** — Track real-time wattage, Time-of-Use (TOU) electricity bills, per-GPU / per-model cost attribution, thermal anomalies, and export live metrics straight to Prometheus & Grafana via `/metrics`.
 
 ---
@@ -59,7 +59,7 @@ If you run 1–3+ local GPU workstations or hybrid fleets (e.g., an **RTX Linux/
 - Full reference: **[External API Guide (EN)](docs/external-api.en.md)** | **[繁體中文](docs/external-api.md)**.
 
 ### 2. Agent-Native MCP Hub
-- **17 MCP Tools**, **3 MCP Resources** (`gpu://overview`, `gpu://nodes`, `gpu://models`), and **2 Prompts** (`cluster_health_check`, `run_local_llm`).
+- **23 MCP Tools**, **3 MCP Resources** (`gpu://overview`, `gpu://nodes`, `gpu://models`), and **2 Prompts** (`cluster_health_check`, `run_local_llm`).
 - **Flexible transports**: Streamable HTTP (`/mcp` and same-origin `:5180/mcp`), Legacy SSE (`/sse`), and a standalone **`uvx` stdio bridge** ([`mcp-package/`](mcp-package/) → `gpu-control-center-mcp`) so Claude Desktop or stdio-only clients connect with zero local Docker setup.
 - **Scoped RBAC Bearer tokens**: Issue `read` / `infer` / `admin` tokens scoped to `api`, `mcp`, or both. Plaintext keys are displayed once and stored only as **SHA-256 hashes**; every request automatically locks job `source` to the token's `source_tag` for accurate Fair-Share accounting.
 - Full reference: **[MCP Integration Guide (EN)](docs/mcp.en.md)** | **[繁體中文](docs/mcp.md)**.
@@ -95,7 +95,7 @@ Every tool in the local GPU ecosystem optimizes for a different layer. Here is a
 
 | Project | Primary Focus | Local Runtimes | OpenAI `/v1` + ComfyUI API | Built-in MCP Server (RBAC) | Fair-Share Queue & Dry-Run Explain | Power / TOU Cost & Prometheus |
 | --- | --- | --- | --- | --- | --- | --- |
-| **GPU Control Center** | Multi-app & multi-agent control plane for 1–3+ local/hybrid GPU hosts (Linux, macOS, Windows) | Ollama, LM Studio, ComfyUI, vLLM, llama.cpp *(existing installs)* | OpenAI `/v1` + Native ComfyUI workflows & webhooks | 17 tools, 3 resources, `read`/`infer`/`admin` + `uvx` bridge | Central PG queue, SLA, Fair-Share, Peak-EWMA TTFT, KV-cache affinity, circuit breaker, host guards & idle recovery *(1 slot/host)* | Built-in TOU billing, heatmaps & `/metrics` |
+| **GPU Control Center** | Multi-app & multi-agent control plane for 1–3+ local/hybrid GPU hosts (Linux, macOS, Windows) | Ollama, LM Studio, ComfyUI, vLLM, llama.cpp *(existing installs)* | OpenAI `/v1` + Native ComfyUI workflows & webhooks | 23 tools, 3 resources, `read`/`infer`/`admin` + `uvx` bridge | Central PG queue, SLA, Fair-Share, Peak-EWMA TTFT, KV-cache affinity, circuit breaker, host guards & idle recovery *(1 slot/host)* | Built-in TOU billing, heatmaps & `/metrics` |
 | **llama-swap** | Lightweight on-demand process switcher / proxy | llama.cpp, Ollama, ComfyUI, arbitrary CLI servers | OpenAI proxy for configured backends | — | Model swap / TTL / groups (no multi-host Fair-Share queue) | — |
 | **LiteLLM** | Multi-provider LLM API gateway & spend proxy | Cloud APIs + local OpenAI-compatible endpoints | Extensive LLM API gateway (not a local GPU/ComfyUI host manager) | MCP gateway features | Rate limits / routing / fallbacks (no physical GPU lease/thermals) | Token spend tracking & Prometheus |
 | **GPUStack** | Full GPU cluster & model deployment platform | Managed vLLM, llama-box, VoxBox, etc. | OpenAI-compatible API | — | Multi-node placement & autoscaling (heavier cluster footprint) | Cluster GPU monitoring |
@@ -407,7 +407,7 @@ backend/app/main.py                FastAPI central API, queue state machine, sto
 backend/app/external_api.py        OpenAI-compatible (/v1/*) and Native REST (/api/v1/*) gateway with dynamic model resolution
 backend/app/scheduler.py           Dynamic Fair-Share scheduler (SLA, aging, SJF, Peak-EWMA TTFT, KV-cache affinity, circuit breaker, guards, dry-run)
 backend/app/resource_recovery.py   Fail-closed bounded automatic idle-model & ComfyUI cache recovery
-backend/app/mcp_server.py          MCP Server (17 Tools, 3 Resources, 2 Prompts, RBAC auth middleware)
+backend/app/mcp_server.py          MCP Server (23 Tools, 3 Resources, 2 Prompts, RBAC auth middleware)
 backend/app/mcp_auth.py            Scoped API/MCP token issuance, SHA-256 verification, tool catalog
 backend/app/agent.py               Cross-platform native host telemetry (Linux/macOS/Windows), model discovery & lease loop
 backend/app/local_runtime.py       Direct GGUF / ComfyUI disk discovery & agent-managed llama-server execution
