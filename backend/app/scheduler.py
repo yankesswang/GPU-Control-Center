@@ -1290,6 +1290,8 @@ def _job_compatible_model_for_node(
         return False
 
     def _supported(model_id: str) -> bool:
+        if model_id.startswith('dkol:'):
+            return model_id in caps and set(params.get('required_capabilities') or []).issubset(caps)
         if model_id.startswith('comfyui:'):
             return _comfy_model_supported(model_id)
         return model_id in caps

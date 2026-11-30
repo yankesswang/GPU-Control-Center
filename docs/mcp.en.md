@@ -146,7 +146,7 @@ asyncio.run(main())
 
 ## 5. Catalog of Tools, Resources & Prompts
 
-### Tools (17)
+### Tools (23)
 
 | Tool | Role | Description |
 | --- | --- | --- |
@@ -154,6 +154,9 @@ asyncio.run(main())
 | `list_nodes` | `read` | Compact list of hosts with GPU VRAM, utilization, temperature, power draw, loaded models, and current slot holder |
 | `list_models` | `read` | Filter discovered models by runtime (`ollama` / `lmstudio` / `comfyui`), availability, and modality |
 | `run_inference` | `infer` | **Primary inference tool**: submits a job, waits server-side for completion, and returns generated text + tokens/s (auto-selects a model if omitted) |
+| `chat` | `infer` | Multi-turn chat: pass the full `messages` history (`system`/`user`/`assistant`), wait server-side, and get the assistant reply; reuse `session_id` across turns for KV-cache affinity |
+| `generate_image` | `infer` | ComfyUI image generation through the central scheduler (prompt, size, steps, cfg, seed, LoRA); waits and returns `artifact_id`s |
+| `get_artifact` | `read` | Returns a generated image inline as MCP image content (plus metadata) so the agent can see it |
 | `submit_job` | `infer` | Submits an async job and returns `job_id` immediately (supports SLA tier, deadline, and fallback models) |
 | `wait_for_job` | `read` | Waits server-side until a job reaches a terminal state while emitting MCP progress notifications |
 | `list_jobs` | `read` | Lists recent jobs filtered by `status` and `source` |
@@ -162,11 +165,14 @@ asyncio.run(main())
 | `cancel_job` | `infer` | Cancels a queued job or requests a safe-boundary cancel on a running job |
 | `retry_job` | `infer` | Retries a failed or cancelled job with its original prompt and parameters |
 | `get_energy_analytics` | `read` | Live GPU power draw, kWh usage, TOU electricity cost estimates, CO₂, and per-GPU / per-model attribution |
+| `get_hardware_events` | `read` | Hardware alerts (GPU over-temperature, VRAM pressure, host offline) filtered by severity, host, or unacknowledged state |
+| `get_hardware_analytics` | `read` | GPU temperature / utilization / VRAM history summary, fleet health score, per-GPU / per-host profiles and insights (raw series via `include_timeseries`) |
 | `get_scheduler_state` | `read` | Current scheduler policy, host health & warm models, Fair-Share pressure, dispatch plan, and decision log |
 | `simulate_dispatch` | `read` | Dry-run dispatch simulation against live cluster state showing host selection and score breakdown without enqueueing |
 | `manage_model` | `admin` | Load or unload a model on a specific host (supports LM Studio / ComfyUI `gpu_indices`, `replace`, and `host_password`) |
 | `set_default_runtime` | `admin` | Switch a host's preferred runtime (`lmstudio` or `ollama`) |
 | `set_node_maintenance` | `admin` | Enable or disable maintenance mode on a host |
+| `acknowledge_hardware_events` | `admin` | Acknowledge specific hardware alerts by id, or all open alerts (optionally scoped to one host) |
 
 ### Resources (3)
 
@@ -184,7 +190,7 @@ asyncio.run(main())
 ## 6. Verification
 
 ```bash
-make test       # Isolated PostgreSQL unit & integration tests (tokens, RBAC, all 17 tools)
+make test       # Isolated PostgreSQL unit & integration tests (tokens, RBAC, all 23 tools)
 make test-mcp   # Live end-to-end MCP → Central API → Worker protocol smoke test
 ```
 

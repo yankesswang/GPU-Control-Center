@@ -11,6 +11,44 @@ class ExecutionUncertain(Exception):
 
 _UNSET = object()
 
+_EFFORT_LEVELS = ('low', 'medium', 'high')
+
+
+def resolve_thinking(parameters: dict) -> tuple[bool | None, str | None]:
+    """Return (enable_thinking, effort_level) from the job's `think` / `reasoning_effort` parameters.
+
+    `think` (bool) wins over `reasoning_effort`; 'off'/'on' are toggles, 'low'/'medium'/'high' are levels.
+    """
+    raw_effort = parameters.get('reasoning_effort')
+    effort = raw_effort.strip().lower() if isinstance(raw_effort, str) else ''
+    think = parameters.get('think')
+    if isinstance(think, bool):
+        enable: bool | None = think
+    elif effort == 'off':
+        enable = False
+    elif effort in ('on', *_EFFORT_LEVELS):
+        enable = True
+    else:
+        enable = None
+    level = effort if effort in _EFFORT_LEVELS and enable is not False else None
+    return enable, level
+
+
+def apply_openai_reasoning_controls(payload: dict, parameters: dict) -> None:
+    """Translate think/reasoning_effort into OpenAI-compatible request fields.
+
+    llama-server and vLLM render `chat_template_kwargs` into the Jinja chat template, which is how
+    Qwen3/Qwen3.5-style models switch reasoning off (`enable_thinking`). Other templates read `thinking`.
+    """
+    enable, level = resolve_thinking(parameters)
+    if level:
+        payload['reasoning_effort'] = level
+    if enable is not None:
+        kwargs = dict(payload.get('chat_template_kwargs') or {})
+        kwargs['enable_thinking'] = enable
+        kwargs['thinking'] = enable
+        payload['chat_template_kwargs'] = kwargs
+
 
 def discover_ollama(client):
     response = client.get('/api/tags')
@@ -217,8 +255,11 @@ def generate_ollama(client, job, report):
             js = response_format.get('json_schema')
             if isinstance(js, dict) and isinstance(js.get('schema'), dict):
                 payload['format'] = js['schema']
-    if isinstance(parameters.get('think'), bool):
-        payload['think'] = parameters['think']
+    enable_thinking, effort_level = resolve_thinking(parameters)
+    if effort_level and enable_thinking is not False:
+        payload['think'] = effort_level
+    elif enable_thinking is not None:
+        payload['think'] = enable_thinking
 
     raw_timeout = parameters.get('timeout_seconds', 180)
     if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool) and raw_timeout > 0:
@@ -243,6 +284,8 @@ def generate_ollama(client, job, report):
         if 'timeout_seconds' in parameters:
             stream_kwargs['timeout'] = httpx.Timeout(timeout_s, connect=5)
         with client.stream('POST', '/api/chat', **stream_kwargs) as stream:
+            if stream.is_error:
+                stream.read()  # buffer the error body so the agent can report its detail
             stream.raise_for_status()
             for line in stream.iter_lines():
                 if time.monotonic() - started > timeout_s:

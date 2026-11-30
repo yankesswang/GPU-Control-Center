@@ -49,6 +49,15 @@ from .webhooks import validate_webhook_url
 
 router = APIRouter()
 
+
+class DkolImageRequest(BaseModel):
+    model: Literal['dkol:minimax', 'dkol:qwen']
+    params: dict[str, Any]
+    reference_image: str | None = Field(default=None, max_length=28_000_000)
+    name: str = Field(default='Digital KOL 生圖', min_length=1, max_length=120)
+    source: str = Field(default='digital_KOL', min_length=1, max_length=80)
+
+
 TERMINAL_STATUSES = frozenset({'completed', 'failed', 'cancelled', 'unknown'})
 VALID_SLA_CLASSES = frozenset({'realtime', 'interactive', 'standard', 'batch', 'background'})
 TEXT_RUNTIMES = frozenset({'lmstudio', 'ollama', 'vllm', 'llamacpp'})
@@ -536,6 +545,47 @@ def _enqueue_external_job(
                 if existing is not None:
                     return public_job_dict(existing), True
         raise
+
+
+@router.post('/api/v1/dkol/images/generate', status_code=202, tags=['External API v1'])
+def enqueue_dkol_image(
+    body: DkolImageRequest,
+    caller: ApiCaller = Depends(require_api_role('infer')),
+    idempotency_key: str | None = Header(default=None, alias='Idempotency-Key'),
+):
+    if body.params.get('image_model', 'minimax') != body.model.split(':', 1)[1]:
+        raise HTTPException(422, 'Digital KOL model and image_model must match')
+    required = []
+    extras = body.params.get('extra_loras', [])
+    if not isinstance(extras, list) or len(extras) > 6 or not all(isinstance(x, dict) for x in extras):
+        raise HTTPException(422, 'Invalid Digital KOL extra_loras')
+    loras = [body.params.get('lora_id')] + [x.get('lora_id') for x in extras]
+    for lora in loras:
+        if lora:
+            if not isinstance(lora, str) or not re.fullmatch(r'[a-zA-Z0-9_-]{1,20}', lora):
+                raise HTTPException(422, 'Invalid Digital KOL LoRA identifier')
+            required.append(f'dkol.lora:{lora}')
+    pose = body.params.get('pose_id')
+    if pose:
+        if not isinstance(pose, str) or not re.fullmatch(r'[a-zA-Z0-9_-]{1,80}', pose):
+            raise HTTPException(422, 'Invalid Digital KOL pose identifier')
+        required.append(f'dkol.pose:{pose}')
+    params = {'task_type': 'dkol_image', 'dkol_params': body.params,
+              'required_capabilities': sorted(set(required)), 'sla_class': 'interactive',
+              'prompt': str(body.params.get('prompt') or '')[:4000]}
+    with main.Session() as db:
+        hosts = db.scalars(select(Node)).all()
+        if not any({body.model, *required}.issubset(set(n.capabilities or [])) for n in hosts):
+            raise HTTPException(503, '尚無 GCC 主機回報所需的 Digital KOL runner、模型、LoRA 或姿勢能力。')
+    if body.reference_image:
+        try:
+            base64.b64decode(body.reference_image, validate=True)
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(422, 'Invalid base64 reference image') from exc
+        params['reference_image'] = body.reference_image
+    job, reused = _enqueue_external_job(name=body.name, source=_resolve_source(caller, body.source),
+        model=body.model, priority=0, parameters=params, sla_class='interactive', idempotency_key=idempotency_key)
+    return {'job_id': job['id'], 'job': job, 'reused': reused}
 
 
 def _read_job_snapshot(job_id: str) -> dict[str, Any] | None:
@@ -1514,7 +1564,7 @@ def api_v1_info(caller: ApiCaller = Depends(require_api_role('read'))):
 
 @router.get('/api/v1/models', tags=['External API v1'])
 def api_v1_models(
-    runtime: Literal['ollama', 'lmstudio', 'comfyui', 'vllm', 'llamacpp', 'demo'] | None = None,
+    runtime: Literal['ollama', 'lmstudio', 'comfyui', 'vllm', 'llamacpp', 'dkol', 'demo'] | None = None,
     model_type: str | None = None,
     only_available: bool = False,
     include_hidden: bool = False,

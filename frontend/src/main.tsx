@@ -63,7 +63,7 @@ function App() {
   const { locale, setLocale, t, formatTime, formatNowClock, blockerLabel, translateApiText, apiErrorText } = useI18n();
   const [webAuth, setWebAuth] = useState<WebAuthStatus | null>(null);
   const [signingOut, setSigningOut] = useState(false);
-  const [page, setPage] = useState('overview');
+  const [page, setPage] = useState(location.hash.startsWith('#jobs/') ? 'jobs' : 'overview');
   const [data, setData] = useState<{nodes:Node[]; jobs:Job[]; models:Model[]; overview:Overview} | null>(null);
   const [error,setError] = useState('');
   const [actionError,setActionError] = useState('');
@@ -72,7 +72,7 @@ function App() {
   const [addingHost,setAddingHost] = useState(false);
   const [unlockTarget,setUnlockTarget] = useState<{node:Node; pendingAction?:{label:string; run:()=>Promise<void>}} | null>(null);
   const [passwordTarget,setPasswordTarget] = useState<Node | null>(null);
-  const [selected,setSelected] = useState<string|null>(null);
+  const [selected,setSelected] = useState<string|null>(() => /^#jobs\/[0-9a-f-]{36}$/i.test(location.hash) ? location.hash.slice(6) : null);
   const [detail,setDetail] = useState<Job|null>(null);
   const [explanation,setExplanation] = useState<Explanation|null>(null);
   const [filter,setFilter] = useState('all');
@@ -650,6 +650,7 @@ function JobDetails({detail,explanation,busy,error,onAction}:{detail:Job;explana
   const control=!!detail.parameters.model_action;
   const isImageJob = !control && (
     detail.model.startsWith('comfyui:')
+    || detail.model.startsWith('dkol:')
     || detail.parameters.task_type === 'image_generate'
     || detail.parameters.task_type === 'comfy_workflow'
   );
@@ -761,12 +762,14 @@ function JobDetails({detail,explanation,busy,error,onAction}:{detail:Job;explana
           ) : (
             <div className="gcc-output is-empty" aria-label={t('生成圖片狀態', 'Generated image status')}>
               {detail.status === 'queued'
-                ? t('等待中央派送後由 ComfyUI 開始生圖。', 'Waiting for central dispatch to start ComfyUI image generation.')
+                ? t('等待 GCC 派送至具備所需模型的主機。', 'Waiting for GCC to dispatch to a compatible host.')
                 : detail.status === 'cancelled'
                 ? t('生圖任務已取消。', 'Image generation job was cancelled.')
                 : detail.status === 'failed'
                 ? t('本次生圖未產出圖片。', 'No images were produced for this run.')
-                : t('ComfyUI 執行中，完成後圖片會顯示在這裡。', 'Running in ComfyUI — generated images will appear here upon completion.')}
+                : detail.status === 'unknown'
+                ? t('執行狀態待確認，尚未確認生成已停止。', 'Execution is unconfirmed; termination has not been confirmed.')
+                : (detail.runtime_state.message || t('圖片生成中，完成後會顯示在這裡。', 'Generating images — results will appear here upon completion.'))}
             </div>
           )}
           <div className="gcc-output-meta">

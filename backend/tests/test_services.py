@@ -1159,3 +1159,91 @@ def test_comfyui_generate_supports_split_diffusion_clip_vae_workflow():
     )
     assert gguf_wf['1']['class_type'] == 'UnetLoaderGGUF'
     assert gguf_wf['1']['inputs'] == {'unet_name': 'qwen-image.gguf'}
+
+
+def test_reasoning_controls_map_think_and_effort_for_openai_and_ollama():
+    from app.runtimes import apply_openai_reasoning_controls, resolve_thinking
+
+    payload = {}
+    apply_openai_reasoning_controls(payload, {'think': False})
+    assert payload == {'chat_template_kwargs': {'enable_thinking': False, 'thinking': False}}
+
+    payload = {}
+    apply_openai_reasoning_controls(payload, {'reasoning_effort': 'off'})
+    assert payload['chat_template_kwargs']['enable_thinking'] is False
+    assert 'reasoning_effort' not in payload
+
+    payload = {}
+    apply_openai_reasoning_controls(payload, {'reasoning_effort': 'medium'})
+    assert payload['reasoning_effort'] == 'medium'
+    assert payload['chat_template_kwargs']['enable_thinking'] is True
+
+    # think=False wins over an effort level; nothing set leaves the payload untouched.
+    assert resolve_thinking({'think': False, 'reasoning_effort': 'high'}) == (False, None)
+    payload = {}
+    apply_openai_reasoning_controls(payload, {})
+    assert payload == {}
+
+
+def test_lmstudio_generate_sends_enable_thinking_false_when_think_disabled():
+    captured = []
+
+    def handler(request):
+        captured.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            text='data: {"choices":[{"delta":{"content":"2"}}]}\n\ndata: [DONE]\n\n',
+            headers={'content-type': 'text/event-stream'},
+        )
+
+    reports = []
+    with client_for(handler) as client:
+        generate_lmstudio(
+            client,
+            {'model': 'lmstudio:qwen3.5-4b', 'parameters': {'prompt': '1+1?', 'max_tokens': 32, 'think': False}},
+            lambda **p: reports.append(p) or {'status': 'running'},
+        )
+    assert captured[0]['chat_template_kwargs'] == {'enable_thinking': False, 'thinking': False}
+    assert reports[-1]['result']['text'] == '2'
+
+
+def test_ollama_generate_maps_reasoning_effort_to_think():
+    captured = []
+
+    def handler(request):
+        if request.method == 'GET':
+            return httpx.Response(200, json={'models': []})
+        captured.append(json.loads(request.content))
+        return httpx.Response(200, text='{"done":true,"message":{"content":"ok"},"eval_count":1,"eval_duration":1000000}\n')
+
+    for params, expected in (({'reasoning_effort': 'off'}, False), ({'reasoning_effort': 'high'}, 'high')):
+        with client_for(handler) as client:
+            generate_ollama(
+                client,
+                {'model': 'ollama:gpt-oss', 'parameters': {'prompt': 'hi', **params}},
+                lambda **p: {'status': 'running'},
+            )
+        assert captured[-1]['think'] == expected
+
+
+def test_streaming_http_error_is_reported_with_detail_and_never_crashes_formatter():
+    from app.agent import _format_agent_error
+
+    def handler(request):
+        return httpx.Response(500, json={'error': {'message': 'image input is not supported - hint: mmproj missing'}})
+
+    with client_for(handler) as client:
+        with pytest.raises(httpx.HTTPStatusError) as caught:
+            generate_lmstudio(
+                client,
+                {'model': 'lmstudio:qwen3.8-27b', 'parameters': {'prompt': 'hi', 'max_tokens': 8}},
+                lambda **p: {'status': 'running'},
+            )
+    msg = _format_agent_error(caught.value)
+    assert 'HTTP 500' in msg and 'mmproj missing' in msg
+
+    # A closed, never-read streaming response must still format (status only) instead of raising.
+    req = httpx.Request('POST', 'http://x/v1/chat/completions')
+    unread = httpx.Response(500, request=req, stream=httpx.ByteStream(b'{"error":"boom"}'))
+    exc = httpx.HTTPStatusError('500', request=req, response=unread)
+    assert _format_agent_error(exc) == '推論服務回應錯誤（HTTP 500）。'

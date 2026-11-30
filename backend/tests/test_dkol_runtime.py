@@ -1,0 +1,103 @@
+import io
+import json
+from types import SimpleNamespace
+from uuid import uuid4
+
+import pytest
+
+from app import dkol_runtime as runner
+from test_scheduler import client, AUTH
+
+
+def register(client, node_id, caps):
+    spec = {'id': 'dkol:minimax', 'name': 'MiniMax', 'runtime': 'dkol', 'runtime_model': 'minimax',
+            'model_type': 'image', 'capability': 'dkol:minimax'}
+    r = client.put(f'/api/agent/nodes/{node_id}', headers=AUTH, json={
+        'name': node_id, 'mode': 'host', 'capabilities': caps, 'model_catalog': [spec],
+        'metrics': {'gpus': [{'name': 'RTX 4090', 'memory_used_mb': 0, 'memory_total_mb': 24576,
+                            'utilization': 0, 'temperature_c': 35, 'power_w': 20}], 'cpu_percent': 0}})
+    assert r.status_code == 200, r.text
+
+
+def submit(client, **params):
+    return client.post('/api/v1/dkol/images/generate', headers={'Idempotency-Key': 'dkol-test-1'}, json={
+        'model': 'dkol:minimax', 'params': {'prompt': 'portrait', 'image_model': 'minimax', **params},
+        'name': 'Digital KOL 生圖 #1', 'source': 'digital_KOL'})
+
+
+def test_real_queue_respects_lora_capabilities_idempotency_and_one_host_slot(client):
+    register(client, 'wrong-host', ['dkol:minimax'])
+    register(client, 'matching-host', ['dkol:minimax', 'dkol.lora:character'])
+    created = submit(client, lora_id='character')
+    assert created.status_code == 202, created.text
+    job_id = created.json()['job_id']
+    assert submit(client, lora_id='character').json()['job_id'] == job_id
+    assert client.post('/api/agent/nodes/wrong-host/claim', headers=AUTH).json()['job'] is None
+    job = client.post('/api/agent/nodes/matching-host/claim', headers=AUTH).json()['job']
+    assert job['id'] == job_id and job['parameters']['task_type'] == 'dkol_image'
+    assert client.post('/api/agent/nodes/matching-host/claim', headers=AUTH).json()['job'] is None
+    report = {'node_id': 'matching-host', 'attempt_id': job['attempt_id'], 'status': 'running',
+              'progress': 42, 'runtime_state': {'phase': 'generating', 'message': '生成第 1/2 張'}}
+    assert client.post(f'/api/agent/jobs/{job_id}/report', headers=AUTH, json=report).status_code == 200
+    visible = client.get(f'/api/v1/jobs/{job_id}').json()
+    assert visible['progress'] == 42 and visible['runtime_state']['message'] == '生成第 1/2 張'
+    client.post(f'/api/v1/jobs/{job_id}/cancel')
+    assert client.post('/api/agent/nodes/matching-host/claim', headers=AUTH).json()['job'] is None
+    report['status'] = 'cancelled'
+    client.post(f'/api/agent/jobs/{job_id}/report', headers=AUTH, json=report)
+    assert client.get(f'/api/v1/jobs/{job_id}').json()['status'] == 'cancelled'
+
+
+def test_missing_runner_is_explicit_and_does_not_create_an_unexecutable_job(client):
+    response = submit(client)
+    assert response.status_code == 503
+    assert '尚無 GCC 主機' in response.json()['detail']
+    assert client.get('/api/jobs').json() == []
+
+
+def test_submission_obeys_external_api_auth(client, monkeypatch):
+    monkeypatch.setenv('EXTERNAL_API_REQUIRE_AUTH', 'true')
+    assert submit(client).status_code == 401
+
+
+def test_adapter_artifact_paths_cannot_escape_data_root(tmp_path):
+    outside = tmp_path.parent / f'{uuid4()}.png'
+    outside.write_bytes(b'png')
+    try:
+        with pytest.raises(RuntimeError, match='不合法'):
+            runner.output_files({'images': [{'path': '../' + outside.name}]}, tmp_path)
+    finally:
+        outside.unlink()
+
+
+def test_adapter_uploads_results_and_reports_real_generation(tmp_path, monkeypatch):
+    image = tmp_path / 'image.png'
+    image.write_bytes(b'png-content')
+    generation = {'images': [{'path': 'image.png'}], 'seconds': 2}
+    stream = io.StringIO(json.dumps({'type': 'progress', 'progress': .5, 'message': '生成第 1/1 張'}) + '\n'
+                         + json.dumps({'type': 'result', 'result': generation}) + '\n')
+    proc = SimpleNamespace(stdout=stream, returncode=0, poll=lambda: 0)
+    monkeypatch.setattr(runner, 'inventory', lambda: {'capabilities': ['dkol:minimax'], 'data_root': str(tmp_path)})
+    monkeypatch.setattr(runner.subprocess, 'Popen', lambda *a, **kw: proc)
+    stopped, reports, uploads = [], [], []
+    monkeypatch.setattr(runner, 'stop_execution', lambda p, u: stopped.append(u))
+    def report(**kw):
+        reports.append(kw)
+        return {'status': kw['status']}
+    def upload(data, name, mime):
+        uploads.append((data, mime))
+        return {'artifact_id': 'artifact', 'filename': name}
+    job_id = str(uuid4())
+    runner.execute({'id': job_id, 'model': 'dkol:minimax', 'parameters': {'dkol_params': {'prompt': 'portrait'}}}, report, upload)
+    assert stopped == [f'dkol-gcc-{job_id}']
+    assert uploads == [(b'png-content', 'image/png')]
+    assert reports[-1]['status'] == 'completed'
+    assert reports[-1]['result']['simulated'] is False
+    assert reports[-1]['result']['images'][0]['artifact_id'] == 'artifact'
+
+
+def test_unconfirmed_stop_cannot_report_cancelled(monkeypatch):
+    monkeypatch.setattr(runner.subprocess, 'run', lambda *a, **kw: SimpleNamespace(stdout='active\n'))
+    proc = SimpleNamespace(poll=lambda: 0)
+    with pytest.raises(runner.ExecutionUncertain):
+        runner.stop_execution(proc, 'dkol-gcc-test')

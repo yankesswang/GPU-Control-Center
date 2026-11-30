@@ -8,7 +8,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](backend/requirements.txt)
 [![React + TypeScript](https://img.shields.io/badge/Frontend-React%20%2B%20TypeScript-61DAFB?logo=react&logoColor=black)](frontend/package.json)
-[![MCP Ready](https://img.shields.io/badge/MCP-17%20Tools%20%7C%20Streamable%20HTTP%20%2B%20uvx-6E56CF)](docs/mcp.md)
+[![MCP Ready](https://img.shields.io/badge/MCP-23%20Tools%20%7C%20Streamable%20HTTP%20%2B%20uvx-6E56CF)](docs/mcp.md)
 [![OpenAI Compatible](https://img.shields.io/badge/API-OpenAI%20%2Fv1%20%2B%20ComfyUI-10A37F)](docs/external-api.md)
 
 [English](README.md) | **繁體中文**
@@ -45,7 +45,7 @@
 
 - **終結多應用搶卡與佇列飢餓** — 讓聊天機器人、批次生圖管線與 Coding Agent（Claude Code、Cursor、Codex）統一進入**單一 PostgreSQL 中央佇列**，透過 SLA 分級、多服務 Fair-Share 權重、Peak-EWMA TTFT 與 KV-Cache 前綴親和路由、熔斷器、主機回應性保護、有界自動閒置模型回收，以及選用的**協作式顯存讓出（`AUTO_VRAM_HANDOFF=true`）**，避免背景批次任務卡死即時互動請求。
 - **保留既有執行器與模型目錄** — 直接納管你原本跑著的 **Ollama**、**LM Studio**（另支援 Agent 直接管理 `llama-server` GGUF 推論）、**ComfyUI**、**vLLM** 與 **llama.cpp（`llama-server`）**（支援本機與區網，橫跨 Linux、macOS Apple Silicon 與 Windows），搭配**持久化 SSH Key 遠端遙測**與安全的**磁碟及模型檔案空間管理**；不需轉換模型格式、不搬移權重檔案，也不必掛載 Docker socket。
-- **同時面向應用程式（`/v1`）與 AI Agent（`/mcp`）** — 外部應用使用標準 OpenAI 相容 API（含 ComfyUI 自訂工作流與 Webhook），AI Agent 使用 **17 個 RBAC 分級 MCP 工具**，全數共用同一套排程器與即時監控介面。
+- **同時面向應用程式（`/v1`）與 AI Agent（`/mcp`）** — 外部應用使用標準 OpenAI 相容 API（含 ComfyUI 自訂工作流與 Webhook），AI Agent 使用 **23 個 RBAC 分級 MCP 工具**，全數共用同一套排程器與即時監控介面。
 - **看清楚每一張 GPU 的真實成本與健康度** — 即時追蹤功耗瓦數、時間電價（TOU）電費、逐卡／逐模型成本歸因、高溫異常紀錄，並原生提供 Prometheus `/metrics` 端點銜接 Grafana。
 
 ---
@@ -59,7 +59,7 @@
 - 完整文件：**[外部 API 串接指南（繁體中文）](docs/external-api.md)** | **[English](docs/external-api.en.md)**。
 
 ### 2. Agent 原生 MCP Hub
-- 內建 **17 個標準 MCP Tools**、**3 個 MCP Resources**（`gpu://overview`、`gpu://nodes`、`gpu://models`）與 **2 個 Prompts**（`cluster_health_check`、`run_local_llm`）。
+- 內建 **23 個標準 MCP Tools**、**3 個 MCP Resources**（`gpu://overview`、`gpu://nodes`、`gpu://models`）與 **2 個 Prompts**（`cluster_health_check`、`run_local_llm`）。
 - **多元傳輸協定**：支援 **Streamable HTTP（`/mcp` 與同源代理 `:5180/mcp`）**、**Legacy SSE（`/sse`）**，以及獨立可安裝的 **`uvx` stdio 橋接套件（[`mcp-package/`](mcp-package/) → `gpu-control-center-mcp`）**，讓 Claude Desktop 或純 stdio 客戶端免部署 Docker 即可連線。
 - **分級 RBAC Bearer Token**：發行 `read` / `infer` / `admin` 角色與協定範圍（`api`、`mcp` 或兩者）；原始金鑰僅於建立時顯示一次，資料庫僅保存 **SHA-256 雜湊**，並自動鎖定任務 `source` 為對應 `source_tag` 以確保 Fair-Share 公平性。
 - 完整文件：**[MCP 接入指南（繁體中文）](docs/mcp.md)** | **[English](docs/mcp.en.md)**。
@@ -95,7 +95,7 @@
 
 | 專案 | 核心定位 | 本機執行器 | OpenAI `/v1` ＋ ComfyUI API | 內建 MCP Server（含 RBAC） | Fair-Share 排程與 Dry-Run 解釋 | 電費核算與 Prometheus |
 | --- | --- | --- | --- | --- | --- | --- |
-| **GPU Control Center** | 1–3+ 台本機／混合 GPU 主機（Linux / macOS / Windows）的多應用與多 Agent 控制平面 | Ollama、LM Studio、ComfyUI、vLLM、llama.cpp *（沿用既有安裝）* | OpenAI `/v1` ＋ 原生 ComfyUI Workflow 與 Webhook | 17 工具、3 資源、`read`/`infer`/`admin` ＋ `uvx` 橋接 | 中央 PG 佇列、SLA、Fair-Share、Peak-EWMA TTFT、KV-Cache 親和、熔斷器、主機保護與閒置回收 *（每主機 1 槽）* | 內建時間電價核算、熱圖與 `/metrics` |
+| **GPU Control Center** | 1–3+ 台本機／混合 GPU 主機（Linux / macOS / Windows）的多應用與多 Agent 控制平面 | Ollama、LM Studio、ComfyUI、vLLM、llama.cpp *（沿用既有安裝）* | OpenAI `/v1` ＋ 原生 ComfyUI Workflow 與 Webhook | 23 工具、3 資源、`read`/`infer`/`admin` ＋ `uvx` 橋接 | 中央 PG 佇列、SLA、Fair-Share、Peak-EWMA TTFT、KV-Cache 親和、熔斷器、主機保護與閒置回收 *（每主機 1 槽）* | 內建時間電價核算、熱圖與 `/metrics` |
 | **llama-swap** | 輕量級按需啟停代理與模型切換器 | llama.cpp、Ollama、ComfyUI、任意 CLI 服務 | 代理既有後端 OpenAI 介面 | — | 模型互斥切換／TTL／分組（無跨機 Fair-Share 佇列） | — |
 | **LiteLLM** | 多供應商 LLM API Gateway 與費用代理 | 雲端 API ＋ 本機 OpenAI 相容端點 | 完整 LLM API 閘道（不含實體 GPU／ComfyUI 納管） | 具 MCP 閘道能力 | 限流／路由／Fallback（無實體 GPU 租約與溫控） | Token 費用統計與 Prometheus |
 | **GPUStack** | 完整 GPU 叢集與模型部署平台 | 託管 vLLM、llama-box、VoxBox 等 | OpenAI 相容 API | — | 多節點配置與自動擴縮（叢集架構較重） | 叢集 GPU 監控 |
@@ -400,7 +400,7 @@ backend/app/main.py                FastAPI 中央 API、佇列狀態機、儲存
 backend/app/external_api.py        OpenAI 相容（/v1/*）與原生 REST（/api/v1/*）閘道（含動態模型解析）
 backend/app/scheduler.py           動態 Fair-Share 排程引擎（SLA、老化、SJF、Peak-EWMA TTFT、KV-Cache 親和、熔斷器、保護門檻、Dry-Run）
 backend/app/resource_recovery.py   安全關閉（fail-closed）有界自動閒置模型與 ComfyUI 快取回收
-backend/app/mcp_server.py          MCP Server（17 Tools、3 Resources、2 Prompts、RBAC 驗證中介層）
+backend/app/mcp_server.py          MCP Server（23 Tools、3 Resources、2 Prompts、RBAC 驗證中介層）
 backend/app/mcp_auth.py            API / MCP Token 發行、SHA-256 驗證與工具目錄定義
 backend/app/agent.py               跨平台原生硬體監控（Linux/macOS/Windows）、模型探索、租約與執行迴圈
 backend/app/local_runtime.py       本機 GGUF／ComfyUI 磁碟探索與 Agent 納管 llama-server 生命週期管理

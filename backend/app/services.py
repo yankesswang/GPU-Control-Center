@@ -21,7 +21,7 @@ from .placement import (
     normalize_lmstudio_load_config,
     sort_comfyui_models,
 )
-from .runtimes import ExecutionUncertain
+from .runtimes import ExecutionUncertain, apply_openai_reasoning_controls
 
 _UNSET = object()
 
@@ -418,9 +418,7 @@ def generate_lmstudio(client, job, report):
     response_format = params.get('response_format')
     if isinstance(response_format, dict) and response_format:
         payload['response_format'] = response_format
-    reasoning_effort = params.get('reasoning_effort')
-    if isinstance(reasoning_effort, str) and reasoning_effort.strip():
-        payload['reasoning_effort'] = reasoning_effort.strip()
+    apply_openai_reasoning_controls(payload, params)
 
     raw_timeout = params.get('timeout_seconds', 180)
     if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool) and raw_timeout > 0:
@@ -438,6 +436,8 @@ def generate_lmstudio(client, job, report):
     done, cancel = False, False
     try:
         with client.stream('POST', '/v1/chat/completions', json=payload, timeout=httpx.Timeout(timeout_s, connect=5)) as response:
+            if response.is_error:
+                response.read()  # buffer the error body so the agent can report its detail
             response.raise_for_status()
             for line in response.iter_lines():
                 if time.monotonic() - started > timeout_s:
