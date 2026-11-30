@@ -22,7 +22,7 @@ def test_idle_claim_skips_cluster_snapshot(client, monkeypatch):
     def spy(*args, **kwargs):
         calls.append(1)
         return real(*args, **kwargs)
-    monkeypatch.setattr(scheduler, '_cluster_snapshot', spy)
+    monkeypatch.setattr(scheduler.dispatch, '_cluster_snapshot', spy)
     assert claim(client) is None
     assert calls == []  # nothing queued: no cluster snapshot
     created = new_job(client)
