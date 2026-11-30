@@ -5,8 +5,12 @@ down:
 	./scripts/stop.sh
 logs:
 	docker compose logs -f --tail=100
+# Stage current source outside the live app; tests create isolated PostgreSQL schemas.
+TEST_ROOT ?= /tmp/gcc-repo-tests
 test:
-	docker compose exec -T api pytest -q
+	docker compose exec -T api mkdir -p $(TEST_ROOT)
+	docker compose cp backend/. api:$(TEST_ROOT)
+	docker compose exec -T -e PYTHONPATH=$(TEST_ROOT) api pytest -q $(TEST_ROOT)/tests
 test-mcp:
 	docker compose exec -T mcp python tests/smoke_mcp.py
 demo:

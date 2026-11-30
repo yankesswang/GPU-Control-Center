@@ -642,7 +642,7 @@ export function HostVramDropCard({
           <p className="gcc-vram-drag-hint">
             {isDraggingThisHost
               ? t(`將「${dragItem.displayName}」放開於下方目標 GPU`, `Drop "${dragItem.displayName}" onto a target GPU below`)
-              : t('可拖曳左側模型或卡片標籤至此處指定 GPU', 'Drag any model row or badge here to pin to a GPU')}
+              : t('可拖曳模型或卡片標籤至此處指定 GPU', 'Drag any model row or badge here to pin to a GPU')}
           </p>
         </div>
         <span>{gpus.length} {t('張', gpus.length === 1 ? 'GPU' : 'GPUs')}</span>

@@ -281,6 +281,102 @@ def _allocate_free_port() -> int:
         return int(sock.getsockname()[1])
 
 
+_NOISE_LOG_RE = re.compile(
+    r'^(?:LMSTUDIO_STARTUP_ERROR:|'
+    r'\d+\.\d+\.\d+\.\d+\s+[IWE]\s+srv\s+|'
+    r'.*cleaning up before exit|'
+    r'.*exiting due to model loading error)',
+    re.IGNORECASE,
+)
+_CUDA_ALLOC_RE = re.compile(r'unable to allocate\s+CUDA(\d+)\s+buffer', re.IGNORECASE)
+_PATH_PREFIX_RE = re.compile(r"(?:[A-Za-z]:\\|/|~/)?[^\s:'\"]+[/\\]([^\s:'\"]+\.gguf)['\"]?\s*:?\s*", re.IGNORECASE)
+
+
+def _format_gpu_target(target_gpus: list[int] | None, cuda_index: int | None = None) -> str:
+    if target_gpus:
+        if cuda_index is not None and 0 <= cuda_index < len(target_gpus):
+            return f'GPU {target_gpus[cuda_index]:02d}'
+        if len(target_gpus) == 1:
+            return f'GPU {target_gpus[0]:02d}'
+        return 'GPU ' + '、'.join(f'{g:02d}' for g in target_gpus)
+    if cuda_index is not None:
+        return f'GPU {cuda_index:02d}'
+    return ''
+
+
+def _summarize_llama_error(
+    log_path: Path,
+    target_gpus: list[int] | None = None,
+    rc: int | None = None,
+) -> str:
+    try:
+        raw_text = log_path.read_text(encoding='utf-8', errors='replace').strip()
+    except OSError:
+        raw_text = ''
+    if raw_text:
+        tail_for_log = ' | '.join(line.strip() for line in raw_text.splitlines() if line.strip())[-600:]
+        log.warning('llama-server exited with code %s: %s', rc, tail_for_log)
+
+    lower = raw_text.lower()
+    cuda_match = _CUDA_ALLOC_RE.search(raw_text)
+    if cuda_match or any(
+        needle in lower
+        for needle in (
+            'out of memory',
+            'cuda error: out of memory',
+            'ggml_backend_cuda_buffer_type_alloc_buffer',
+            'failed to allocate',
+            'not enough memory',
+            'insufficient memory',
+        )
+    ):
+        cuda_idx = int(cuda_match.group(1)) if cuda_match else None
+        gpu_label = _format_gpu_target(target_gpus, cuda_idx)
+        if gpu_label:
+            return f'{gpu_label} 顯存不足，無法載入模型。請先卸載其他模型或改選其他 GPU。'
+        return '顯存不足，無法載入模型。請先卸載其他模型後再試。'
+
+    if 'failed to create context' in lower or 'kv cache' in lower:
+        return '顯存或記憶體不足，無法建立推論上下文，請調低 Context 長度或先釋放顯存。'
+
+    if any(
+        needle in lower
+        for needle in (
+            'failed to open gguf',
+            'unknown model architecture',
+            'invalid magic',
+            'no such file or directory',
+        )
+    ):
+        return '模型檔案無法讀取或不相容，請確認檔案完整且為支援的架構。'
+
+    # Try extracting structured startup error message if emitted by LM Studio's llama-server build.
+    for line in reversed(raw_text.splitlines()):
+        stripped = line.strip()
+        if stripped.startswith('LMSTUDIO_STARTUP_ERROR:'):
+            try:
+                payload = json.loads(stripped.split(':', 1)[1].strip())
+                msg = str(payload.get('message') or '').strip()
+                if msg:
+                    msg = _PATH_PREFIX_RE.sub('', msg).strip()
+                    return f'模型載入失敗：{msg[:180]}'
+            except (ValueError, TypeError):
+                pass
+
+    meaningful = [
+        line.strip()
+        for line in raw_text.splitlines()
+        if line.strip() and not _NOISE_LOG_RE.match(line.strip())
+    ]
+    if meaningful:
+        picked = _PATH_PREFIX_RE.sub('', meaningful[-1]).strip()
+        if picked:
+            return f'模型載入失敗：{picked[:180]}'
+    if rc is not None:
+        return f'模型載入失敗（程序異常結束，代碼 {rc}）。'
+    return '模型載入失敗。'
+
+
 def _tail_log_file(log_path: Path, max_chars: int = 400) -> str:
     try:
         text = log_path.read_text(encoding='utf-8', errors='replace').strip()
@@ -544,10 +640,9 @@ class LocalLlamaManager:
                 while time.monotonic() < deadline:
                     rc = proc.poll()
                     if rc is not None:
-                        tail = _tail_log_file(log_path)
+                        summary = _summarize_llama_error(log_path, normalized_gpus, rc)
                         self._cleanup_instance(inst)
-                        detail = f'：{tail}' if tail else ''
-                        raise RuntimeError(f'llama-server 載入模型失敗（exit {rc}）{detail}')
+                        raise RuntimeError(summary)
                     try:
                         res = probe.get('/health')
                         if res.status_code == 200:

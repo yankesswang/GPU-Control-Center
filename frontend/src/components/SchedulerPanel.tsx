@@ -33,13 +33,106 @@ import {
 import { useI18n } from '../i18n';
 import { Empty, Skeleton } from './ui';
 
+function resourceGuardLabel(code: string): string {
+  const labels: Record<string, string> = {
+    ram_pressure_guard: 'RAM 使用率過高 / RAM pressure',
+    ram_headroom_guard: '可用 RAM 不足 / Low available RAM',
+    memory_stall_guard: '記憶體停滯 / Memory stalls',
+    display_gpu_guard: '桌面 GPU 忙碌 / Display GPU busy',
+    external_inference_busy: 'ComfyUI 執行中 / ComfyUI active',
+  };
+  return labels[code] || code;
+}
+
 const MODE_ORDER: SchedulerPolicyMode[] = [
   'balanced',
+  'compute_first',
+  'idle_first',
+  'throughput_warm',
   'latency_first',
   'fair_share',
-  'throughput_warm',
   'thermal_eco',
 ];
+
+function idleStateLabel(state: string | undefined, t: (zh: string, en: string) => string): string {
+  switch (state) {
+    case 'idle':
+      return t('閒置', 'Idle');
+    case 'light':
+      return t('輕載', 'Light');
+    case 'busy':
+      return t('忙碌', 'Busy');
+    case 'occupied':
+      return t('佔用', 'Occupied');
+    default:
+      return '—';
+  }
+}
+
+function modelFitLabel(fit: string | undefined, t: (zh: string, en: string) => string): string | null {
+  switch (fit) {
+    case 'warm_resident':
+      return t('VRAM 常駐', 'Warm VRAM');
+    case 'cold_fits':
+      return t('顯存充裕', 'Fits VRAM');
+    case 'cold_evict':
+      return t('需置換顯存', 'Evicts VRAM');
+    case 'cold_spill':
+      return t('顯存溢出風險', 'Spill Risk');
+    default:
+      return null;
+  }
+}
+
+function cacheHitLabel(hit: string | null | undefined, t: (zh: string, en: string) => string): string | null {
+  switch (hit) {
+    case 'session':
+      return t('對話黏著', 'Session Sticky');
+    case 'prefix_deep':
+      return t('KV 深層前綴', 'KV Deep Prefix');
+    case 'prefix_turn':
+      return t('KV 對話前綴', 'KV Prefix');
+    case 'prefix_system':
+      return t('系統詞前綴', 'Sys Prefix');
+    default:
+      return null;
+  }
+}
+
+function breakdownKeyLabel(key: string, t: (zh: string, en: string) => string): string {
+  switch (key) {
+    case 'warm_affinity':
+      return t('熱命中', 'warm');
+    case 'cache_affinity':
+      return t('快取黏著', 'cache');
+    case 'compute':
+      return t('算力', 'compute');
+    case 'idle':
+      return t('閒置', 'idle');
+    case 'node_health':
+      return t('健康', 'health');
+    case 'reliability':
+      return t('穩定度', 'rel');
+    case 'fairness':
+      return t('公平', 'fair');
+    case 'priority':
+      return t('優先', 'prio');
+    case 'sla':
+      return 'SLA';
+    case 'deadline':
+      return t('截止', 'ddl');
+    case 'aging':
+      return t('老化', 'age');
+    case 'sjf':
+      return 'SJF';
+    case 'preference':
+      return t('偏好', 'pref');
+    case 'fallback_penalty':
+      return t('備援', 'fb');
+    default:
+      return key;
+  }
+}
 
 const SLA_OPTIONS: { value: SlaClass; zh: string; en: string }[] = [
   { value: 'realtime', zh: '即時 (realtime)', en: 'Realtime' },
@@ -119,10 +212,12 @@ export function SchedulerPanel({
   const [simTokens, setSimTokens] = useState('256');
   const [simDeadline, setSimDeadline] = useState('');
   const [simFallback, setSimFallback] = useState('');
+  const [simSessionId, setSimSessionId] = useState('');
   const [simBusy, setSimBusy] = useState(false);
   const [simResult, setSimResult] = useState<SchedulerSimulationResult | null>(null);
 
   useEffect(() => {
+    if (simModel === 'auto') return;
     if ((!simModel || !llmModels.some(m => m.id === simModel)) && llmModels.length > 0) {
       setSimModel(llmModels.find(m => m.available)?.id || llmModels[0].id);
     }
@@ -168,6 +263,9 @@ export function SchedulerPanel({
         weight_deadline: Number(nextPolicy.weight_deadline),
         weight_fairness: Number(nextPolicy.weight_fairness),
         weight_warm_affinity: Number(nextPolicy.weight_warm_affinity),
+        weight_cache_affinity: Number(nextPolicy.weight_cache_affinity ?? 1.6),
+        weight_compute: Number(nextPolicy.weight_compute ?? 1.8),
+        weight_idle: Number(nextPolicy.weight_idle ?? 2.2),
         weight_node_health: Number(nextPolicy.weight_node_health),
         weight_sjf: Number(nextPolicy.weight_sjf),
         aging_interval_s: Number(nextPolicy.aging_interval_s),
@@ -177,10 +275,19 @@ export function SchedulerPanel({
         thermal_soft_c: Number(nextPolicy.thermal_soft_c),
         thermal_hard_c: Number(nextPolicy.thermal_hard_c),
         vram_guard_pct: Number(nextPolicy.vram_guard_pct),
+        ram_guard_pct: Number(nextPolicy.ram_guard_pct),
+        ram_min_available_gb: Number(nextPolicy.ram_min_available_gb),
+        memory_psi_guard_pct: Number(nextPolicy.memory_psi_guard_pct),
+        protect_display_gpu: Boolean(nextPolicy.protect_display_gpu),
+        auto_resource_recovery: Boolean(nextPolicy.auto_resource_recovery),
+        recovery_idle_s: Number(nextPolicy.recovery_idle_s),
+        recovery_cooldown_s: Number(nextPolicy.recovery_cooldown_s),
         comfyui_busy_penalty: Number(nextPolicy.comfyui_busy_penalty),
         defer_batch_on_peak_tariff: Boolean(nextPolicy.defer_batch_on_peak_tariff),
         route_reservation_s: Number(nextPolicy.route_reservation_s),
         routing_margin: Number(nextPolicy.routing_margin),
+        circuit_breaker_threshold: Number(nextPolicy.circuit_breaker_threshold ?? 3),
+        circuit_breaker_cooldown_s: Number(nextPolicy.circuit_breaker_cooldown_s ?? 60),
       };
       const updated = await api<SchedulerPolicy>('/scheduler/policy', 'PUT', payload);
       setDraft(updated);
@@ -230,6 +337,7 @@ export function SchedulerPanel({
       };
       if (simDeadline.trim()) body.deadline_seconds = Number(simDeadline);
       if (simFallback.trim()) body.fallback_models = [simFallback.trim()];
+      if (simSessionId.trim()) body.session_id = simSessionId.trim();
       const res = await api<SchedulerSimulationResult>('/scheduler/simulate', 'POST', body);
       setSimResult(res);
     } catch (e) {
@@ -368,10 +476,13 @@ export function SchedulerPanel({
           <div className="gcc-sched-tuning">
             <div className="gcc-sched-weight-grid">
               {[
-                { key: 'weight_priority', zh: '優先級 & SLA 權重', en: 'Priority & SLA' },
-                { key: 'weight_fairness', zh: '多服務公平權重', en: 'Fair-Share Weight' },
                 { key: 'weight_warm_affinity', zh: '常駐模型熱命中權重', en: 'Warm Affinity' },
-                { key: 'weight_node_health', zh: 'GPU 健康度權重', en: 'Node Health' },
+                { key: 'weight_cache_affinity', zh: 'KV-Cache / 對話黏著權重', en: 'KV-Cache / Session Sticky' },
+                { key: 'weight_idle', zh: '節點閒置度權重', en: 'Node Idleness' },
+                { key: 'weight_compute', zh: '算力與實測速度權重', en: 'Compute & Speed' },
+                { key: 'weight_node_health', zh: 'GPU 溫控健康權重', en: 'Node Health' },
+                { key: 'weight_fairness', zh: '多服務公平權重', en: 'Fair-Share Weight' },
+                { key: 'weight_priority', zh: '優先級 & SLA 權重', en: 'Priority & SLA' },
                 { key: 'weight_deadline', zh: '截止時間緊急度權重', en: 'Deadline Urgency' },
                 { key: 'weight_aging', zh: '防餓死老化權重', en: 'Wait Aging' },
                 { key: 'weight_sjf', zh: '短任務優先 (SJF)', en: 'Short-Job-First' },
@@ -435,7 +546,27 @@ export function SchedulerPanel({
                   max={20}
                   step={0.1}
                   value={draft.routing_margin}
-                  onChange={e => updateDraft({ routing_margin: Math.max(0.1, Number(e.target.value) || 1.5) })}
+                  onChange={e => updateDraft({ routing_margin: Math.max(0.1, Number(e.target.value) || 1.0) })}
+                />
+              </label>
+              <label className="gcc-field">
+                <span>{t('連續失敗熔斷次數（0=停用）', 'Circuit Breaker Failures (0=off)')}</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={20}
+                  value={draft.circuit_breaker_threshold ?? 3}
+                  onChange={e => updateDraft({ circuit_breaker_threshold: Math.max(0, Number(e.target.value) || 0) })}
+                />
+              </label>
+              <label className="gcc-field">
+                <span>{t('熔斷冷卻秒數（秒）', 'Circuit Cooldown (s)')}</span>
+                <input
+                  type="number"
+                  min={5}
+                  max={3600}
+                  value={draft.circuit_breaker_cooldown_s ?? 60}
+                  onChange={e => updateDraft({ circuit_breaker_cooldown_s: Math.max(5, Number(e.target.value) || 60) })}
                 />
               </label>
               <label className="gcc-field">
@@ -449,7 +580,7 @@ export function SchedulerPanel({
                 />
               </label>
               <label className="gcc-field">
-                <span>{t('暫緩批次硬溫控 (°C)', 'Thermal Hard Guard (°C)')}</span>
+                <span>{t('所有推論硬溫控 (°C)', 'Inference Thermal Hard Guard (°C)')}</span>
                 <input
                   type="number"
                   min={55}
@@ -467,6 +598,41 @@ export function SchedulerPanel({
                   value={draft.vram_guard_pct}
                   onChange={e => updateDraft({ vram_guard_pct: Number(e.target.value) || 94 })}
                 />
+              </label>
+              <label className="gcc-field">
+                <span>{t('RAM 使用率上限 (%)', 'RAM Usage Guard (%)')}</span>
+                <input type="number" min={50} max={100} value={draft.ram_guard_pct}
+                  onChange={e => updateDraft({ ram_guard_pct: Number(e.target.value) })} />
+              </label>
+              <label className="gcc-field">
+                <span>{t('保留可用 RAM (GiB)', 'Available RAM Reserve (GiB)')}</span>
+                <input type="number" min={0} max={1024} step={0.5} value={draft.ram_min_available_gb}
+                  onChange={e => updateDraft({ ram_min_available_gb: Number(e.target.value) })} />
+              </label>
+              <label className="gcc-field">
+                <span>{t('記憶體停滯 PSI 上限 (%，0 關閉)', 'Memory Stall PSI Guard (%, 0 disables)')}</span>
+                <input type="number" min={0} max={100} value={draft.memory_psi_guard_pct}
+                  onChange={e => updateDraft({ memory_psi_guard_pct: Number(e.target.value) })} />
+              </label>
+              <label className="gcc-sched-checkbox">
+                <input type="checkbox" checked={draft.protect_display_gpu}
+                  onChange={e => updateDraft({ protect_display_gpu: e.target.checked })} />
+                <span>{t('桌面 GPU 高負載時暫緩新推論', 'Defer new inference while the display GPU is under pressure')}</span>
+              </label>
+              <label className="gcc-sched-checkbox">
+                <input type="checkbox" checked={draft.auto_resource_recovery}
+                  onChange={e => updateDraft({ auto_resource_recovery: e.target.checked })} />
+                <span>{t('資源不足時自動釋放閒置模型／快取', 'Automatically release idle models/cache under resource pressure')}</span>
+              </label>
+              <label className="gcc-field">
+                <span>{t('自動調整前閒置時間 (秒)', 'Idle Time Before Recovery (s)')}</span>
+                <input type="number" min={10} max={3600} value={draft.recovery_idle_s}
+                  onChange={e => updateDraft({ recovery_idle_s: Number(e.target.value) })} />
+              </label>
+              <label className="gcc-field">
+                <span>{t('自動調整冷卻時間 (秒)', 'Recovery Cooldown (s)')}</span>
+                <input type="number" min={10} max={3600} value={draft.recovery_cooldown_s}
+                  onChange={e => updateDraft({ recovery_cooldown_s: Number(e.target.value) })} />
               </label>
               <label className="gcc-sched-checkbox">
                 <input
@@ -536,19 +702,57 @@ export function SchedulerPanel({
                   <div className="gcc-sched-node-top">
                     <div>
                       <strong>{n.name}</strong>
-                      <small>{n.ready_slot ? t('可接單', 'Ready') : !n.online ? t('離線', 'Offline') : n.maintenance ? t('維護中', 'Maintenance') : t('工作槽佔用', 'Slot Occupied')}</small>
+                      <small>{n.ready_slot ? ((n.resource_guard_blockers || []).length > 0 || n.thermal_hard_blocked ? t('保護中', 'Guarded') : t('可接單', 'Ready')) : !n.online ? t('離線', 'Offline') : n.maintenance ? t('維護中', 'Maintenance') : t('工作槽佔用', 'Slot Occupied')}</small>
                     </div>
                     <span className={`gcc-grade-pill ${n.health_score >= 0.55 ? 'is-healthy' : n.health_score >= 0.2 ? 'is-watch' : 'is-hot'}`}>
                       {t('健康', 'Health')} {(n.health_score * 100).toFixed(0)}
                     </span>
                   </div>
                   <div className="gcc-host-summary-metrics">
+                    <span>
+                      {t('算力', 'Compute')}{' '}
+                      <b>{n.compute_score != null ? (n.compute_score * 100).toFixed(0) : '—'}</b>
+                      {n.observed_tps != null && (
+                        <> · {n.observed_tps.toFixed(1)} tok/s</>
+                      )}
+                      {n.observed_ttft_ms != null && (
+                        <> · TTFT {n.observed_ttft_ms.toFixed(0)}ms</>
+                      )}
+                      {n.observed_tps == null && n.observed_ttft_ms == null && n.primary_gpu_name && (
+                        <> · {n.primary_gpu_name}</>
+                      )}
+                    </span>
+                    <span>
+                      {t('閒置度', 'Idle')}{' '}
+                      <b>
+                        {n.idle_score != null ? `${(n.idle_score * 100).toFixed(0)}%` : '—'} ({idleStateLabel(n.idle_state, t)})
+                      </b>
+                    </span>
+                    {n.circuit_state === 'open' && (
+                      <span className="gcc-sched-err">
+                        {t('熔斷冷卻中', 'Circuit Open')} {Math.ceil(n.circuit_cooldown_remaining_s || 0)}s
+                      </span>
+                    )}
+                    {n.circuit_state === 'half_open' && (
+                      <span className="gcc-sched-warn">{t('熔斷半開探測', 'Circuit Half-Open')}</span>
+                    )}
+                  </div>
+                  <div className="gcc-host-summary-metrics">
                     <span>VRAM <b>{n.vram_used_pct != null ? `${n.vram_used_pct.toFixed(0)}%` : '—'}</b></span>
                     <span>Util <b>{n.avg_util_pct != null ? `${n.avg_util_pct.toFixed(0)}%` : '—'}</b></span>
                     <span><Thermometer size={12} /> <b>{n.max_temp_c != null ? `${n.max_temp_c.toFixed(0)}°C` : '—'}</b></span>
                     {n.comfyui_running > 0 && <span className="gcc-sched-warn"><Fire size={12} /> ComfyUI {n.comfyui_running}</span>}
+                    {n.vram_pressure_high && <span className="gcc-sched-warn">{t('冷載入暫緩', 'Cold loads deferred')}</span>}
                     {n.thermal_hard_blocked && <span className="gcc-sched-err">{t('硬溫控觸發', 'Thermal Guard')}</span>}
                   </div>
+                  <div className="gcc-host-summary-metrics">
+                    <span>{t('可用 RAM', 'Available RAM')} <b>{n.ram_available_gb != null ? `${n.ram_available_gb.toFixed(1)} GiB` : t('未回報', 'Unknown')}</b></span>
+                    <span>Memory PSI <b>{n.memory_psi_some_avg10 != null ? `${n.memory_psi_some_avg10.toFixed(1)}%` : '—'}</b></span>
+                  </div>
+                  {(n.resource_guard_blockers || []).length > 0 && (
+                    <p className="gcc-sched-err">{t('資源保護：自動調整或等待資源恢復', 'Resource guard: recovering or waiting for resources')} · {n.resource_guard_blockers.map(resourceGuardLabel).join(' · ')}</p>
+                  )}
+                  {n.resource_recovery_supported && <small>{t('支援自動釋放閒置模型；調整紀錄可在任務清單查看', 'Idle-model recovery supported; see Jobs for recovery actions')}</small>}
                   {n.warm_models.length > 0 && (
                     <div className="gcc-sched-warm-row">
                       <span className="gcc-sched-warm-label"><Sparkle size={12} /> {t('熱命中常駐', 'Warm')}:</span>
@@ -664,10 +868,10 @@ export function SchedulerPanel({
                       <strong className="gcc-sched-score">{item.score.toFixed(2)}</strong>
                       <div className="gcc-sched-breakdown">
                         {Object.entries(item.breakdown)
-                          .filter(([k, v]) => k !== 'total' && Math.abs(Number(v)) >= 0.05)
-                          .slice(0, 5)
+                          .filter(([k, v]) => k !== 'total' && k !== 'node_fit' && Math.abs(Number(v)) >= 0.05)
+                          .slice(0, 6)
                           .map(([k, v]) => (
-                            <span key={k}>{k}: {Number(v) >= 0 ? `+${Number(v).toFixed(1)}` : Number(v).toFixed(1)}</span>
+                            <span key={k}>{breakdownKeyLabel(k, t)}: {Number(v) >= 0 ? `+${Number(v).toFixed(1)}` : Number(v).toFixed(1)}</span>
                           ))}
                       </div>
                     </td>
@@ -700,6 +904,9 @@ export function SchedulerPanel({
           <label className="gcc-field">
             <span>{t('模型', 'Model')}</span>
             <select value={simModel} onChange={e => setSimModel(e.target.value)}>
+              {llmModels.length > 0 && (
+                <option value="auto">{t('auto（動態跨節點自動選機）', 'auto (Dynamic cross-host routing)')}</option>
+              )}
               {llmModels.map(m => (
                 <option key={m.id} value={m.id}>{m.display_name || m.id}</option>
               ))}
@@ -737,6 +944,10 @@ export function SchedulerPanel({
               ))}
             </select>
           </label>
+          <label className="gcc-field">
+            <span>{t('對話 Session ID（選填）', 'Session ID (opt)')}</span>
+            <input value={simSessionId} onChange={e => setSimSessionId(e.target.value)} maxLength={128} placeholder="chat-001" />
+          </label>
           <div className="gcc-sched-sim-submit">
             <button type="submit" className="gcc-button gcc-button--primary" disabled={simBusy || !simModel}>
               {simBusy ? <CircleNotch size={16} className="gcc-spin" /> : <Play size={16} />}
@@ -760,35 +971,49 @@ export function SchedulerPanel({
                       <th>{t('候選主機', 'Candidate Host')}</th>
                       <th>{t('模型', 'Model')}</th>
                       <th>{t('狀態 / 阻擋', 'Status / Blockers')}</th>
-                      <th>{t('健康度 / 溫度 / VRAM', 'Health / Temp / VRAM')}</th>
+                      <th>{t('算力 / 閒置 / 健康 / VRAM', 'Compute / Idle / Health / VRAM')}</th>
                       <th>{t('總評分與細項', 'Score & Breakdown')}</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {simResult.candidates.map(c => (
+                    {simResult.candidates.map(c => {
+                      const fitText = !c.warm_hit ? modelFitLabel(c.model_fit, t) : null;
+                      const cacheText = cacheHitLabel(c.cache_hit, t);
+                      return (
                       <tr key={c.node_id} className={c.recommended ? 'is-recommended-row' : undefined}>
                         <td>
                           <strong>{c.node_name}</strong>
                           {c.recommended && <span className="gcc-sched-pill is-dispatch">{t('勝出', 'Winner')}</span>}
                           {c.warm_hit && <span className="gcc-sched-pill is-yield">{t('熱命中', 'Warm')}</span>}
+                          {cacheText && <span className="gcc-sched-pill is-dispatch">{cacheText}</span>}
+                          {fitText && <span className="gcc-sched-pill is-neutral">{fitText}</span>}
                         </td>
-                        <td><code>{c.effective_model.replace(/^(ollama|lmstudio):/, '')}</code></td>
+                        <td><code>{c.effective_model.replace(/^(ollama|lmstudio|vllm|llamacpp):/, '')}</code></td>
                         <td>{c.runnable ? t('可立即執行', 'Runnable') : c.blockers.map(b => blockerLabel(b)).join(', ')}</td>
                         <td>
-                          {(c.health_score * 100).toFixed(0)} · {c.max_temp_c != null ? `${c.max_temp_c}°C` : '—'} · {c.vram_used_pct != null ? `${c.vram_used_pct}%` : '—'}
+                          {c.compute_score != null ? `${(c.compute_score * 100).toFixed(0)}` : '—'}
+                          {c.observed_model_tps != null ? ` (${c.observed_model_tps.toFixed(0)}t/s)` : ''}
+                          {c.observed_model_ttft_ms != null ? ` ${c.observed_model_ttft_ms.toFixed(0)}ms` : ''}
+                          {' · '}
+                          {c.idle_score != null ? `${(c.idle_score * 100).toFixed(0)}%` : '—'}
+                          {' · '}
+                          {(c.health_score * 100).toFixed(0)}
+                          {' · '}
+                          {c.vram_used_pct != null ? `${c.vram_used_pct}%` : '—'}
                         </td>
                         <td>
                           <strong className="gcc-sched-score">{c.score.toFixed(2)}</strong>
                           <div className="gcc-sched-breakdown">
                             {Object.entries(c.breakdown)
-                              .filter(([k, v]) => k !== 'total' && Math.abs(Number(v)) >= 0.05)
+                              .filter(([k, v]) => k !== 'total' && k !== 'node_fit' && Math.abs(Number(v)) >= 0.05)
                               .map(([k, v]) => (
-                                <span key={k}>{k}: {Number(v) >= 0 ? `+${Number(v).toFixed(1)}` : Number(v).toFixed(1)}</span>
+                                <span key={k}>{breakdownKeyLabel(k, t)}: {Number(v) >= 0 ? `+${Number(v).toFixed(1)}` : Number(v).toFixed(1)}</span>
                               ))}
                           </div>
                         </td>
                       </tr>
-                    ))}
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>

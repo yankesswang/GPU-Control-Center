@@ -1,4 +1,4 @@
-"""Per-host operation password hashing and signed short-lived unlock sessions."""
+"""Per-host operation password hashing and signed unlock sessions."""
 import base64
 from datetime import datetime, timezone
 import hashlib
@@ -14,6 +14,7 @@ from fastapi import HTTPException, Request, Response
 COOKIE_NAME = 'gcc_host_auth'
 HEADER_NAME = 'X-Host-Auth-Token'
 DEFAULT_TTL_SECONDS = 1800  # 30 minutes
+REMEMBER_BROWSER_SECONDS = 365 * 86400
 MAX_COOKIE_NODES = 50
 RATE_LIMIT_WINDOW_SECONDS = 60
 RATE_LIMIT_MAX_FAILURES = 5
@@ -128,7 +129,7 @@ def _write_cookie_entries(request: Request, response: Response, entries: dict[st
         keep = sorted(pruned.items(), key=lambda item: item[1][1], reverse=True)[:MAX_COOKIE_NODES]
         pruned = dict(keep)
     if not pruned:
-        response.delete_cookie(COOKIE_NAME, path='/api', samesite='lax')
+        clear_browser_unlocks(request, response)
         return
     max_exp = max(exp for _, exp in pruned.values())
     max_age = max(1, int(max_exp - now_ts))
@@ -144,13 +145,21 @@ def _write_cookie_entries(request: Request, response: Response, entries: dict[st
     )
 
 
-def issue_unlock(request: Request, response: Response, node_id: str, auth_version: int) -> tuple[str, str, int]:
-    """Grant a short-lived unlock for `node_id` via HttpOnly cookie and single-host token."""
+def clear_browser_unlocks(request: Request, response: Response) -> None:
+    response.delete_cookie(COOKIE_NAME, path='/api', samesite='lax',
+                           httponly=True, secure=_is_secure_request(request))
+
+
+def issue_unlock(
+    request: Request, response: Response, node_id: str, auth_version: int, *, remember_browser: bool = False,
+) -> tuple[str, str, int]:
+    """Issue a signed browser cookie and a separate, short-lived API token."""
     now_ts = time.time()
     ttl = ttl_seconds()
     exp = int(now_ts + ttl)
     entries = _read_cookie_entries(request, now_ts)
-    entries[node_id] = (auth_version, exp)
+    cookie_exp = int(now_ts + REMEMBER_BROWSER_SECONDS) if remember_browser else exp
+    entries[node_id] = (auth_version, cookie_exp)
     _write_cookie_entries(request, response, entries, now_ts)
     single_token = _sign_payload({'n': node_id, 'v': auth_version, 'e': exp})
     expires_at = datetime.fromtimestamp(exp, tz=timezone.utc).isoformat()

@@ -42,7 +42,7 @@ from .mcp_auth import (
     role_allows,
 )
 from .models import Event, Job, JobArtifact, McpToken, Node, now
-from .scheduler import check_admission
+from .scheduler import check_admission, compute_cache_routing_keys, normalize_model_key, pick_best_candidate_model
 from .webhooks import validate_webhook_url
 
 router = APIRouter()
@@ -268,7 +268,18 @@ def _online_nodes_snapshot() -> tuple[list[Node], dict[str, str]]:
     return online_nodes, preferred_runtimes
 
 
-def _resolve_llm_model(requested: str | None) -> str:
+def _resolve_llm_candidates(
+    requested: str | None,
+    *,
+    source: str = 'api',
+    preferred_node_id: str | None = None,
+) -> tuple[str, list[str]]:
+    """Resolve an LLM request into (primary_model_id, candidate_model_ids).
+
+    When the caller asks for 'auto' or an unprefixed model name present across
+    multiple runtimes/hosts, returns all matching available LLM candidates and
+    picks the live-optimal initial primary via the central dynamic scheduler.
+    """
     catalog = main.models()
     _, preferred_runtimes = _online_nodes_snapshot()
 
@@ -294,23 +305,41 @@ def _resolve_llm_model(requested: str | None) -> str:
         if not candidates:
             raise HTTPException(503, 'No available LLM model on online hosts')
         candidates.sort(key=sort_key)
-        return candidates[0]['id']
+        candidate_ids = [m['id'] for m in candidates]
+        with main.Session() as db:
+            primary = pick_best_candidate_model(
+                db, candidate_ids, source=source, preferred_node_id=preferred_node_id
+            )
+        ordered = [primary] + [mid for mid in candidate_ids if mid != primary]
+        return primary, ordered
 
     by_id = {m['id']: m for m in catalog}
     if req in by_id:
         spec = by_id[req]
         if spec.get('model_type', 'llm') != 'llm':
             raise HTTPException(422, f"Model '{req}' does not support text generation")
-        return spec['id']
+        return spec['id'], [spec['id']]
 
+    req_norm = normalize_model_key(req)
     llm_matches = [
         m for m in catalog
         if m.get('model_type', 'llm') == 'llm'
-        and req in {m.get('name'), m.get('display_name'), m.get('runtime_model')}
+        and (
+            req in {m.get('name'), m.get('display_name'), m.get('runtime_model')}
+            or (req_norm and normalize_model_key(m.get('id')) == req_norm)
+        )
     ]
     if llm_matches:
         llm_matches.sort(key=sort_key)
-        return llm_matches[0]['id']
+        candidate_ids = [m['id'] for m in llm_matches]
+        if len(candidate_ids) > 1:
+            with main.Session() as db:
+                primary = pick_best_candidate_model(
+                    db, candidate_ids, source=source, preferred_node_id=preferred_node_id
+                )
+            ordered = [primary] + [mid for mid in candidate_ids if mid != primary]
+            return primary, ordered
+        return candidate_ids[0], candidate_ids
 
     non_llm_matches = [
         m for m in catalog
@@ -324,6 +353,11 @@ def _resolve_llm_model(requested: str | None) -> str:
         422,
         f"Unknown LLM model: '{req}'. Query GET /v1/models or GET /api/v1/models for available models.",
     )
+
+
+def _resolve_llm_model(requested: str | None) -> str:
+    primary, _ = _resolve_llm_candidates(requested)
+    return primary
 
 
 def _resolve_image_model(requested: str | None, *, is_workflow: bool = False) -> str:
@@ -760,6 +794,7 @@ class OpenAIChatRequest(BaseModel):
     preferred_node_id: str | None = Field(default=None, max_length=100)
     fallback_models: list[str] | None = Field(default=None, max_length=5)
     allow_defer: bool | None = None
+    session_id: str | None = Field(default=None, max_length=128)
     timeout_seconds: float | None = Field(default=None, ge=5.0, le=600.0)
     webhook_url: str | None = Field(default=None, max_length=1000)
     webhook_secret: str | None = Field(default=None, max_length=256)
@@ -828,6 +863,7 @@ class NativeTextGenerateRequest(BaseModel):
     preferred_node_id: str | None = Field(default=None, max_length=100)
     fallback_models: list[str] | None = Field(default=None, max_length=5)
     allow_defer: bool | None = None
+    session_id: str | None = Field(default=None, max_length=128)
     wait: bool = True
     timeout_seconds: float = Field(default=180.0, ge=5.0, le=600.0)
     webhook_url: str | None = Field(default=None, max_length=1000)
@@ -881,6 +917,7 @@ class UnifiedJobSubmitRequest(BaseModel):
     preferred_node_id: str | None = Field(default=None, max_length=100)
     fallback_models: list[str] | None = Field(default=None, max_length=5)
     allow_defer: bool | None = None
+    session_id: str | None = Field(default=None, max_length=128)
     timeout_seconds: float | None = Field(default=None, ge=5.0, le=600.0)
     webhook_url: str | None = Field(default=None, max_length=1000)
     webhook_secret: str | None = Field(default=None, max_length=256)
@@ -1113,9 +1150,17 @@ async def openai_chat_completions(
     x_gcc_fallback_models: str | None = Header(default=None, alias='X-GCC-Fallback-Models'),
     x_gcc_timeout_seconds: str | None = Header(default=None, alias='X-GCC-Timeout-Seconds'),
     x_gcc_source: str | None = Header(default=None, alias='X-GCC-Source'),
+    x_gcc_session_id: str | None = Header(default=None, alias='X-GCC-Session-ID'),
     idempotency_key: str | None = Header(default=None, alias='Idempotency-Key'),
 ):
-    resolved_model = _resolve_llm_model(body.model)
+    preferred_node_id = body.preferred_node_id or (x_gcc_preferred_node.strip() if x_gcc_preferred_node else None)
+    session_id = (body.session_id.strip() if body.session_id and body.session_id.strip() else None) or (
+        x_gcc_session_id.strip() if x_gcc_session_id and x_gcc_session_id.strip() else None
+    )
+    source = _resolve_source(caller, body.source, x_gcc_source)
+    resolved_model, candidate_models = _resolve_llm_candidates(
+        body.model, source=source, preferred_node_id=preferred_node_id
+    )
     sla_class = body.sla_class or _parse_sla_header(x_gcc_sla)
     priority = (
         body.priority
@@ -1127,7 +1172,6 @@ async def openai_chat_completions(
         if body.deadline_seconds is not None
         else _parse_optional_int_header(x_gcc_deadline_seconds, 'X-GCC-Deadline-Seconds', 5, 86400)
     )
-    preferred_node_id = body.preferred_node_id or (x_gcc_preferred_node.strip() if x_gcc_preferred_node else None)
     raw_fallbacks = body.fallback_models if body.fallback_models is not None else _parse_csv_header(x_gcc_fallback_models)
     fallbacks = _normalize_fallback_models(raw_fallbacks, resolved_model)
     timeout_s = (
@@ -1135,7 +1179,6 @@ async def openai_chat_completions(
         if body.timeout_seconds is not None
         else (_parse_optional_float_header(x_gcc_timeout_seconds, 'X-GCC-Timeout-Seconds', 5.0, 600.0) or 180.0)
     )
-    source = _resolve_source(caller, body.source, x_gcc_source)
 
     messages = [m.model_dump(exclude_none=True) for m in body.messages]
     prompt_preview = _extract_prompt_preview(messages)
@@ -1148,6 +1191,14 @@ async def openai_chat_completions(
         'max_tokens': body.max_tokens,
         'timeout_seconds': timeout_s,
     }
+    if len(candidate_models) > 1:
+        params['candidate_models'] = candidate_models
+        params['requested_model'] = (body.model or 'auto').strip()
+    if session_id:
+        params['session_id'] = session_id[:128]
+    chat_cache_keys = compute_cache_routing_keys(params)
+    if chat_cache_keys.get('session_hash') or chat_cache_keys.get('prefix_hashes'):
+        params['cache_routing'] = chat_cache_keys
     if body.temperature is not None:
         params['temperature'] = body.temperature
     if body.top_p is not None:
@@ -1277,6 +1328,7 @@ async def openai_chat_completions(
             'node_id': final_job.get('node_id'),
             'source': final_job.get('source'),
             'tokens_per_second': result.get('tokens_per_second'),
+            'ttft_ms': result.get('ttft_ms'),
             'total_duration_ms': result.get('total_duration_ms'),
         },
     }
@@ -1529,6 +1581,7 @@ async def api_v1_text_generate(
     body: NativeTextGenerateRequest,
     caller: ApiCaller = Depends(require_api_role('infer')),
     x_gcc_source: str | None = Header(default=None, alias='X-GCC-Source'),
+    x_gcc_session_id: str | None = Header(default=None, alias='X-GCC-Session-ID'),
     idempotency_key: str | None = Header(default=None, alias='Idempotency-Key'),
 ):
     has_messages = bool(body.messages)
@@ -1536,9 +1589,14 @@ async def api_v1_text_generate(
     if not has_messages and not has_prompt:
         raise HTTPException(422, 'Either prompt or messages is required')
 
-    resolved_model = _resolve_llm_model(body.model)
-    fallbacks = _normalize_fallback_models(body.fallback_models, resolved_model)
     source = _resolve_source(caller, body.source, x_gcc_source)
+    session_id = (body.session_id.strip() if body.session_id and body.session_id.strip() else None) or (
+        x_gcc_session_id.strip() if x_gcc_session_id and x_gcc_session_id.strip() else None
+    )
+    resolved_model, candidate_models = _resolve_llm_candidates(
+        body.model, source=source, preferred_node_id=body.preferred_node_id
+    )
+    fallbacks = _normalize_fallback_models(body.fallback_models, resolved_model)
 
     messages_dicts = [m.model_dump(exclude_none=True) for m in body.messages] if body.messages else None
     prompt_preview = (
@@ -1558,10 +1616,18 @@ async def api_v1_text_generate(
         'max_tokens': body.max_tokens,
         'timeout_seconds': body.timeout_seconds,
     }
+    if len(candidate_models) > 1:
+        params['candidate_models'] = candidate_models
+        params['requested_model'] = (body.model or 'auto').strip()
+    if session_id:
+        params['session_id'] = session_id[:128]
     if messages_dicts:
         params['messages'] = messages_dicts
     if body.system_prompt and body.system_prompt.strip():
         params['system_prompt'] = body.system_prompt.strip()
+    text_cache_keys = compute_cache_routing_keys(params)
+    if text_cache_keys.get('session_hash') or text_cache_keys.get('prefix_hashes'):
+        params['cache_routing'] = text_cache_keys
     if body.temperature is not None:
         params['temperature'] = body.temperature
     if body.top_p is not None:
@@ -1642,6 +1708,7 @@ async def api_v1_text_generate(
             else (result.get('completion_tokens') if result else None)
         ),
         'tokens_per_second': result.get('tokens_per_second') if result else None,
+        'ttft_ms': result.get('ttft_ms') if result else None,
         'result': result,
         'error': final_job.get('error'),
         'job': final_job,
@@ -1750,16 +1817,22 @@ def api_v1_submit_job(
     body: UnifiedJobSubmitRequest,
     caller: ApiCaller = Depends(require_api_role('infer')),
     x_gcc_source: str | None = Header(default=None, alias='X-GCC-Source'),
+    x_gcc_session_id: str | None = Header(default=None, alias='X-GCC-Session-ID'),
     idempotency_key: str | None = Header(default=None, alias='Idempotency-Key'),
 ):
     source = _resolve_source(caller, body.source, x_gcc_source)
+    session_id = (body.session_id.strip() if body.session_id and body.session_id.strip() else None) or (
+        x_gcc_session_id.strip() if x_gcc_session_id and x_gcc_session_id.strip() else None
+    )
 
     if body.task_type == 'text_generate':
         has_messages = bool(body.messages)
         has_prompt = bool(body.prompt and body.prompt.strip())
         if not has_messages and not has_prompt:
             raise HTTPException(422, 'Either prompt or messages is required for text_generate')
-        resolved_model = _resolve_llm_model(body.model or 'auto')
+        resolved_model, candidate_models = _resolve_llm_candidates(
+            body.model or 'auto', source=source, preferred_node_id=body.preferred_node_id
+        )
         fallbacks = _normalize_fallback_models(body.fallback_models, resolved_model)
         messages_dicts = [m.model_dump(exclude_none=True) for m in body.messages] if body.messages else None
         prompt_preview = body.prompt.strip() if has_prompt else _extract_prompt_preview(messages_dicts or [])
@@ -1774,10 +1847,18 @@ def api_v1_submit_job(
             'max_tokens': body.max_tokens,
             'timeout_seconds': body.timeout_seconds or 180.0,
         }
+        if len(candidate_models) > 1:
+            params['candidate_models'] = candidate_models
+            params['requested_model'] = (body.model or 'auto').strip()
+        if session_id:
+            params['session_id'] = session_id[:128]
         if messages_dicts:
             params['messages'] = messages_dicts
         if body.system_prompt and body.system_prompt.strip():
             params['system_prompt'] = body.system_prompt.strip()
+        unified_cache_keys = compute_cache_routing_keys(params)
+        if unified_cache_keys.get('session_hash') or unified_cache_keys.get('prefix_hashes'):
+            params['cache_routing'] = unified_cache_keys
         if body.temperature is not None:
             params['temperature'] = body.temperature
         if body.top_p is not None:

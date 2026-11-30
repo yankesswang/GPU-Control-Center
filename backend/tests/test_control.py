@@ -99,6 +99,38 @@ def test_maintenance_survives_heartbeat(client):
     assert claim(client)
 
 
+def test_host_rename_survives_heartbeat(client):
+    register(client)
+    response = client.patch('/api/nodes/test-node/name', json={'name': '  Emily 的電腦  '})
+    assert response.status_code == 200
+    assert response.json()['name'] == 'Emily 的電腦'
+    assert response.json()['id'] == 'test-node'
+    register(client)
+    node = client.get('/api/nodes').json()[0]
+    assert node['name'] == 'Emily 的電腦'
+    new_job(client)
+    assert claim(client)['node_id'] == 'test-node'
+
+
+@pytest.mark.parametrize('name', ['', '   ', 'x' * 101])
+def test_host_rename_rejects_invalid_names(client, name):
+    register(client)
+    assert client.patch('/api/nodes/test-node/name', json={'name': name}).status_code == 422
+    assert client.get('/api/nodes').json()[0]['name'] == 'test-node'
+
+
+def test_host_rename_missing_node(client):
+    assert client.patch('/api/nodes/missing/name', json={'name': 'New name'}).status_code == 404
+
+
+def test_unedited_host_name_still_follows_agent(client):
+    register(client)
+    response = client.put('/api/agent/nodes/test-node', headers=AUTH,
+                          json={'name': 'Updated agent name', 'mode': 'demo'})
+    assert response.status_code == 200
+    assert client.get('/api/nodes').json()[0]['name'] == 'Updated agent name'
+
+
 def test_cancel_requires_agent_ack_and_retry_creates_new_job(client):
     register(client)
     new_job(client)
@@ -445,6 +477,24 @@ def test_model_aliases_persist_across_heartbeat_and_clear(client):
     assert client.patch('/api/nodes/host/model-aliases', json={'model': 'invalid', 'alias': 'x'}).status_code == 422
 
 
+def test_model_notes_override_and_reset(client):
+    register_host(client)
+    res = client.patch('/api/nodes/host/model-notes', json={'model': 'comfyui:s3.safetensors', 'summary': ' 影片生成 ', 'tags': ['W4A8', ' ', 'W4A8', 'S3']})
+    assert res.status_code == 200
+    assert res.json()['model_notes'] == {'comfyui:s3.safetensors': {'summary': '影片生成', 'tags': ['W4A8', 'S3']}}
+    # Survives heartbeat updates
+    register_host(client)
+    assert client.get('/api/nodes').json()[0]['model_notes']['comfyui:s3.safetensors']['summary'] == '影片生成'
+    # Partial override keeps only provided fields
+    partial = client.patch('/api/nodes/host/model-notes', json={'model': 'comfyui:s3.safetensors', 'tags': []})
+    assert partial.json()['model_notes'] == {'comfyui:s3.safetensors': {'tags': []}}
+    # Reset restores auto-derived description
+    reset = client.patch('/api/nodes/host/model-notes', json={'model': 'comfyui:s3.safetensors', 'reset': True})
+    assert reset.json()['model_notes'] == {}
+    assert client.patch('/api/nodes/host/model-notes', json={'model': 'invalid', 'summary': 'x'}).status_code == 422
+    assert client.patch('/api/nodes/host/model-notes', json={'model': 'comfyui:a', 'tags': ['x' * 41]}).status_code == 422
+
+
 def test_hidden_models_batch_update_and_persistence(client):
     register_host(client)
     res = client.patch('/api/nodes/host/hidden-models', json={'hide': ['lmstudio:test', 'comfyui:s3.safetensors']})
@@ -643,6 +693,31 @@ def test_add_remote_host_with_password_protects_model_actions(client, remote_tra
         json={'model': 'lmstudio:remote', 'action': 'load'},
     )
     assert header_job.status_code == 201, header_job.text
+
+
+def test_remember_browser_keeps_unlock_after_api_token_expires(client, remote_transport, monkeypatch):
+    from types import SimpleNamespace
+    import time
+
+    monkeypatch.setenv('HOST_AUTH_TTL_SECONDS', '60')
+    assert client.post('/api/connections', json={
+        'name': 'remember-host', 'url': 'host', 'password': 'host-pass',
+    }).status_code == 201
+    path = '/api/nodes/remember-host/auth'
+    response = client.post(path + '/unlock', json={'password': 'host-pass', 'remember_browser': True})
+    assert response.status_code == 200
+    assert response.json()['ttl_seconds'] == 60
+    assert 'HttpOnly' in response.headers['set-cookie']
+    assert 'Max-Age=3153' in response.headers['set-cookie']
+
+    monkeypatch.setattr(host_auth, 'time', SimpleNamespace(time=lambda: time.time() + 120, monotonic=time.monotonic))
+    assert client.get('/api/nodes').json()[0]['auth_unlocked']
+    assert client.post(path + '/lock').status_code == 200
+    assert not client.get('/api/nodes').json()[0]['auth_unlocked']
+
+    assert client.post(path + '/unlock', json={'password': 'host-pass', 'remember_browser': True}).status_code == 200
+    assert client.post('/api/auth/logout').status_code == 200
+    assert not client.get('/api/nodes').json()[0]['auth_unlocked']
 
 
 def test_local_host_password_lifecycle_heartbeat_and_rotation(client):

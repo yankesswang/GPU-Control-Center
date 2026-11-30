@@ -1,17 +1,20 @@
 import { useState, type ComponentType, type ReactNode } from 'react';
-import { Check, CheckCircle, CircleNotch, Clock, PauseCircle, PencilSimple, Question, WarningCircle, X, XCircle } from '@phosphor-icons/react';
+import { CaretDown, CaretUp, Check, CheckCircle, CircleNotch, Clock, PauseCircle, PencilSimple, Question, WarningCircle, X, XCircle } from '@phosphor-icons/react';
+import type { Job, VramEstimate } from '../api';
+import { formatOperationError } from '../errorFormat';
 import { useI18n } from '../i18n';
 
 const statusIcons: Record<string, ComponentType<{ size?: number; weight?: 'regular' }>> = {
   completed: CheckCircle, online: CheckCircle, queued: Clock, running: CircleNotch,
   failed: WarningCircle, cancelled: XCircle, cancelling: PauseCircle,
   maintenance: PauseCircle, unknown: Question, offline: XCircle,
+  system_disconnected: WarningCircle, system_reconnecting: CircleNotch,
 };
 
-export function Badge({ value }: { value: string }) {
+export function Badge({ value, title }: { value: string; title?: string }) {
   const { statusLabel } = useI18n();
   const Icon = statusIcons[value] || Question;
-  return <span className={`gcc-badge gcc-badge--${value}`}><Icon size={14} weight="regular" />{statusLabel(value)}</span>;
+  return <span className={`gcc-badge gcc-badge--${value}`} title={title}><Icon size={14} weight="regular" />{statusLabel(value)}</span>;
 }
 
 export function UsageBar({ value, label, warning = false }: { value: number | null; label: string; warning?: boolean }) {
@@ -122,8 +125,8 @@ export function EditableModelName({
 
   return <span className="gcc-editable-name">
     <span className="gcc-editable-name-text">
-      <strong>{displayName}</strong>
-      {hasAlias && <code className="gcc-raw-model-id">{rawName}</code>}
+      <strong title={displayName}>{displayName}</strong>
+      {hasAlias && <code className="gcc-raw-model-id" title={rawName}>{rawName}</code>}
     </span>
     <button
       type="button"
@@ -133,5 +136,74 @@ export function EditableModelName({
       aria-label={t(`編輯 ${displayName} 名稱`, `Edit name for ${displayName}`)}
       onClick={() => { setDraft(displayName); setEditing(true); }}
     ><PencilSimple size={13}/></button>
+  </span>;
+}
+
+export function OpErrorBanner({
+  error,
+  job,
+  onDismiss,
+}: {
+  error: string | null | undefined;
+  job?: Job | null;
+  onDismiss?: () => void;
+}) {
+  const { locale, t, translateApiText } = useI18n();
+  const [expanded, setExpanded] = useState(false);
+  const formatted = formatOperationError(error, locale, { job, translateApiText });
+
+  return <div role="alert" className="gcc-op-error">
+    <div className="gcc-op-error-row">
+      <WarningCircle size={16} className="gcc-op-error-icon" aria-hidden="true" />
+      <div className="gcc-op-error-copy">
+        <strong className="gcc-op-error-title">{formatted.title}</strong>
+        <span className="gcc-op-error-msg">{formatted.message}</span>
+      </div>
+      <div className="gcc-op-error-actions">
+        {formatted.detail && (
+          <button
+            type="button"
+            className="gcc-op-error-toggle"
+            aria-expanded={expanded}
+            onClick={() => setExpanded(v => !v)}
+          >
+            {expanded ? t('收合', 'Hide') : t('詳細', 'Details')}
+            {expanded ? <CaretUp size={12} /> : <CaretDown size={12} />}
+          </button>
+        )}
+        {onDismiss && (
+          <button
+            type="button"
+            className="gcc-icon-button gcc-banner-close"
+            aria-label={t('關閉訊息', 'Dismiss message')}
+            onClick={onDismiss}
+          >
+            <X size={14} />
+          </button>
+        )}
+      </div>
+    </div>
+    {expanded && formatted.detail && (
+      <pre className="gcc-op-error-detail">{formatted.detail}</pre>
+    )}
+  </div>;
+}
+
+/** Right-aligned VRAM number column. Estimates are prefixed "~" and muted; only "won't fit" is colored. */
+export function VramFigure({ est, freeMb, loaded = false }: { est: VramEstimate; freeMb?: number | null; loaded?: boolean }) {
+  const { t } = useI18n();
+  if (est.mb == null) return null;
+  const isEst = est.source === 'file' || est.source === 'heuristic';
+  const tight = !loaded && freeMb != null && est.mb > freeMb;
+  const freeText = freeMb != null ? `${(freeMb / 1024).toFixed(1)} GB` : '';
+  const title = [
+    est.source === 'observed' ? t('目前實際佔用的顯存', 'VRAM currently in use')
+      : est.source === 'recorded' ? t('上次實際載入時記錄的顯存', 'VRAM recorded at last load')
+        : t('尚未載入過，依檔案大小預估；載入後會改成實際數字', 'Estimated before first load; replaced by the real figure once loaded'),
+    tight ? t(`目前單張 GPU 最多只剩 ${freeText}`, `Largest free GPU has only ${freeText}`) : '',
+  ].filter(Boolean).join('\n');
+  return <span className={`gcc-vram-fig${isEst ? ' is-est' : ''}${tight ? ' is-tight' : ''}`} title={title}>
+    {tight && <small><WarningCircle size={12} weight="fill" aria-hidden="true"/>{t(`超出可用 ${freeText}`, `> ${freeText} free`)}</small>}
+    <b>{est.gbText}</b>
   </span>;
 }

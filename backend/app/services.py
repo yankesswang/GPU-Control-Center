@@ -283,7 +283,7 @@ def control_lmstudio(
         catalog, before = lmstudio_inventory(client)
         spec = next((m for m in catalog if m['runtime_model'] == model), None)
         model_type = spec['model_type'] if spec else 'llm'
-        existing = [m for m in before['loaded_models'] if m['name'] == model]
+        existing = [m for m in before['loaded_models'] if m['name'] == model or m.get('instance_id') == model]
         if action == 'load' and existing and (replace or target_gpus is not None or bool(raw_load_config)):
             report(status='running', runtime_state={'phase': 'unloading'}, message='正在卸載既有實例以套用新的載入配置。')
             for instance in existing:
@@ -343,14 +343,14 @@ def control_lmstudio(
             for instance in existing:
                 response = client.post('/api/v1/models/unload', json={'instance_id': instance['instance_id']}, timeout=180)
                 response.raise_for_status()
-        for _ in range(20):
+        for attempt in range(20):
             _, inventory = lmstudio_inventory(
                 client,
                 lmstudio_url=lmstudio_url,
                 available_gpu_indices=available_gpu_indices,
                 sdk_client_factory=sdk_client_factory,
             )
-            matched = [m for m in inventory['loaded_models'] if m['name'] == model]
+            matched = [m for m in inventory['loaded_models'] if m['name'] == model or m.get('instance_id') == model]
             loaded = bool(matched)
             if loaded == (action == 'load'):
                 result = {'runtime': 'lmstudio', 'model': model, 'model_action': action, 'loaded': loaded}
@@ -367,6 +367,10 @@ def control_lmstudio(
                        message=f"LM Studio 模型已{'載入' if loaded else '卸載'}。",
                        result=result)
                 return
+            if action == 'unload' and matched and attempt in (3, 9):
+                for instance in matched:
+                    response = client.post('/api/v1/models/unload', json={'instance_id': instance['instance_id']}, timeout=180)
+                    response.raise_for_status()
             time.sleep(.5)
         raise ExecutionUncertain('LM Studio 常駐狀態尚未符合操作，保留工作槽。')
     except (httpx.RequestError, ValueError, KeyError, TypeError) as exc:
@@ -430,6 +434,7 @@ def generate_lmstudio(client, job, report):
         return
     text, thinking, chunks, tokens = '', '', 0, None
     started = last = time.monotonic()
+    first_token_at: float | None = None
     done, cancel = False, False
     try:
         with client.stream('POST', '/v1/chat/completions', json=payload, timeout=httpx.Timeout(timeout_s, connect=5)) as response:
@@ -451,6 +456,8 @@ def generate_lmstudio(client, job, report):
                     text += delta.get('content') or ''
                     thinking += delta.get('reasoning_content') or ''
                     if delta.get('content') or delta.get('reasoning_content'):
+                        if first_token_at is None:
+                            first_token_at = time.monotonic()
                         chunks += 1
                 if part.get('usage'):
                     tokens = part['usage'].get('completion_tokens')
@@ -467,12 +474,14 @@ def generate_lmstudio(client, job, report):
     if tokens is not None:
         state['tokens_generated'] = tokens
     result = {
+        'simulated': False,
         'runtime': 'lmstudio',
         'model': model,
         'text': text,
         'thinking': thinking,
         'tokens_generated': tokens,
         'total_duration_ms': round(elapsed_s * 1000),
+        'ttft_ms': round((first_token_at - started) * 1000, 1) if first_token_at is not None else None,
         'residency_policy': 'managed_by_lmstudio',
     }
     if isinstance(tokens, int) and tokens > 0:
@@ -614,6 +623,18 @@ def comfyui_supports_gpu_select(client) -> bool:
     return comfyui_select_device_options(client) is not None
 
 
+def comfyui_supports_gpu_preload(client) -> bool:
+    """Check whether ComfyUI exposes the GCCLoadToGPU node for real VRAM preloading."""
+    try:
+        response = client.get('/object_info/GCCLoadToGPU', timeout=2)
+        if response.status_code != 200:
+            return False
+        payload = response.json()
+        return isinstance(payload, dict) and 'GCCLoadToGPU' in payload
+    except (httpx.HTTPError, ValueError, TypeError):
+        return False
+
+
 def _infer_comfyui_clip_type(model_name: str, explicit_clip_type: str | None = None) -> str:
     if isinstance(explicit_clip_type, str) and explicit_clip_type.strip():
         return explicit_clip_type.strip()
@@ -731,6 +752,24 @@ def control_comfyui(client, job, report):
         if action == 'unload':
             response = client.post('/free', json={'unload_models': True, 'free_memory': True}, timeout=30)
             response.raise_for_status()
+            for attempt in range(10):
+                telemetry = comfyui_loaded_models_telemetry(client)
+                if telemetry is not None:
+                    if not telemetry:
+                        break
+                else:
+                    try:
+                        stats = client.get('/system_stats', timeout=5)
+                        stats.raise_for_status()
+                        devs = stats.json().get('devices') or []
+                        if not any((d.get('torch_vram_total') or 0) > 0 for d in devs if isinstance(d, dict)):
+                            break
+                    except (httpx.HTTPError, ValueError, TypeError):
+                        break
+                if attempt == 3:
+                    retry_resp = client.post('/free', json={'unload_models': True, 'free_memory': True}, timeout=30)
+                    retry_resp.raise_for_status()
+                time.sleep(0.4)
             report(
                 status='completed', progress=100, runtime_state={'phase': 'completed'},
                 message='ComfyUI 已卸載快取模型並釋放顯存。',
@@ -791,11 +830,12 @@ def control_comfyui(client, job, report):
             free_res = client.post('/free', json={'unload_models': True, 'free_memory': True}, timeout=30)
             free_res.raise_for_status()
 
+        sink_class = 'GCCLoadToGPU' if comfyui_supports_gpu_preload(client) else 'PreviewAny'
         if is_clip_loader:
             target_device = 'default'
             workflow = {
                 '1': loader_node,
-                '2': {'class_type': 'PreviewAny', 'inputs': {'source': ['1', 0]}},
+                '2': {'class_type': sink_class, 'inputs': {'source': ['1', 0]}},
             }
         elif target_gpus:
             requested_device = f'gpu:{target_gpus[0]}'
@@ -807,13 +847,13 @@ def control_comfyui(client, job, report):
                 workflow = {
                     '1': loader_node,
                     '2': {'class_type': 'SelectModelDevice', 'inputs': {'model': ['1', 0], 'device': target_device}},
-                    '3': {'class_type': 'PreviewAny', 'inputs': {'source': ['2', 0]}},
+                    '3': {'class_type': sink_class, 'inputs': {'source': ['2', 0]}},
                 }
             elif target_gpus == [0] and not any(opt.startswith('gpu:') for opt in device_options):
                 target_device = 'gpu:0 (default)'
                 workflow = {
                     '1': loader_node,
-                    '2': {'class_type': 'PreviewAny', 'inputs': {'source': ['1', 0]}},
+                    '2': {'class_type': sink_class, 'inputs': {'source': ['1', 0]}},
                 }
             else:
                 raise RuntimeError(
@@ -823,7 +863,7 @@ def control_comfyui(client, job, report):
             target_device = 'default'
             workflow = {
                 '1': loader_node,
-                '2': {'class_type': 'PreviewAny', 'inputs': {'source': ['1', 0]}},
+                '2': {'class_type': sink_class, 'inputs': {'source': ['1', 0]}},
             }
 
         submit = client.post('/prompt', json={'prompt': workflow}, timeout=30)
@@ -854,7 +894,7 @@ def control_comfyui(client, job, report):
                         'loaded': True,
                         'prompt_id': prompt_id,
                         'target_device': target_device,
-                        'cache_mode': 'comfyui_prompt_cache',
+                        'cache_mode': 'comfyui_vram' if sink_class == 'GCCLoadToGPU' else 'comfyui_prompt_cache',
                     }
                     if target_gpus is not None:
                         result['requested_gpu_indices'] = target_gpus

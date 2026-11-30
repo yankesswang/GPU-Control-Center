@@ -13,13 +13,6 @@ import {
 import { api, type Node } from '../api';
 import { useI18n } from '../i18n';
 
-function remainingMinutes(expiresAt?: string | null): number | null {
-  if (!expiresAt) return null;
-  const ms = new Date(expiresAt).getTime() - Date.now();
-  if (!Number.isFinite(ms) || ms <= 0) return null;
-  return Math.max(1, Math.ceil(ms / 60000));
-}
-
 export function HostAuthControl({
   node,
   busy,
@@ -78,7 +71,6 @@ export function HostAuthControl({
     );
   }
 
-  const mins = remainingMinutes(node.auth_unlock_expires_at);
   return (
     <div className="gcc-host-auth-group">
       <button
@@ -89,7 +81,7 @@ export function HostAuthControl({
         onClick={() => onLock(node)}
       >
         <LockSimpleOpen size={14} />
-        <span>{mins != null ? t(`已解鎖 · ${mins} 分`, `Unlocked · ${mins}m`) : t('已解鎖', 'Unlocked')}</span>
+        <span>{t('已解鎖', 'Unlocked')}</span>
         <span className="gcc-auth-lock-verb">{t('立即鎖定', 'Lock')}</span>
       </button>
       <button
@@ -115,7 +107,7 @@ export function HostUnlockDialog({
   node: Node;
   pendingLabel?: string | null;
   onClose: () => void;
-  onUnlocked: () => Promise<void> | void;
+  onUnlocked: (expiresAt: string | null) => Promise<void> | void;
 }) {
   const { t, translateApiText } = useI18n();
   const ref = useRef<HTMLDialogElement>(null);
@@ -137,8 +129,10 @@ export function HostUnlockDialog({
     setSubmitting(true);
     setError('');
     try {
-      await api(`/nodes/${node.id}/auth/unlock`, 'POST', { password });
-      await onUnlocked();
+      const result = await api<{browser_expires_at?:string|null;expires_at:string|null}>(
+        `/nodes/${node.id}/auth/unlock`, 'POST', { password, remember_browser: true },
+      );
+      await onUnlocked(result.browser_expires_at ?? result.expires_at);
     } catch (err) {
       setError(err instanceof Error ? translateApiText(err.message) : t('密碼驗證失敗', 'Password verification failed'));
       setSubmitting(false);
@@ -177,8 +171,8 @@ export function HostUnlockDialog({
           <h2 id="host-unlock-title">{t(`解鎖 ${node.name}`, `Unlock ${node.name}`)}</h2>
           <p className="gcc-create-description">
             {t(
-              '請輸入此主機的操作密碼以執行模型載入、卸載與 GPU 切換。驗證成功後將解鎖 30 分鐘，可隨時手動鎖定。',
-              'Enter this host operation password to load, unload, or move models across GPUs. Remains unlocked for 30 minutes and can be locked anytime.',
+              '請輸入此主機的操作密碼。此瀏覽器會記住解鎖狀態，最長一年，可隨時手動鎖定。',
+              'Enter this host’s operation password. This browser remembers the unlock for up to one year. You can lock it anytime.',
             )}
           </p>
           {pendingLabel && (
@@ -238,7 +232,7 @@ export function HostUnlockDialog({
               disabled={!password || submitting}
             >
               {submitting ? <CircleNotch size={17} className="gcc-spin" /> : <LockSimpleOpen size={17} />}
-              {submitting ? t('驗證中', 'Verifying…') : pendingLabel ? t('驗證並執行', 'Verify & Run') : t('解鎖 30 分鐘', 'Unlock for 30m')}
+              {submitting ? t('驗證中', 'Verifying…') : pendingLabel ? t('驗證並執行', 'Verify & Run') : t('解鎖主機', 'Unlock Host')}
             </button>
           </div>
         </div>

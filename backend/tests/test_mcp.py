@@ -108,6 +108,7 @@ def _register_host(client, node_id='gpu-node-01'):
 def test_mcp_token_crud_and_verification(env):
     client = env
     info0 = client.get('/api/mcp/info').json()
+    assert isinstance(info0['api_port'], int)
     assert info0['auth_enabled'] is False
     assert len(info0['tools']) == 17
     tool_names = {t['name'] for t in info0['tools']}

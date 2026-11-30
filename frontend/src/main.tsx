@@ -32,6 +32,32 @@ import {Badge, Empty, Skeleton, SubTabs} from './components/ui';
 import './style.css';
 import '../../tokens.css';
 import './console.css';
+import './connect.css';
+import './components/model-workspace.css';
+
+const HOST_ORDER_KEY = 'gcc:host-display-order';
+
+function readHostOrder(): string[] {
+  try {
+    const saved: unknown = JSON.parse(localStorage.getItem(HOST_ORDER_KEY) ?? '[]');
+    return Array.isArray(saved) ? saved.filter((id): id is string => typeof id === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+function sortHosts(nodes: Node[], order: string[]): Node[] {
+  const positions = new Map(order.map((id, index) => [id, index]));
+  return [...nodes].sort((a, b) => {
+    const aPosition = positions.get(a.id);
+    const bPosition = positions.get(b.id);
+    if (aPosition !== undefined && bPosition !== undefined) return aPosition - bPosition;
+    if (aPosition !== undefined) return -1;
+    if (bPosition !== undefined) return 1;
+    const group = (node: Node) => node.mode === 'demo' ? 2 : node.connection_host ? 1 : 0;
+    return group(a) - group(b);
+  });
+}
 
 function App() {
   const { locale, setLocale, t, formatTime, formatNowClock, blockerLabel, translateApiText } = useI18n();
@@ -52,12 +78,54 @@ function App() {
   const [filter,setFilter] = useState('all');
   const [query,setQuery] = useState('');
   const [busy,setBusy] = useState(false);
-  const [manualRefresh,setManualRefresh] = useState(false);
   const [modelTabByNode, setModelTabByNode] = useState<Record<string, 'lmstudio' | 'ollama' | 'comfyui' | 'vllm' | 'llamacpp'>>({});
+  const [modelHostId, setModelHostId] = useState<string|null>(null);
   const [jobsTab, setJobsTab] = useState<'queue' | 'scheduler'>('queue');
   const [monitorTab, setMonitorTab] = useState<'history' | 'energy'>('history');
-  const [connectTab, setConnectTab] = useState<'hosts' | 'mcp'>('hosts');
+  const [hostOrder, setHostOrder] = useState(readHostOrder);
+  const [hostOrderNotice, setHostOrderNotice] = useState('');
+  const orderedHosts = sortHosts(data?.nodes ?? [], hostOrder);
+  const activeModelHost = orderedHosts.find(node=>node.id===modelHostId) || orderedHosts[0];
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(HOST_ORDER_KEY, JSON.stringify(hostOrder));
+    } catch { /* The current tab still keeps the order. */ }
+  }, [hostOrder]);
+
+  function moveHost(node: Node, direction: -1 | 1) {
+    const index = orderedHosts.findIndex(host => host.id === node.id);
+    const destination = index + direction;
+    if (index < 0 || destination < 0 || destination >= orderedHosts.length) return;
+    const ids = orderedHosts.map(host => host.id);
+    [ids[index], ids[destination]] = [ids[destination], ids[index]];
+    setHostOrder(ids);
+    setHostOrderNotice(t(`${node.name} 已移至第 ${destination + 1} 位`, `${node.name} moved to position ${destination + 1}`));
+  }
+
   const refreshing = useRef(false);
+  const nodeRevision = useRef(0);
+
+  function updateHost(node: Node) {
+    nodeRevision.current++;
+    setData(prev => prev && {...prev, nodes: prev.nodes.map(host => host.id === node.id ? node : host)});
+  }
+
+  function unlockHardwareHost(node: Node) {
+    setUnlockTarget({node});
+  }
+
+  async function finishHostUnlock(expiresAt: string | null) {
+    const target = unlockTarget;
+    setUnlockTarget(null);
+    if (target) {
+      const current = data?.nodes.find(node => node.id === target.node.id) ?? target.node;
+      const unlocked = {...current, auth_unlocked: Boolean(expiresAt), auth_unlock_expires_at: expiresAt};
+      updateHost(unlocked);
+    }
+    await refresh();
+    if (target?.pendingAction) await target.pendingAction.run();
+  }
 
   const isAuthed = webAuth !== null && (!webAuth.enabled || webAuth.authenticated);
 
@@ -93,16 +161,18 @@ function App() {
     {id:'models', title:t('模型管理', 'Models'), short:t('模型', 'Models'), icon:Stack},
     {id:'jobs', title:t('任務與排程', 'Jobs'), short:t('任務', 'Jobs'), icon:Queue},
     {id:'monitor', title:t('監控與電費', 'Monitor'), short:t('監控', 'Monitor'), icon:Pulse},
-    {id:'connect', title:t('主機與接入', 'Connect'), short:t('連線', 'Connect'), icon:PlugsConnected},
+    {id:'connect', title:t('API 與 MCP', 'API & MCP'), short:t('接入', 'API'), icon:PlugsConnected},
   ];
 
   const refresh = useCallback(async () => {
     if(refreshing.current) return;
     refreshing.current = true;
+    const revision = nodeRevision.current;
     try {
       const [nodes,jobs,models,overview] = await Promise.all([api<Node[]>('/nodes'),api<Job[]>('/jobs'),api<Model[]>('/models'),api<Overview>('/overview')]);
       syncModelObservations(nodes, jobs);
-      setData({nodes,jobs,models,overview}); setError('');
+      const nodesChanged = revision !== nodeRevision.current;
+      setData(prev => ({nodes: nodesChanged && prev ? prev.nodes : nodes, jobs, models, overview})); setError('');
       setUpdated(formatNowClock());
     } catch(e) {
       if (e instanceof ApiError && e.webAuthRequired) return;
@@ -164,9 +234,17 @@ function App() {
   }
   const currentPage=pages.find(p => p.id===page)!;
   const counts=data?.overview.jobs || {};
-  const availableModels=data?.models.filter(m => m.available).length || 0;
+  const readyModels = (data?.models || []).filter(m => m.available && !m.hidden && m.id !== 'demo.progress').length;
+  const loadedModels = (data?.nodes || []).reduce((sum, n) => {
+    if (n.status === 'offline' || n.mode === 'demo') return sum;
+    return sum
+      + (n.metrics.lmstudio?.loaded_models?.length || 0)
+      + (n.metrics.ollama?.loaded_models?.length || 0)
+      + (n.metrics.vllm?.loaded_models?.length || 0)
+      + (n.metrics.llamacpp?.loaded_models?.length || 0)
+      + (n.metrics.comfyui?.status === 'online' ? (n.metrics.comfyui.active_models?.length || 0) : 0);
+  }, 0);
   const gpuCount=data?.nodes.reduce((sum,n) => sum+(n.metrics.gpus?.length || 0),0) || 0;
-  const liveGpuWatts=data?.nodes.reduce((sum,n) => n.status==='offline' || n.mode==='demo' ? sum : sum+(n.metrics.gpus || []).reduce((gs,g) => gs+(g.power_w && Number.isFinite(g.power_w) ? g.power_w : 0),0),0) || 0;
   function navigate(id:string) {setPage(id);setSelected(null);setActionError('');}
   function openJob(id:string) {setSelected(id);setActionError('');}
   const describeModelAction = (node:Node, model:string, operation:'load'|'unload', gpuIndices?:number[]|null, replace?:boolean, loadConfig?:LmStudioLoadConfig|null, comfyOpts?:ComfyLoadOptions|null) => {
@@ -188,6 +266,7 @@ function App() {
     void action(`/nodes/${node.id}/auth/lock`, 'POST');
   };
   const triggerModelAction = (node:Node, model:string, operation:'load'|'unload', gpuIndices?:number[]|null, replace?:boolean, loadConfig?:LmStudioLoadConfig|null, comfyOpts?:ComfyLoadOptions|null) => {
+    if (busy) return;
     const payload: Record<string, unknown> = {model, action: operation};
     if (gpuIndices !== undefined && gpuIndices !== null) payload.gpu_indices = gpuIndices;
     if (replace) payload.replace = true;
@@ -221,6 +300,9 @@ function App() {
   };
   const renameModel = (node:Node, model:string, alias:string) => {
     void action(`/nodes/${node.id}/model-aliases`, 'PATCH', {model, alias});
+  };
+  const updateModelNote = (node:Node, model:string, note:{summary?:string;tags?:string[]}|null) => {
+    void action(`/nodes/${node.id}/model-notes`, 'PATCH', note ? {model, ...note} : {model, reset:true});
   };
   const updateHiddenModels = (node:Node, hide:string[], unhide:string[]) => {
     void action(`/nodes/${node.id}/hidden-models`, 'PATCH', {hide, unhide});
@@ -275,16 +357,25 @@ function App() {
       <div className="gcc-sidebar-fleet">
         <div className="gcc-sidebar-fleet-row">
           <span>{t('連線裝置', 'Fleet')}</span>
-          <strong>{data ? `${gpuCount} GPU · ${data.nodes.length} ${t('主機', 'host')}` : '—'}</strong>
+          <strong>{data ? `${gpuCount} GPU · ${data.nodes.length} ${t('主機', data.nodes.length === 1 ? 'host' : 'hosts')}` : '—'}</strong>
         </div>
-        <div className="gcc-sidebar-fleet-row">
-          <span>{t('可用模型', 'Models')}</span>
-          <strong>{data ? availableModels : '—'}</strong>
-        </div>
-        {liveGpuWatts > 0 && <button type="button" className="gcc-sidebar-fleet-power" onClick={() => {setMonitorTab('energy');navigate('monitor');}}>
-          <span><Lightning size={13} style={{verticalAlign:'-2px',marginInlineEnd:4}}/>{t('即時功耗', 'Power')}</span>
-          <strong>{liveGpuWatts.toFixed(0)} W</strong>
-        </button>}
+        <button
+          type="button"
+          className="gcc-sidebar-fleet-row gcc-sidebar-fleet-link"
+          onClick={() => navigate('models')}
+          title={t(`目前 ${loadedModels} 個模型已載入顯存，共 ${readyModels} 個模型就緒可呼叫`, `${loadedModels} loaded in VRAM, ${readyModels} ready to run`)}
+        >
+          <span>{t('模型狀態', 'Models')}</span>
+          <strong>
+            {data ? (
+              <>
+                <span className={loadedModels > 0 ? 'gcc-sidebar-fleet-loaded' : undefined}>{loadedModels} {t('載入', 'on')}</span>
+                {' · '}
+                {readyModels} {t('就緒', 'ready')}
+              </>
+            ) : '—'}
+          </strong>
+        </button>
       </div>
     </aside>
     <div className="gcc-work-area">
@@ -295,8 +386,6 @@ function App() {
             <button type="button" className={`gcc-lang-btn${locale === 'zh-TW' ? ' is-active' : ''}`} aria-pressed={locale === 'zh-TW'} onClick={() => setLocale('zh-TW')}>繁中</button>
             <button type="button" className={`gcc-lang-btn${locale === 'en' ? ' is-active' : ''}`} aria-pressed={locale === 'en'} onClick={() => setLocale('en')}>EN</button>
           </div>
-          <span className={`gcc-live${error ? ' is-offline' : ''}`}><span aria-hidden="true" />{error ? t('連線中斷', 'Offline') : data ? t('即時同步', 'Live') : t('連線中', 'Syncing')}</span>
-          <button className="gcc-icon-button" aria-label={t('重新整理資料', 'Refresh data')} title={t('重新整理', 'Refresh')} disabled={manualRefresh} onClick={async () => {setManualRefresh(true);await refresh();setManualRefresh(false);}}><ArrowClockwise size={18} className={manualRefresh ? 'gcc-spin' : ''} /></button>
           <a className="gcc-doc-link" href="/docs" target="_blank" rel="noreferrer"><BookOpen size={17} /><span>{t('API 文件', 'API Docs')}</span></a>
           {webAuth.enabled && webAuth.authenticated && (
             <button
@@ -317,12 +406,12 @@ function App() {
         <div className="gcc-page-head">
           <h1>{currentPage.title}</h1>
           <div className="gcc-page-actions">
-            {page==='connect' && connectTab==='hosts' && <button className="gcc-button gcc-button--primary" disabled={!data || !!error} onClick={() => setAddingHost(true)}><Plus size={18}/>{t('新增主機', 'Add Host')}</button>}
+            {page==='overview' && <button className="gcc-button" disabled={!data || !!error} onClick={() => setAddingHost(true)}><Plus size={18}/>{t('新增主機', 'Add Host')}</button>}
             {(page==='overview' || page==='models' || page==='jobs') && <button className="gcc-button gcc-button--primary" onClick={() => setCreating(true)}><Plus size={18} />{t('開始推論', 'New Job')}</button>}
           </div>
         </div>
         {error && <div className="gcc-alert" role="alert"><WarningCircle size={20} /><div><strong>{t('暫時無法更新資料', 'Temporarily unable to refresh data')}</strong><p>{error} {data ? t('目前顯示最後一次收到的資料，正在自動重連。', 'Showing last received snapshot while reconnecting automatically.') : t('正在自動重連。', 'Reconnecting automatically.')}</p></div><button className="gcc-button gcc-button--quiet" onClick={() => void refresh()}>{t('重試', 'Retry')}</button></div>}
-        {actionError && !selected && <div className="gcc-alert" role="alert"><WarningCircle size={20} /><p>{actionError}</p><button className="gcc-icon-button" aria-label={t('關閉錯誤訊息', 'Dismiss error')} onClick={() => setActionError('')}><X size={18} /></button></div>}
+        {actionError && !selected && <div className="gcc-alert gcc-floating-alert" role="alert"><WarningCircle size={20} /><p>{actionError}</p><button className="gcc-icon-button" aria-label={t('關閉錯誤訊息', 'Dismiss error')} onClick={() => setActionError('')}><X size={18} /></button></div>}
         {!data && !error && <Skeleton rows={5} />}
         {data && <>
           {page==='overview' && <>
@@ -366,20 +455,19 @@ function App() {
               </div>
               <button type="button" className="gcc-button gcc-btn-sm" onClick={() => openJob(activeJobs[0].id)}>{t('查看輸出', 'Inspect')}<ArrowRight size={13}/></button>
             </div>}
-            <HardwarePanel overviewMode nodes={data.nodes} jobs={data.jobs} onModelAction={triggerModelAction} onRename={renameModel} onHiddenChange={updateHiddenModels} onManageModels={(tab) => { if (tab && data.nodes[0]) setModelTabByNode(prev => ({ ...prev, [data.nodes[0].id]: tab === 'comfyui' ? 'comfyui' : (data.nodes[0].default_runtime || 'lmstudio') })); navigate('models'); }} onUnlockHost={node => setUnlockTarget({node})} onLockHost={lockHost} onManageHostPassword={node => setPasswordTarget(node)} busy={busy} onMaintenance={node => void action(`/nodes/${node.id}/maintenance`,'PATCH',{enabled:!node.maintenance})} />
+            <HardwarePanel nodes={orderedHosts} onMoveHost={moveHost} orderNotice={hostOrderNotice} jobs={data.jobs} onModelAction={triggerModelAction} onRename={renameModel} onHiddenChange={updateHiddenModels} onManageModels={(tab, node) => { if (node) setModelHostId(node.id); if (tab && node) setModelTabByNode(prev => ({ ...prev, [node.id]: tab === 'comfyui' ? 'comfyui' : (node.default_runtime || 'lmstudio') })); navigate('models'); }} onUnlockHost={unlockHardwareHost} onNodeChange={updateHost} onLockHost={lockHost} onManageHostPassword={node => setPasswordTarget(node)} busy={busy} onMaintenance={node => void action(`/nodes/${node.id}/maintenance`,'PATCH',{enabled:!node.maintenance})} />
             <JobsPanel {...jobProps} compact />
           </>}
-          {page==='models' && <section className="gcc-model-workspace" aria-label={t('各主機模型與服務', 'Host models and services')}>
-            {data.nodes.length ? data.nodes.map(node => {
+          {page==='models' && <section className="gcc-model-workspace gcc-model-library" aria-label={t('模型庫', 'Model library')}>
+            <div className="gcc-library-host-picker" role="group" aria-label={t('選擇模型所在主機','Select model host')}>
+              <span className="gcc-library-picker-label">{t('主機','Host')}</span>
+              {orderedHosts.map(host=><button type="button" key={host.id} aria-pressed={activeModelHost?.id===host.id} onClick={()=>setModelHostId(host.id)}>
+                <span className={`gcc-runtime-dot${host.status==='online' ? ' is-online' : ''}`} aria-hidden="true"/>
+                <strong>{host.name}</strong><span>{host.model_catalog?.length || 0} {t('模型','models')}</span>
+              </button>)}
+            </div>
+            {activeModelHost ? [activeModelHost].map(node => {
               const gpus = node.metrics.gpus || [];
-              const isMultiGpu = gpus.length > 1;
-              const primaryGpu = gpus[0];
-              const totalVramMb = gpus.reduce((s,g)=>s+(g.memory_total_mb ?? 0),0);
-              const usedVramMb = gpus.reduce((s,g)=>s+(g.memory_used_mb ?? 0),0);
-              const vramPct = totalVramMb > 0 ? Math.min(100, Math.max(0, (usedVramMb / totalVramMb) * 100)) : 0;
-              const usedVramGb = totalVramMb > 0 ? (usedVramMb / 1024).toFixed(1) : null;
-              const freeVramGb = totalVramMb > 0 ? Math.max(0, (totalVramMb - usedVramMb) / 1024).toFixed(1) : null;
-              const totalVramGb = totalVramMb > 0 ? (totalVramMb / 1024).toFixed(0) : null;
               const lmsModels = node.metrics.lmstudio?.loaded_models || [];
               const ollamaModels = node.metrics.ollama?.loaded_models || [];
               const vllmModels = node.metrics.vllm?.loaded_models || [];
@@ -397,7 +485,7 @@ function App() {
                 }
               };
               const runtimePanel = activeRuntimeTab === 'comfyui' && node.mode !== 'demo' ? (
-                <ComfyPanel node={node} jobs={data.jobs} busy={busy} onAction={triggerModelAction} onRename={renameModel} onHiddenChange={updateHiddenModels}/>
+                <ComfyPanel node={node} jobs={data.jobs} busy={busy} onAction={triggerModelAction} onRename={renameModel} onHiddenChange={updateHiddenModels} onNoteChange={updateModelNote}/>
               ) : (
                 <ModelControls node={node} providerOverride={activeRuntimeTab === 'comfyui' ? defaultRt : activeRuntimeTab} hideRuntimeSwitch jobs={data.jobs} busy={busy} onAction={triggerModelAction} onPreference={(n,runtime)=>void action(`/nodes/${n.id}/default-runtime`,'PATCH',{runtime})} onRename={renameModel} onHiddenChange={updateHiddenModels} onUnlockHost={n => setUnlockTarget({node: n})}/>
               );
@@ -439,74 +527,24 @@ function App() {
                       id: 'comfyui',
                       label: 'ComfyUI',
                       icon: <FlowArrow size={15} />,
-                      badge: node.metrics.comfyui?.status === 'online'
-                        ? (comfyActiveCount > 0 ? comfyActiveCount : t('在線', 'ON'))
-                        : null,
+                      badge: node.metrics.comfyui?.status === 'online' && comfyActiveCount > 0 ? comfyActiveCount : null,
                       badgeTone: (node.metrics.comfyui?.running?.length || 0) > 0 ? 'warning' : 'accent',
                     },
                   ]}
                 />
               ) : null;
 
-              return <article className={`gcc-model-host${isMultiGpu ? '' : ' is-single-gpu'}`} key={node.id}>
-                <header className="gcc-model-hero">
-                  <div className="gcc-model-hero-top">
-                    <div className="gcc-host-name">
-                      <span className="gcc-host-symbol"><DesktopTower size={20}/></span>
-                      <div>
-                        <h2>{node.name}</h2>
-                        <p>{gpus.length} {t('張顯示卡', gpus.length === 1 ? 'GPU' : 'GPUs')}{primaryGpu && !isMultiGpu ? ` · ${primaryGpu.name.replace(/^NVIDIA\s+(GeForce\s+)?/i, '')}` : ''}</p>
-                      </div>
-                    </div>
-                    <div className="gcc-model-host-stats">
-                      <HostAuthControl node={node} busy={busy} onUnlock={n => setUnlockTarget({node: n})} onLock={lockHost} onManagePassword={n => setPasswordTarget(n)} />
-                      {node.maintenance && <Badge value="maintenance"/>}
-                      <Badge value={node.status}/>
-                    </div>
-                  </div>
-                  {!isMultiGpu && primaryGpu && totalVramGb !== null && (
-                    <div className="gcc-model-hero-vram">
-                      <div className="gcc-model-vram-meta">
-                        <span className="gcc-model-vram-gpu">
-                          <code>GPU {String(primaryGpu.index ?? 0).padStart(2, '0')}</code>
-                          <span>{t('顯存容量', 'VRAM')}</span>
-                        </span>
-                        <span className="gcc-model-vram-nums">
-                          <strong>{usedVramGb} / {totalVramGb} GB</strong>
-                          <span className={vramPct > 90 ? 'is-high' : ''}>{t(`可用 ${freeVramGb} GB`, `${freeVramGb} GB free`)}</span>
-                        </span>
-                      </div>
-                      <div className="gcc-model-vram-track" role="meter" aria-label={t('顯存使用率', 'VRAM usage')} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(vramPct)}>
-                        <span className={`gcc-model-vram-fill${vramPct > 90 ? ' is-high' : ''}`} style={{ width: `${vramPct}%` }} />
-                      </div>
-                      {(lmsModels.length > 0 || ollamaModels.length > 0 || comfyActive.length > 0) && (
-                        <div className="gcc-model-vram-occupants">
-                          <span>{t('目前佔用：', 'In VRAM:')}</span>
-                          {lmsModels.map((m, i) => <span className="gcc-vram-tag" key={`lms-${i}`}><i/><span>{modelDisplayName(node, `lmstudio:${m.name}`, m.name)}</span></span>)}
-                          {ollamaModels.map((m, i) => <span className="gcc-vram-tag" key={`oll-${i}`}><i/><span>{modelDisplayName(node, `ollama:${m.name}`, m.name)}</span></span>)}
-                          {comfyActive.slice(0, 2).map((m, i) => <span className="gcc-vram-tag is-comfy" key={`cfy-${i}`}><i/><span>{modelDisplayName(node, `comfyui:${m.name}`, m.name)}</span></span>)}
-                          {comfyActive.length > 2 && <span className="gcc-vram-tag is-other">+{comfyActive.length - 2}</span>}
-                        </div>
-                      )}
-                    </div>
-                  )}
+              return <article className="gcc-model-host gcc-library-content" key={node.id}>
+                <header className="gcc-library-context">
+                  <div className="gcc-library-context-info"><DesktopTower size={16}/><span>{node.connection_host ? t('遠端主機','Remote host') : t('本機主機','Local host')}</span><span>{gpus.length} GPU</span>{node.maintenance && <Badge value="maintenance"/>}</div>
+                  <HostAuthControl node={node} busy={busy} onUnlock={n => setUnlockTarget({node: n})} onLock={lockHost} onManagePassword={n => setPasswordTarget(n)} />
                 </header>
-                {isMultiGpu ? (
-                  <div className="gcc-model-host-grid">
-                    <div className="gcc-model-host-main">
-                      {runtimeTabs}
-                      {runtimePanel}
-                    </div>
-                    <aside className="gcc-model-host-aside" aria-label={t(`${node.name} 顯存與關聯服務`, `${node.name} VRAM and connected services`)}>
-                      <HostVramDropCard node={node} jobs={data.jobs} busy={busy}/>
-                    </aside>
-                  </div>
-                ) : (
-                  <div className="gcc-model-host-main">
-                    {runtimeTabs}
-                    {runtimePanel}
-                  </div>
-                )}
+                {runtimeTabs}
+                {gpus.length > 0 && node.mode!=='demo' && <details className="gcc-library-gpus">
+                  <summary><Cpu size={16}/><span>{t('GPU 狀態與拖曳載入','GPU status & drag to load')}</span><span className="gcc-library-gpu-summary">{gpus.map((gpu,index)=>`GPU ${gpu.index ?? index} · ${gpu.memory_total_mb != null && gpu.memory_used_mb != null ? `${Math.max(0,(gpu.memory_total_mb-gpu.memory_used_mb)/1024).toFixed(1)} GB ${t('可用','free')}` : '—'}`).join(' / ')}</span><ArrowRight size={14}/></summary>
+                  <HostVramDropCard node={node} jobs={data.jobs} busy={busy}/>
+                </details>}
+                <div className="gcc-model-host-main">{runtimePanel}</div>
               </article>;
             }) : <Empty icon={<Stack size={28}/>} title={t('等待主機連線', 'Waiting for Hosts')}>{t('啟動主機 Agent 後即可管理模型。', 'Start a host agent to manage models and runtimes.')}</Empty>}
           </section>}
@@ -538,26 +576,13 @@ function App() {
             </div>
             {monitorTab === 'history' ? <HardwareHistoryPanel nodes={data.nodes} /> : <EnergyPanel nodes={data.nodes} />}
           </>}
-          {page==='connect' && <>
-            <div className="gcc-section-tabs">
-              <SubTabs
-                ariaLabel={t('主機與接入分頁', 'Hosts and API/MCP Hub views')}
-                active={connectTab}
-                onChange={setConnectTab}
-                items={[
-                  { id: 'hosts', label: t('主機管理', 'Compute Hosts'), icon: <DesktopTower size={15} />, badge: data.nodes.length || null },
-                  { id: 'mcp', label: t('API 與 MCP 接入', 'API & MCP Hub'), icon: <PlugsConnected size={15} /> },
-                ]}
-              />
-            </div>
-            {connectTab === 'hosts' ? <HardwarePanel nodes={data.nodes} jobs={data.jobs} onModelAction={triggerModelAction} onRename={renameModel} onHiddenChange={updateHiddenModels} onManageModels={(tab) => { if (tab && data.nodes[0]) setModelTabByNode(prev => ({ ...prev, [data.nodes[0].id]: tab === 'comfyui' ? 'comfyui' : (data.nodes[0].default_runtime || 'lmstudio') })); navigate('models'); }} onUnlockHost={node => setUnlockTarget({node})} onLockHost={lockHost} onManageHostPassword={node => setPasswordTarget(node)} busy={busy} onMaintenance={node => void action(`/nodes/${node.id}/maintenance`,'PATCH',{enabled:!node.maintenance})} /> : <McpPanel />}
-          </>}
-          <footer className="gcc-footer"><span><span className="gcc-keyline" />{t('中央排程 · 原生 Agent', 'Central Scheduler · Native Agent')}</span><span>{error ? t('最後成功同步', 'Last sync') : t('最後同步', 'Synced')} <time>{updated}</time></span></footer>
+          {page==='connect' && <div className="gcc-connect-workspace"><McpPanel /></div>}
+          <footer className="gcc-footer"><span>{error ? t('最後成功同步', 'Last sync') : t('最後同步', 'Synced')} <time>{updated}</time></span></footer>
         </>}
       </main>
     </div>
     {addingHost && <AddHost nodes={data?.nodes || []} onAdded={refresh} onClose={() => setAddingHost(false)}/>}
-    {unlockTarget && <HostUnlockDialog node={unlockTarget.node} pendingLabel={unlockTarget.pendingAction?.label} onClose={() => setUnlockTarget(null)} onUnlocked={async () => {const pending = unlockTarget.pendingAction; setUnlockTarget(null); await refresh(); if (pending) await pending.run();}}/>}
+    {unlockTarget && <HostUnlockDialog node={unlockTarget.node} pendingLabel={unlockTarget.pendingAction?.label} onClose={() => setUnlockTarget(null)} onUnlocked={finishHostUnlock}/>}
     {passwordTarget && <HostPasswordSettingsDialog node={passwordTarget} onClose={() => setPasswordTarget(null)} onUpdated={refresh}/>}
     {creating && (() => {
       const comfyNodes = (data?.nodes || []).filter(n => n.capabilities.includes('comfyui.workflow') || n.metrics.comfyui?.status === 'online').map(n => n.id);

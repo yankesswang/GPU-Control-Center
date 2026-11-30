@@ -348,11 +348,12 @@ def generate_openai_compat(
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
     started = last = time.monotonic()
+    first_token_at: float | None = None
     done = False
     cancel = False
 
     def _consume_response(req_payload: dict[str, Any]) -> bool:
-        nonlocal text, thinking, chunks, prompt_tokens, completion_tokens, last, done, cancel
+        nonlocal text, thinking, chunks, prompt_tokens, completion_tokens, last, first_token_at, done, cancel
         with client.stream(
             'POST',
             '/v1/chat/completions',
@@ -409,6 +410,8 @@ def generate_openai_compat(
                         text += content_piece
                         thinking += reasoning_piece
                         if content_piece or reasoning_piece:
+                            if first_token_at is None:
+                                first_token_at = time.monotonic()
                             chunks += 1
                 prompt_tokens, completion_tokens = _extract_usage(
                     part.get('usage'), prompt_tokens, completion_tokens
@@ -462,6 +465,7 @@ def generate_openai_compat(
         'completion_tokens': completion_tokens,
         'tokens_generated': completion_tokens,
         'total_duration_ms': round(elapsed_s * 1000),
+        'ttft_ms': round((first_token_at - started) * 1000, 1) if first_token_at is not None else round(elapsed_s * 1000, 1),
         'tokens_per_second': tokens_per_second,
         'residency_policy': f'managed_by_{runtime_name}',
     }

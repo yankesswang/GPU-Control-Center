@@ -42,8 +42,11 @@ from .scheduler import (
     POLICY_PRESETS,
     build_scheduler_state,
     check_admission,
+    compute_cache_routing_keys,
     explain_job_scheduling,
     get_or_create_policy,
+    normalize_model_key,
+    pick_best_candidate_model,
     select_job_for_claim,
     serialize_policy,
     simulate_dispatch,
@@ -65,6 +68,7 @@ from .mcp_auth import (
 from .host_auth import (
     check_rate_limit,
     clear_auth_failures,
+    clear_browser_unlocks,
     get_node_unlock_expiry,
     hash_password,
     issue_unlock,
@@ -75,6 +79,7 @@ from .host_auth import (
 )
 from .metrics import PROMETHEUS_CONTENT_TYPE, render_prometheus_metrics, verify_metrics_access
 from .remote_connections import supervise_remote_connections
+from .ssh_telemetry import SSHLogin, SSHOverviewLogin, TelemetryError, public_key_info, ssh_telemetry
 from . import web_auth
 from sqlalchemy.exc import IntegrityError
 
@@ -103,6 +108,20 @@ def public_job_dict(job) -> dict:
 
 def node_dict(node, request: Request | None = None):
     data = encode(node)
+    if node.connection_host:
+        comfy_url = (node.connection_services or {}).get('comfyui')
+        data['metrics'] = ssh_telemetry.overlay(
+            node.id, node.metrics, include_placement=True, comfyui_url=comfy_url,
+        )
+        data['ssh_telemetry'] = ssh_telemetry.status(
+            node.id,
+            auto_connect=bool(node.ssh_auto_connect),
+            username=node.ssh_username,
+            port=node.ssh_port or 22,
+        )
+    data.pop('ssh_username', None)
+    data.pop('ssh_port', None)
+    data.pop('ssh_auto_connect', None)
     data.pop('auth_password_hash', None)
     data.pop('auth_version', None)
     expires_at = get_node_unlock_expiry(request, node)
@@ -139,11 +158,41 @@ async def sweep():
             logging.getLogger(__name__).exception('Lease reconciliation failed')
 
 
+def fetch_ssh_autoconnect_targets() -> list[tuple[str, str, str, int]]:
+    with Session() as db:
+        nodes = db.scalars(
+            select(Node).where(
+                Node.connection_host.is_not(None),
+                Node.ssh_auto_connect.is_(True),
+                Node.ssh_username.is_not(None),
+            )
+        ).all()
+        return [
+            (node.id, node.connection_host, node.ssh_username, node.ssh_port or 22)
+            for node in nodes
+            if node.connection_host and node.ssh_username
+        ]
+
+
+def persist_ssh_autoconnect_metrics(node_ids: list[str]) -> None:
+    with Session.begin() as db:
+        for node_id in node_ids:
+            node = db.get(Node, node_id, with_for_update=True)
+            if node and node.connection_host:
+                node.metrics = ssh_telemetry.overlay(node_id, node.metrics)
+
+
 @asynccontextmanager
 async def lifespan(app):
     task = asyncio.create_task(sweep())
     remote_task = asyncio.create_task(supervise_remote_connections())
+    ssh_task = asyncio.create_task(
+        ssh_telemetry.run(fetch_ssh_autoconnect_targets, persist_ssh_autoconnect_metrics)
+    )
     yield
+    ssh_task.cancel()
+    with suppress(asyncio.CancelledError):
+        await ssh_task
     remote_task.cancel()
     with suppress(asyncio.CancelledError):
         await remote_task
@@ -222,6 +271,7 @@ class JobInput(BaseModel):
     preferred_node_id: str | None = Field(default=None, max_length=100)
     fallback_models: list[str] | None = Field(default=None, max_length=5)
     allow_defer: bool | None = None
+    session_id: str | None = Field(default=None, max_length=128)
 
     @model_validator(mode='after')
     def normalize_stop(self):
@@ -239,14 +289,17 @@ class JobInput(BaseModel):
 
 
 class SchedulerPolicyUpdate(BaseModel):
-    mode: Literal['balanced', 'latency_first', 'fair_share', 'throughput_warm', 'thermal_eco'] = 'balanced'
+    mode: Literal['balanced', 'compute_first', 'idle_first', 'latency_first', 'fair_share', 'throughput_warm', 'thermal_eco'] = 'balanced'
     apply_preset: bool = False
     weight_priority: float = Field(default=1.0, ge=0.0, le=10.0)
     weight_aging: float = Field(default=1.0, ge=0.0, le=10.0)
     weight_deadline: float = Field(default=2.5, ge=0.0, le=10.0)
     weight_fairness: float = Field(default=2.2, ge=0.0, le=10.0)
-    weight_warm_affinity: float = Field(default=2.0, ge=0.0, le=10.0)
-    weight_node_health: float = Field(default=2.5, ge=0.0, le=10.0)
+    weight_warm_affinity: float = Field(default=2.8, ge=0.0, le=10.0)
+    weight_cache_affinity: float = Field(default=1.6, ge=0.0, le=10.0)
+    weight_compute: float = Field(default=1.8, ge=0.0, le=10.0)
+    weight_idle: float = Field(default=2.2, ge=0.0, le=10.0)
+    weight_node_health: float = Field(default=1.8, ge=0.0, le=10.0)
     weight_sjf: float = Field(default=0.8, ge=0.0, le=10.0)
     aging_interval_s: float = Field(default=30.0, ge=5.0, le=600.0)
     fairness_window_s: int = Field(default=300, ge=30, le=3600)
@@ -255,10 +308,19 @@ class SchedulerPolicyUpdate(BaseModel):
     thermal_soft_c: float = Field(default=80.0, ge=50.0, le=95.0)
     thermal_hard_c: float = Field(default=88.0, ge=55.0, le=100.0)
     vram_guard_pct: float = Field(default=94.0, ge=50.0, le=100.0)
+    ram_guard_pct: float = Field(default=92.0, ge=50.0, le=100.0, allow_inf_nan=False)
+    ram_min_available_gb: float = Field(default=4.0, ge=0.0, le=1024.0, allow_inf_nan=False)
+    memory_psi_guard_pct: float = Field(default=20.0, ge=0.0, le=100.0, allow_inf_nan=False)
+    protect_display_gpu: bool = True
+    auto_resource_recovery: bool = True
+    recovery_idle_s: int = Field(default=30, ge=10, le=3600)
+    recovery_cooldown_s: int = Field(default=60, ge=10, le=3600)
     comfyui_busy_penalty: float = Field(default=2.0, ge=0.0, le=10.0)
     defer_batch_on_peak_tariff: bool = False
     route_reservation_s: int = Field(default=8, ge=0, le=60)
-    routing_margin: float = Field(default=1.5, ge=0.1, le=20.0)
+    routing_margin: float = Field(default=1.0, ge=0.1, le=20.0)
+    circuit_breaker_threshold: int = Field(default=3, ge=0, le=20)
+    circuit_breaker_cooldown_s: int = Field(default=60, ge=5, le=3600)
 
     @model_validator(mode='after')
     def validate_policy(self):
@@ -289,6 +351,8 @@ class SchedulerSimulateInput(BaseModel):
     preferred_node_id: str | None = Field(default=None, max_length=100)
     fallback_models: list[str] | None = Field(default=None, max_length=5)
     allow_defer: bool | None = None
+    session_id: str | None = Field(default=None, max_length=128)
+    prompt_prefix: str | None = Field(default=None, max_length=4000)
 
 
 class ModelSpec(BaseModel):
@@ -311,6 +375,17 @@ class Heartbeat(BaseModel):
     metrics: dict = Field(default_factory=dict)
 
 
+class NodeNameUpdate(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+
+    @model_validator(mode='after')
+    def clean_name(self):
+        self.name = self.name.strip()
+        if not self.name:
+            raise ValueError('name cannot be blank')
+        return self
+
+
 class Maintenance(BaseModel):
     enabled: bool
 
@@ -322,6 +397,14 @@ class RuntimePreference(BaseModel):
 class ModelAliasUpdate(BaseModel):
     model: str = Field(min_length=1, max_length=100)
     alias: str = Field(default='', max_length=100)
+
+
+class ModelNoteUpdate(BaseModel):
+    model: str = Field(min_length=1, max_length=100)
+    # None = keep auto-derived value; '' / [] = explicitly blank.
+    summary: str | None = Field(default=None, max_length=120)
+    tags: list[str] | None = Field(default=None, max_length=12)
+    reset: bool = False
 
 
 class HiddenModelsUpdate(BaseModel):
@@ -343,6 +426,7 @@ class ModelAction(BaseModel):
 
 class HostUnlockInput(BaseModel):
     password: str = Field(min_length=1, max_length=128)
+    remember_browser: bool = False
 
 
 class HostPasswordUpdate(BaseModel):
@@ -567,6 +651,7 @@ def web_auth_login(body: WebAuthLoginInput, request: Request, response: Response
 @app.post('/api/auth/logout')
 def web_auth_logout(request: Request, response: Response):
     web_auth.clear_session(request, response)
+    clear_browser_unlocks(request, response)
     enabled = web_auth.is_enabled()
     return {'enabled': enabled, 'authenticated': not enabled, 'username': None}
 
@@ -636,6 +721,118 @@ async def add_connection(body: AddConnectionInput, request: Request):
         raise HTTPException(409, '此主機名稱或位址已加入。')
 
 
+def verify_host_unlock_password(request: Request, node: Node, password: str) -> None:
+    check_rate_limit(request, node.id)
+    if not verify_password(password, node.auth_password_hash):
+        record_auth_failure(request, node.id)
+        raise HTTPException(401, '主機操作密碼錯誤。')
+    clear_auth_failures(request, node.id)
+
+
+def ssh_target(node_id: str, request: Request, operation_password: str | None = None) -> str:
+    with Session() as db:
+        node = db.get(Node, node_id)
+        if not node:
+            raise HTTPException(404, 'Node not found')
+        if node.mode == 'demo' or not node.connection_host:
+            raise HTTPException(422, 'SSH telemetry is available for remote service hosts only.')
+        if node.auth_password_hash and get_node_unlock_expiry(request, node) is None:
+            if operation_password is not None:
+                verify_host_unlock_password(request, node, operation_password)
+                return node.connection_host
+            raise HTTPException(403, 'Unlock this host before changing SSH monitoring.',
+                                headers={'X-Host-Auth-Required': 'true'})
+        return node.connection_host
+
+
+def save_ssh_metrics(
+    node_id: str,
+    request: Request,
+    *,
+    ssh_config: tuple[str, int, bool] | None = None,
+    disable_auto_connect: bool = False,
+):
+    with Session.begin() as db:
+        node = db.get(Node, node_id, with_for_update=True)
+        if not node:
+            ssh_telemetry.disconnect(node_id)
+            raise HTTPException(404, 'Node not found')
+        if ssh_config is not None:
+            node.ssh_username, node.ssh_port, node.ssh_auto_connect = ssh_config
+        elif disable_auto_connect:
+            node.ssh_auto_connect = False
+        node.metrics = ssh_telemetry.overlay(node_id, node.metrics)
+        return node_dict(node, request)
+
+
+@app.get('/api/ssh-telemetry/public-key')
+def get_ssh_telemetry_public_key():
+    try:
+        return public_key_info()
+    except TelemetryError as exc:
+        raise HTTPException(500, detail={'code': exc.code, 'message': exc.message}) from None
+
+
+@app.post('/api/nodes/{node_id}/ssh-telemetry')
+def connect_ssh_telemetry(node_id: str, body: SSHLogin, request: Request):
+    host = ssh_target(node_id, request)
+    return run_ssh_login(node_id, host, body, request)
+
+
+@app.post('/api/nodes/{node_id}/ssh-telemetry/connect')
+def connect_trusted_ssh_telemetry(node_id: str, body: SSHOverviewLogin, request: Request, response: Response):
+    password = body.operation_password.get_secret_value() if body.operation_password else None
+    if password is not None and not 1 <= len(password) <= 128:
+        raise HTTPException(422, 'Invalid host operation password length.')
+    host = ssh_target(node_id, request, password)
+    result = run_ssh_login(node_id, host, body, request, trusted_keys=True)
+    if password is not None and result['node']['auth_required'] and not result['node']['auth_unlocked']:
+        try:
+            with Session() as db:
+                node = db.get(Node, node_id)
+                if not node or not node.auth_password_hash:
+                    raise HTTPException(409, 'Host protection changed. Try again.')
+                verify_host_unlock_password(request, node, password)
+                issue_unlock(request, response, node.id, node.auth_version, remember_browser=True)
+                result['node']['auth_unlocked'] = True
+        except HTTPException:
+            ssh_telemetry.disconnect(node_id)
+            with Session.begin() as db:
+                node = db.get(Node, node_id, with_for_update=True)
+                if node:
+                    node.ssh_auto_connect = False
+            raise
+    return result
+
+
+def run_ssh_login(node_id: str, host: str, body: SSHLogin, request: Request, *, trusted_keys: bool = False):
+    mode = body.resolved_auth_mode()
+    if mode in ('password', 'install_key'):
+        if body.password is None or not 1 <= len(body.password.get_secret_value()) <= 1024:
+            raise HTTPException(422, 'SSH password must contain 1–1024 characters.')
+    rate_key = 'ssh:' + node_id
+    check_rate_limit(request, rate_key)
+    try:
+        ssh_telemetry.connect(node_id, host, body, trusted_keys=trusted_keys)
+    except TelemetryError as exc:
+        if exc.code == 'ssh_host_key_required':
+            return {'connected': False, 'code': exc.code, 'fingerprint': exc.fingerprint}
+        if exc.code != 'ssh_host_key_unconfigured':
+            record_auth_failure(request, rate_key)
+        status_code = 401 if exc.code in ('ssh_auth_failed', 'ssh_key_auth_failed') else 422
+        raise HTTPException(status_code, detail={'code': exc.code, 'message': exc.message}) from None
+    clear_auth_failures(request, rate_key)
+    ssh_config = (body.username, body.port, True) if mode in ('key', 'install_key') else None
+    return {'connected': True, 'node': save_ssh_metrics(node_id, request, ssh_config=ssh_config)}
+
+
+@app.delete('/api/nodes/{node_id}/ssh-telemetry')
+def disconnect_ssh_telemetry(node_id: str, request: Request):
+    ssh_target(node_id, request)
+    ssh_telemetry.disconnect(node_id)
+    return save_ssh_metrics(node_id, request, disable_auto_connect=True)
+
+
 @app.post('/api/nodes/{node_id}/auth/unlock')
 def unlock_node(node_id: str, body: HostUnlockInput, request: Request, response: Response):
     with Session() as db:
@@ -644,12 +841,10 @@ def unlock_node(node_id: str, body: HostUnlockInput, request: Request, response:
             raise HTTPException(404, 'Node not found')
         if not node.auth_password_hash:
             return {'unlocked': True, 'auth_required': False, 'expires_at': None}
-        check_rate_limit(request, node_id)
-        if not verify_password(body.password, node.auth_password_hash):
-            record_auth_failure(request, node_id)
-            raise HTTPException(401, '主機操作密碼錯誤。')
-        clear_auth_failures(request, node_id)
-        token, expires_at, ttl = issue_unlock(request, response, node.id, node.auth_version)
+        verify_host_unlock_password(request, node, body.password)
+        token, expires_at, ttl = issue_unlock(
+            request, response, node.id, node.auth_version, remember_browser=body.remember_browser,
+        )
         return {'unlocked': True, 'auth_required': True, 'expires_at': expires_at, 'ttl_seconds': ttl, 'token': token}
 
 
@@ -686,6 +881,17 @@ def update_node_password(node_id: str, body: HostPasswordUpdate, request: Reques
         node.auth_password_hash = hash_password(new_pw) if new_pw is not None else None
         node.auth_version = (node.auth_version or 0) + 1
         revoke_unlock(request, response, node.id)
+        return node_dict(node, request)
+
+
+@app.patch('/api/nodes/{node_id}/name')
+def rename_node(node_id: str, body: NodeNameUpdate, request: Request):
+    with Session.begin() as db:
+        node = db.get(Node, node_id, with_for_update=True)
+        if not node:
+            raise HTTPException(404, 'Node not found')
+        node.name = body.name
+        node.name_customized = True
         return node_dict(node, request)
 
 
@@ -741,6 +947,32 @@ def update_model_alias(node_id: str, body: ModelAliasUpdate, request: Request):
         return node_dict(node, request)
 
 
+@app.patch('/api/nodes/{node_id}/model-notes')
+def update_model_note(node_id: str, body: ModelNoteUpdate, request: Request):
+    provider = body.model.split(':', 1)[0] if ':' in body.model else ''
+    if provider not in ('ollama', 'lmstudio', 'comfyui', 'vllm', 'llamacpp') or not body.model.split(':', 1)[1].strip():
+        raise HTTPException(422, 'Unsupported model identifier')
+    if body.tags is not None and any(len(tag) > 40 for tag in body.tags):
+        raise HTTPException(422, 'Tag too long')
+    with Session.begin() as db:
+        node = db.get(Node, node_id, with_for_update=True)
+        if not node:
+            raise HTTPException(404, 'Node not found')
+        notes = dict(node.model_notes or {})
+        note: dict = {}
+        if not body.reset:
+            if body.summary is not None:
+                note['summary'] = body.summary.strip()
+            if body.tags is not None:
+                note['tags'] = list(dict.fromkeys(t.strip() for t in body.tags if t.strip()))
+        if note:
+            notes[body.model] = note
+        else:
+            notes.pop(body.model, None)
+        node.model_notes = notes
+        return node_dict(node, request)
+
+
 @app.patch('/api/nodes/{node_id}/hidden-models')
 def update_hidden_models(node_id: str, body: HiddenModelsUpdate, request: Request):
     def valid_model_id(mid: str) -> bool:
@@ -760,6 +992,104 @@ def update_hidden_models(node_id: str, body: HiddenModelsUpdate, request: Reques
         current.difference_update(body.unhide)
         node.hidden_models = sorted(current)
         return node_dict(node, request)
+
+
+class StorageDelete(BaseModel):
+    entry_id: str = Field(min_length=1, max_length=200)
+
+
+def storage_snapshot(node):
+    if node.connection_host:
+        try:
+            snapshot = ssh_telemetry.model_storage(node.id)
+        except (TelemetryError, OSError, ValueError) as exc:
+            snapshot = {'entries': [], 'warnings': [str(exc)]}
+    else:
+        snapshot = dict(node.metrics.get('model_storage') or {'entries': [], 'warnings': ['Update the native host agent to inspect model files.']})
+    entries = [dict(entry) for entry in snapshot.get('entries', [])]
+    for model in node.model_catalog or []:
+        if model.get('runtime') == 'ollama':
+            entries.append(dict(id=model['id'], name=model.get('name', model['id']), provider='ollama',
+                kind='ollama', size_bytes=model.get('size_bytes'), on_system_disk=None))
+    metrics = node_dict(node)['metrics']
+    for entry in entries:
+        entry['deletable'] = 'storage.delete' in (node.capabilities or [])
+        entry['delete_reason'] = ''
+        try:
+            from .model_storage import require_idle
+            require_idle(entry['provider'], metrics)
+        except RuntimeError as exc:
+            entry['deletable'] = False
+            entry['delete_reason'] = str(exc)
+    entries.sort(key=lambda e: e.get('allocated_bytes', e.get('size_bytes')) or 0, reverse=True)
+    return {**snapshot, 'entries': entries, 'warnings': snapshot.get('warnings', []),
+            'disk': snapshot.get('disk') or {k: metrics.get(k) for k in ('disk_total_bytes', 'disk_used_bytes', 'disk_free_bytes')}}
+
+
+@app.get('/api/nodes/{node_id}/storage')
+def get_model_storage(node_id: str):
+    with Session() as db:
+        node = db.get(Node, node_id)
+        if not node:
+            raise HTTPException(404, 'Node not found')
+        return storage_snapshot(node)
+
+
+@app.post('/api/nodes/{node_id}/storage/deletions', status_code=201)
+def delete_stored_model(node_id: str, body: StorageDelete, request: Request):
+    with Session.begin() as db:
+        node = db.get(Node, node_id, with_for_update=True)
+        if not node:
+            raise HTTPException(404, 'Node not found')
+        if node.auth_password_hash and get_node_unlock_expiry(request, node) is None:
+            raise HTTPException(403, '請先解鎖主機，再刪除模型。', headers={'X-Host-Auth-Required': 'true'})
+        if node.mode != 'host' or node.maintenance or node.last_seen < now() - timedelta(seconds=20):
+            raise HTTPException(409, '主機目前無法操作。')
+        pending = db.scalar(select(Job.id).where(
+            or_(Job.node_id == node_id, Job.parameters['target_node_id'].as_string() == node_id),
+            Job.status.in_(('queued', *ACTIVE))).limit(1))
+        if pending:
+            raise HTTPException(409, '主機仍有排隊、執行中或待確認的工作，請等待完成。')
+        entry = next((e for e in storage_snapshot(node)['entries'] if e['id'] == body.entry_id), None)
+        if not entry or not entry['deletable']:
+            raise HTTPException(409, entry.get('delete_reason') if entry else '模型已變更，請重新整理。')
+        model = entry['id'] if entry['kind'] == 'ollama' else 'storage:' + entry['id']
+        job = Job(name=('刪除磁碟模型 ' + entry['name'])[:120], source='storage-control', model=model,
+            priority=10, parameters={'model_action': 'delete', 'storage_delete': entry,
+                                    'target_node_id': node_id})
+        db.add(job)
+        db.flush()
+        record(db, job, '已確認刪除模型檔案，等待指定主機執行。')
+        return public_job_dict(job)
+
+
+@app.post('/api/agent/jobs/{job_id}/storage-delete', dependencies=[Depends(agent_auth)])
+def execute_remote_storage_delete(job_id: str, body: Report):
+    from .model_storage import require_idle
+    with Session.begin() as db:
+        job = db.get(Job, job_id, with_for_update=True)
+        if (not job or job.node_id != body.node_id or job.attempt_id != body.attempt_id
+                or job.status != 'running' or not job.lease_until or job.lease_until < now()
+                or not job.parameters.get('storage_delete')):
+            raise HTTPException(409, 'Storage deletion attempt is no longer active.')
+        node = db.get(Node, job.node_id, with_for_update=True)
+        if not node or not node.connection_host:
+            raise HTTPException(409, 'Remote host required.')
+        entry = job.parameters['storage_delete']
+        if entry.get('kind') != 'file':
+            raise HTTPException(422, 'File deletion required.')
+        if (job.runtime_state or {}).get('storage_deleted'):
+            return job.runtime_state['storage_deleted']
+        try:
+            require_idle(entry['provider'], node_dict(node)['metrics'])
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        try:
+            result = ssh_telemetry.model_storage(node.id, entry['id'])
+        except (TelemetryError, OSError, ValueError) as exc:
+            raise HTTPException(502, 'Remote deletion could not be confirmed. Refresh storage inventory.') from exc
+        job.runtime_state = {**(job.runtime_state or {}), 'storage_deleted': result}
+        return result
 
 
 @app.get('/api/overview')
@@ -887,6 +1217,8 @@ def jobs(limit: int = 100, status: str | None = None, source: str | None = None)
 def create_job(body: JobInput):
     catalog = {m['id']: m for m in models()}
     is_comfy = body.model.startswith('comfyui:') or body.task_type in ('image_generate', 'comfy_workflow')
+    candidate_models: list[str] = []
+    resolved_model = body.model
     if is_comfy:
         is_workflow = body.model == 'comfyui:workflow' or body.task_type == 'comfy_workflow' or bool(body.workflow)
         if body.model not in ('comfyui:workflow', 'comfyui:auto'):
@@ -902,18 +1234,48 @@ def create_job(body: JobInput):
         cleaned_fallbacks: list[str] = []
     else:
         if body.model not in catalog:
-            raise HTTPException(422, 'Unknown model; select one from /api/models')
-        if catalog[body.model].get('runtime') not in ('demo', 'ollama', 'lmstudio', 'vllm', 'llamacpp'):
+            req = body.model.strip()
+            if req.lower() == 'auto':
+                matched_specs = [
+                    m for m in catalog.values()
+                    if m.get('available')
+                    and not m.get('hidden')
+                    and m.get('id') != 'demo.progress'
+                    and m.get('runtime') in ('ollama', 'lmstudio', 'vllm', 'llamacpp')
+                    and m.get('model_type', 'llm') == 'llm'
+                ]
+            else:
+                req_norm = normalize_model_key(req)
+                matched_specs = [
+                    m for m in catalog.values()
+                    if m.get('runtime') in ('ollama', 'lmstudio', 'vllm', 'llamacpp')
+                    and m.get('model_type', 'llm') == 'llm'
+                    and (
+                        req in {m.get('name'), m.get('display_name'), m.get('runtime_model')}
+                        or (req_norm and normalize_model_key(m.get('id')) == req_norm)
+                    )
+                ]
+            if not matched_specs:
+                raise HTTPException(422, 'Unknown model; select one from /api/models')
+            candidate_models = [m['id'] for m in matched_specs]
+            with Session() as db:
+                resolved_model = pick_best_candidate_model(
+                    db,
+                    candidate_models,
+                    source=body.source,
+                    preferred_node_id=body.preferred_node_id.strip() if body.preferred_node_id else None,
+                )
+        if catalog[resolved_model].get('runtime') not in ('demo', 'ollama', 'lmstudio', 'vllm', 'llamacpp'):
             raise HTTPException(422, 'Unsupported runtime for text inference')
-        if catalog[body.model].get('model_type', 'llm') != 'llm':
+        if catalog[resolved_model].get('model_type', 'llm') != 'llm':
             raise HTTPException(422, '此模型不支援文字推論，僅提供載入與卸載。')
-        if body.model != 'demo.progress' and not body.prompt.strip():
+        if resolved_model != 'demo.progress' and not body.prompt.strip():
             raise HTTPException(422, 'A prompt is required for real inference')
         cleaned_fallbacks = []
         if body.fallback_models:
             for fb in body.fallback_models:
                 fb_id = fb.strip()
-                if not fb_id or fb_id == body.model or fb_id in cleaned_fallbacks:
+                if not fb_id or fb_id == resolved_model or fb_id in cleaned_fallbacks:
                     continue
                 if fb_id not in catalog:
                     raise HTTPException(422, f'Unknown fallback model: {fb_id}')
@@ -926,7 +1288,7 @@ def create_job(body: JobInput):
         allowed, reason = check_admission(
             db,
             source=body.source,
-            model=body.model,
+            model=resolved_model,
             sla_class=body.sla_class or 'standard',
             job_name=body.name,
         )
@@ -936,7 +1298,7 @@ def create_job(body: JobInput):
             fields = {
                 'name': body.name,
                 'source': body.source,
-                'model': body.model,
+                'model': resolved_model,
                 'priority': body.priority,
                 'steps': body.steps,
             }
@@ -1025,10 +1387,19 @@ def create_job(body: JobInput):
                 params['deadline_seconds'] = body.deadline_seconds
             if body.preferred_node_id and body.preferred_node_id.strip():
                 params['preferred_node_id'] = body.preferred_node_id.strip()
+            if len(candidate_models) > 1:
+                params['candidate_models'] = candidate_models
+                params['requested_model'] = body.model.strip()
             if cleaned_fallbacks:
                 params['fallback_models'] = cleaned_fallbacks
             if body.allow_defer is not None:
                 params['allow_defer'] = body.allow_defer
+            if body.session_id and body.session_id.strip():
+                params['session_id'] = body.session_id.strip()
+            if not is_comfy:
+                cache_keys = compute_cache_routing_keys(params)
+                if cache_keys.get('session_hash') or cache_keys.get('prefix_hashes'):
+                    params['cache_routing'] = cache_keys
             job = Job(**fields, parameters=params)
             db.add(job)
             db.flush()
@@ -1138,10 +1509,14 @@ def heartbeat(node_id: str, body: Heartbeat):
             raise HTTPException(409, '主機識別名稱已由另一種連線方式使用。')
         ts = now()
         values = dict(id=node_id, **body.model_dump(), last_seen=ts, maintenance=False)
+        if existing and existing.name_customized:
+            values['name'] = existing.name
+        if existing and existing.connection_host:
+            values['metrics'] = ssh_telemetry.overlay(node_id, values['metrics'])
         update = {k: v for k, v in values.items() if k not in ('id', 'maintenance')}
         db.execute(insert(Node).values(**values).on_conflict_do_update(index_elements=['id'], set_=update))
-        record_power_sample(db, node_id=node_id, node_name=body.name, mode=body.mode, metrics=body.metrics, recorded_at=ts)
-        record_hardware_sample(db, node_id=node_id, node_name=body.name, mode=body.mode, metrics=body.metrics, recorded_at=ts)
+        record_power_sample(db, node_id=node_id, node_name=values['name'], mode=body.mode, metrics=values['metrics'], recorded_at=ts)
+        record_hardware_sample(db, node_id=node_id, node_name=values['name'], mode=body.mode, metrics=values['metrics'], recorded_at=ts)
     return {'ok': True}
 
 
@@ -1362,9 +1737,14 @@ def mcp_info():
         mcp_port = int(os.getenv('MCP_PORT', '8090'))
     except ValueError:
         mcp_port = 8090
+    try:
+        api_port = int(os.getenv('API_PORT', '8088'))
+    except ValueError:
+        api_port = 8088
     return {
         'protocol': 'streamable-http',
         'default_port': mcp_port,
+        'api_port': api_port,
         'path': '/mcp',
         'auth_enabled': active_tokens > 0 or static_key or require_auth_env,
         'auth_enforced_by_tokens': active_tokens > 0,
@@ -1517,6 +1897,8 @@ def simulate_scheduler(body: SchedulerSimulateInput):
             preferred_node_id=body.preferred_node_id.strip() if body.preferred_node_id else None,
             fallback_models=body.fallback_models,
             allow_defer=body.allow_defer,
+            session_id=body.session_id.strip() if body.session_id else None,
+            prompt_prefix=body.prompt_prefix,
         )
 
 
@@ -1526,6 +1908,8 @@ def claim(node_id: str):
         node = db.get(Node, node_id, with_for_update=True)
         if not node or node.maintenance or node.last_seen < now() - timedelta(seconds=20):
             return {'job': None}
+        if node.connection_host:
+            node.metrics = ssh_telemetry.overlay(node_id, node.metrics)
         if db.scalar(select(Job.id).where(Job.node_id == node_id, Job.status.in_(ACTIVE)).limit(1)):
             return {'job': None}
         picked = select_job_for_claim(db, node)
@@ -1605,6 +1989,7 @@ def report(job_id: str, body: Report):
     webhook_url: str | None = None
     webhook_secret: str | None = None
     webhook_snapshot: dict | None = None
+    should_refresh_ssh = False
     response_payload: dict
     with Session.begin() as db:
         job = db.get(Job, job_id, with_for_update=True)
@@ -1643,7 +2028,13 @@ def report(job_id: str, body: Report):
             webhook_url = job.parameters.get('webhook_url')
             webhook_secret = job.parameters.get('webhook_secret')
             webhook_snapshot = public_job_dict(job)
+        if job.status in ('completed', 'cancelled', 'failed') and isinstance(job.parameters, dict) and (
+            job.parameters.get('model_action') or job.parameters.get('resource_recovery')
+        ):
+            should_refresh_ssh = True
         response_payload = {'status': job.status, 'terminal': job.status not in ACTIVE}
+    if should_refresh_ssh:
+        ssh_telemetry.trigger_poll(body.node_id)
     if webhook_url and webhook_snapshot is not None:
         schedule_webhook_delivery(webhook_snapshot, webhook_url, webhook_secret)
     return response_payload

@@ -234,6 +234,7 @@ def generate_ollama(client, job, report):
     text, thinking, chunks = '', '', 0
     last_report = time.monotonic()
     started = time.monotonic()
+    first_token_at: float | None = None
     cancel_requested = False
     final = None
     gpu_memory_bytes = None
@@ -263,6 +264,8 @@ def generate_ollama(client, job, report):
                 text += part.get('message', {}).get('content', '')
                 thinking += part.get('message', {}).get('thinking', '')
                 if part.get('message', {}).get('content') or part.get('message', {}).get('thinking'):
+                    if first_token_at is None:
+                        first_token_at = time.monotonic()
                     chunks += 1
                 if part.get('done'):
                     final = part
@@ -302,11 +305,13 @@ def generate_ollama(client, job, report):
         report(status='cancelled', message='已等待 Ollama 生成結束，確認停止後取消。', runtime_state={**state, 'phase': 'cancelled'})
     else:
         duration = final.get('eval_duration', 0) / 1e9
+        ttft_ms = round((first_token_at - started) * 1000, 1) if first_token_at is not None else None
         report(status='completed', progress=100, runtime_state=state,
                message='真實 Ollama 推論完成。', result={
                    'simulated': False, 'runtime': 'ollama', 'model': model, 'text': text,
                    'thinking': thinking, 'tokens_generated': tokens,
                    'tokens_per_second': round(tokens / duration, 2) if duration else None,
+                   'ttft_ms': ttft_ms,
                    'gpu_memory_bytes': gpu_memory_bytes,
                    'model_released': not keep_loaded,
                    'total_duration_ms': round(final.get('total_duration', 0) / 1e6, 2),

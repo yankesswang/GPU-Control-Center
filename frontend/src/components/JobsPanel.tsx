@@ -23,7 +23,7 @@ export function Progress({ job }: { job: Job }) {
   if (job.parameters.model_action) {
     return <span className="gcc-progress-value">{
       job.status === 'completed' ? t('操作已完成', 'Completed')
-        : job.status === 'running' ? (job.parameters.model_action === 'load' ? t('載入中', 'Loading') : t('卸載中', 'Unloading'))
+        : job.status === 'running' ? (job.parameters.model_action === 'delete' ? t('刪除中', 'Deleting') : job.parameters.model_action === 'load' ? t('載入中', 'Loading') : t('卸載中', 'Unloading'))
         : job.status === 'queued' ? t('等待派送', 'Queued')
         : job.status === 'unknown' ? t('狀態待確認', 'Unconfirmed')
         : job.status === 'failed' ? t('操作失敗', 'Failed')

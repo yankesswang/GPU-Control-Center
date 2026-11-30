@@ -59,6 +59,8 @@ const STATUS_LABELS: Record<Locale, Record<string, string>> = {
     online: '在線',
     offline: '離線',
     maintenance: '維護中',
+    system_disconnected: '系統未連線',
+    system_reconnecting: '系統重連中',
   },
   en: {
     queued: 'Queued',
@@ -71,6 +73,8 @@ const STATUS_LABELS: Record<Locale, Record<string, string>> = {
     online: 'Online',
     offline: 'Offline',
     maintenance: 'Maintenance',
+    system_disconnected: 'System Disconnected',
+    system_reconnecting: 'Reconnecting',
   },
 };
 
@@ -83,6 +87,9 @@ const BLOCKER_LABELS: Record<Locale, Record<string, string>> = {
     slot_occupied: '工作槽已占用',
     different_target_node: '指定其他主機',
     thermal_guard: 'GPU 溫度保護暫緩',
+    vram_cold_load_guard: '顯存不足暫緩冷載入',
+    circuit_breaker_open: '連續失敗熔斷冷卻中',
+    model_circuit_open: '該模型於此主機熔斷冷卻中',
     peak_tariff_deferred: '尖峰電價自動暫緩',
     no_compatible_node: '無相容主機',
   },
@@ -94,6 +101,9 @@ const BLOCKER_LABELS: Record<Locale, Record<string, string>> = {
     slot_occupied: 'Execution slot occupied',
     different_target_node: 'Targeted to another host',
     thermal_guard: 'Deferred by GPU thermal guard',
+    vram_cold_load_guard: 'Cold load deferred (VRAM guard)',
+    circuit_breaker_open: 'Circuit breaker open (cooling down)',
+    model_circuit_open: 'Model circuit open on this host',
     peak_tariff_deferred: 'Deferred during peak tariff',
     no_compatible_node: 'No compatible host',
   },

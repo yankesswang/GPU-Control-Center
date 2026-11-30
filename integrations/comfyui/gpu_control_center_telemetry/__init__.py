@@ -13,8 +13,46 @@ from aiohttp import web
 
 log = logging.getLogger('gpu_control_center_telemetry')
 
-NODE_CLASS_MAPPINGS = {}
-NODE_DISPLAY_NAME_MAPPINGS = {}
+
+class _AnyType(str):
+    def __ne__(self, _other: object) -> bool:
+        return False
+
+
+_ANY_TYPE = _AnyType('*')
+
+
+class GCCLoadToGPU:
+    """Materialize a MODEL, CLIP, or VAE onto its configured ComfyUI GPU device."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {'required': {'source': (_ANY_TYPE, {})}}
+
+    RETURN_TYPES = ()
+    FUNCTION = 'load_to_gpu'
+    OUTPUT_NODE = True
+    CATEGORY = 'GPU Control Center'
+
+    @classmethod
+    def IS_CHANGED(cls, **_kwargs):
+        return float('nan')
+
+    def load_to_gpu(self, source):
+        import comfy.model_management as mm
+
+        patchers = []
+        if hasattr(source, 'model_size') and hasattr(source, 'load_device'):
+            patchers.append(source)
+        elif hasattr(source, 'patcher') and source.patcher is not None:
+            patchers.append(source.patcher)
+        if patchers:
+            mm.load_models_gpu(patchers)
+        return {'ui': {'text': [f'loaded:{len(patchers)}']}}
+
+
+NODE_CLASS_MAPPINGS = {'GCCLoadToGPU': GCCLoadToGPU}
+NODE_DISPLAY_NAME_MAPPINGS = {'GCCLoadToGPU': 'GCC Load Model To GPU'}
 
 _FOLDER_ROLES = {
     'diffusion_models': 'diffusion',

@@ -191,3 +191,33 @@ def test_local_llama_manager_passes_load_config_flags(tmp_path):
         assert reports[-1]['result']['load_config']['context_length'] == 8192
     finally:
         manager.shutdown_all()
+
+
+def test_summarize_llama_error_formats_cuda_oom_and_strips_noise(tmp_path):
+    from app.local_runtime import _summarize_llama_error
+    from app.agent import _format_agent_error
+    import httpx
+
+    oom_log = tmp_path / 'oom.log'
+    oom_log.write_text(
+        "lmstudio/models/unsloth/Qwen3.5-4B-GGUF/Qwen3.5-4B-Q4_K_S.gguf': error loading model: unable to allocate CUDA0 buffer\n"
+        'LMSTUDIO_STARTUP_ERROR:{"schemaVersion":1,"code":"model_load_failed","message":"error loading model: unable to allocate CUDA0 buffer"}\n'
+        '0.02.612.305 I srv operator(): operator(): cleaning up before exit...\n'
+        '0.02.613.475 E srv server_run_i: exiting due to model loading error\n',
+        encoding='utf-8',
+    )
+    msg = _summarize_llama_error(oom_log, target_gpus=[1], rc=1)
+    assert 'GPU 01' in msg
+    assert '顯存不足' in msg
+    assert 'LMSTUDIO_STARTUP_ERROR' not in msg
+
+    # RuntimeError should not get double-prefixed by agent error formatter
+    formatted_rt = _format_agent_error(RuntimeError(msg))
+    assert formatted_rt == msg
+
+    # HTTPStatusError should extract JSON error message without mozilla docs URL
+    req = httpx.Request('POST', 'http://127.0.0.1:1234/api/v1/models/load')
+    resp = httpx.Response(400, request=req, json={'error': {'message': 'CUDA out of memory'}})
+    formatted_http = _format_agent_error(httpx.HTTPStatusError('bad', request=req, response=resp))
+    assert '顯存不足' in formatted_http
+    assert 'developer.mozilla.org' not in formatted_http

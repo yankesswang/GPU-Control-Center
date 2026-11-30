@@ -40,47 +40,61 @@ def register_gpu_host(
     *,
     models: list[str] | None = None,
     warm_models: list[str] | None = None,
+    model_sizes: dict[str, int] | None = None,
+    gpu_name: str = 'RTX 4090',
     gpu_util: float = 10.0,
     vram_used_mb: float = 4096.0,
     vram_total_mb: float = 24576.0,
     temp_c: float = 52.0,
     power_w: float = 110.0,
+    cpu_percent: float = 15.0,
+    external_vram_mb: float = 0.0,
+    gpus_override: list[dict] | None = None,
     comfyui_running: int = 0,
 ):
     model_ids = models or ['ollama:qwen2.5:7b']
     warm = set(warm_models or [])
+    sizes = model_sizes or {}
     catalog = []
     ollama_loaded = []
     lmstudio_loaded = []
     for mid in model_ids:
         rt, name = mid.split(':', 1)
-        catalog.append({
+        spec = {
             'id': mid,
             'name': name,
             'runtime': rt,
             'model_type': 'llm',
             'runtime_model': name,
             'capability': mid,
-        })
+        }
+        if mid in sizes:
+            spec['size_bytes'] = sizes[mid]
+        catalog.append(spec)
         if mid in warm:
             if rt == 'ollama':
                 ollama_loaded.append({'name': name, 'size_bytes': 4_000_000_000, 'vram_bytes': 4_000_000_000})
             elif rt == 'lmstudio':
                 lmstudio_loaded.append({'name': name, 'instance_id': name, 'size_bytes': None, 'vram_bytes': None})
 
+    gpu_entry = {
+        'index': 0,
+        'name': gpu_name,
+        'utilization': gpu_util,
+        'memory_used_mb': vram_used_mb,
+        'memory_total_mb': vram_total_mb,
+        'temperature_c': temp_c,
+        'power_w': power_w,
+    }
+    if external_vram_mb > 0:
+        gpu_entry['other_processes'] = [{'label': 'external-app', 'memory_used_mb': external_vram_mb}]
+
     metrics = {
         'simulated': False,
-        'cpu_percent': 15.0,
+        'cpu_percent': cpu_percent,
+        'resource_metrics_sampled_at': now().isoformat(),
         'ram_percent': 30.0,
-        'gpus': [{
-            'index': 0,
-            'name': 'RTX 4090',
-            'utilization': gpu_util,
-            'memory_used_mb': vram_used_mb,
-            'memory_total_mb': vram_total_mb,
-            'temperature_c': temp_c,
-            'power_w': power_w,
-        }],
+        'gpus': gpus_override if gpus_override is not None else [gpu_entry],
         'ollama': {'status': 'online', 'loaded_models_status': 'online', 'loaded_models': ollama_loaded},
         'lmstudio': {'status': 'online', 'loaded_models_status': 'online', 'loaded_models': lmstudio_loaded},
         'comfyui': {
@@ -177,7 +191,7 @@ def test_sla_class_and_deadline_urgency_ordering(client):
 
 
 def test_smart_routing_yields_to_warm_healthy_host_and_falls_back_after_window(client):
-    # host-hot: cold model, high temp (83C), high VRAM (85%), ComfyUI running
+    # host-hot: cold model, high temp (83C), high VRAM (85%), no hard guard
     register_gpu_host(
         client,
         'host-hot',
@@ -186,7 +200,7 @@ def test_smart_routing_yields_to_warm_healthy_host_and_falls_back_after_window(c
         gpu_util=85.0,
         vram_used_mb=20800.0,
         temp_c=83.0,
-        comfyui_running=1,
+        comfyui_running=0,
     )
     # host-warm: model already resident in VRAM, cool (48C), low VRAM (25%)
     register_gpu_host(
@@ -230,7 +244,7 @@ def test_smart_routing_yields_to_warm_healthy_host_and_falls_back_after_window(c
     assert leased_hot['id'] == old_job['id']
 
 
-def test_thermal_guard_and_peak_tariff_defer_batch_but_allow_realtime(client):
+def test_thermal_guard_blocks_all_slas_but_peak_tariff_allows_realtime(client):
     # Host exceeds hard thermal guard (90C >= 88C)
     register_gpu_host(client, 'hot-node', temp_c=90.0)
     batch = submit_llm(client, name='bg-job', source='indexer', sla_class='batch', allow_defer=True)
@@ -240,8 +254,10 @@ def test_thermal_guard_and_peak_tariff_defer_batch_but_allow_realtime(client):
     assert explain['decision_action'] == 'deferred'
     assert 'thermal_guard' in explain['candidates'][0]['blockers']
 
-    # Realtime job bypasses thermal batch deferral guard so critical traffic still completes.
-    rt = submit_llm(client, name='rt-job', source='urgent-api', sla_class='realtime')
+    # Hard safety cannot be bypassed by realtime SLA or allow_defer=False.
+    rt = submit_llm(client, name='rt-job', source='urgent-api', sla_class='realtime', allow_defer=False)
+    assert claim_job(client, 'hot-node') is None
+    register_gpu_host(client, 'hot-node', temp_c=55.0)
     leased = claim_job(client, 'hot-node')
     assert leased is not None
     assert leased['id'] == rt['id']
@@ -328,3 +344,675 @@ def test_admission_quota_and_policy_source_weights(client):
     # VIP service can still enqueue and jumps ahead of bulk-crawler due to higher source_weight
     vip = submit_llm(client, name='vip-1', source='vip-service')
     assert claim_job(client, 'gpu-1')['id'] == vip['id']
+
+
+
+def update_host_metrics(node_id, patch):
+    from app.models import Node
+    with main.Session.begin() as db:
+        node = db.get(Node, node_id)
+        node.metrics = {**node.metrics, **patch}
+
+
+@pytest.mark.parametrize('patch,reason', [
+    ({'ram_percent': 95}, 'ram_pressure_guard'),
+    ({'ram_available_gb': 2}, 'ram_headroom_guard'),
+    ({'memory_psi_some_avg10': 25}, 'memory_stall_guard'),
+])
+def test_resource_guards_defer_realtime_and_resume_after_recovery(client, patch, reason):
+    register_gpu_host(client, 'host')
+    update_host_metrics('host', patch)
+    job = submit_llm(client, sla_class='realtime', allow_defer=False)
+    assert claim_job(client, 'host') is None
+    assert client.get(f"/api/jobs/{job['id']}").json()['status'] == 'queued'
+    explain = client.get(f"/api/jobs/{job['id']}/explain").json()
+    assert reason in explain['candidates'][0]['blockers']
+    state = client.get('/api/scheduler/state').json()
+    assert reason in state['nodes'][0]['resource_guard_blockers']
+    register_gpu_host(client, 'host')
+    assert claim_job(client, 'host')['id'] == job['id']
+
+
+def test_display_gpu_guard_not_diluted_by_idle_second_gpu(client):
+    register_gpu_host(client, 'host')
+    gpus = [
+        {'index': 0, 'display_active': True, 'utilization': 100,
+         'memory_total_mb': 24576, 'memory_used_mb': 22000},
+        {'index': 1, 'display_active': False, 'utilization': 0,
+         'memory_total_mb': 24576, 'memory_used_mb': 0},
+    ]
+    update_host_metrics('host', {'gpus': gpus})
+    job = submit_llm(client)
+    assert claim_job(client, 'host') is None
+    explain = client.get(f"/api/jobs/{job['id']}/explain").json()
+    assert 'display_gpu_guard' in explain['candidates'][0]['blockers']
+    policy = client.get('/api/scheduler/policy').json()
+    policy['protect_display_gpu'] = False
+    assert client.put('/api/scheduler/policy', json=policy).status_code == 200
+    assert claim_job(client, 'host')['id'] == job['id']
+
+
+def test_per_gpu_vram_guard_blocks_cold_load_but_allows_warm_model(client):
+    register_gpu_host(client, 'host', warm_models=['ollama:qwen2.5:7b'])
+    update_host_metrics('host', {'gpus': [
+        {'index': 0, 'memory_total_mb': 24000, 'memory_used_mb': 23000},
+        {'index': 1, 'memory_total_mb': 24000, 'memory_used_mb': 0},
+    ]})
+    warm = submit_llm(client)
+    leased = claim_job(client, 'host')
+    assert leased['id'] == warm['id']
+    complete_job(client, leased, duration_s=1)
+    register_gpu_host(client, 'host', vram_used_mb=24000)
+    cold = submit_llm(client)
+    assert claim_job(client, 'host') is None
+    assert 'vram_cold_load_guard' in client.get(f"/api/jobs/{cold['id']}/explain").json()['candidates'][0]['blockers']
+
+
+@pytest.mark.parametrize('action,blocked', [('load', True), ('unload', False)])
+def test_pressure_blocks_model_load_but_preserves_unload(client, action, blocked):
+    register_gpu_host(client, 'host')
+    update_host_metrics('host', {'ram_available_gb': 1})
+    res = client.post('/api/nodes/host/model-actions', json={
+        'model': 'ollama:qwen2.5:7b', 'action': action,
+    })
+    assert res.status_code in (200, 201), res.text
+    picked = claim_job(client, 'host')
+    assert (picked is None) == blocked
+    if picked:
+        assert picked['parameters']['model_action'] == 'unload'
+
+
+def test_active_external_comfyui_defers_new_inference(client):
+    register_gpu_host(client, 'host', comfyui_running=1)
+    submit_llm(client)
+    assert claim_job(client, 'host') is None
+    register_gpu_host(client, 'host', comfyui_running=0)
+    assert claim_job(client, 'host') is not None
+
+
+def test_resource_guard_routes_to_healthy_host(client):
+    register_gpu_host(client, 'pressured')
+    register_gpu_host(client, 'healthy')
+    update_host_metrics('pressured', {'ram_percent': 99})
+    job = submit_llm(client)
+    assert claim_job(client, 'pressured') is None
+    assert claim_job(client, 'healthy')['id'] == job['id']
+
+
+def test_available_memory_uses_reclaimable_cache_and_missing_psi_is_compatible(client):
+    register_gpu_host(client, 'host')
+    update_host_metrics('host', {'ram_percent': 50, 'ram_available_gb': 30,
+                                 'memory_psi_some_avg10': None, 'swap_used_gb': 2})
+    job = submit_llm(client)
+    assert claim_job(client, 'host')['id'] == job['id']
+
+
+@pytest.mark.parametrize('field,value', [('ram_guard_pct', 49), ('ram_min_available_gb', -1),
+                                        ('memory_psi_guard_pct', 101)])
+def test_resource_policy_validation(client, field, value):
+    assert client.put('/api/scheduler/policy', json={field: value}).status_code == 422
+
+
+
+def recovery_host(client, *, model='lmstudio:idle-cache', patch=None):
+    from app.models import Node
+    register_gpu_host(client, 'recover-host')
+    with main.Session.begin() as db:
+        node = db.get(Node, 'recover-host')
+        node.capabilities = node.capabilities + ['resource.recovery', 'comfyui.model_control']
+        node.metrics = {**node.metrics, 'ram_percent': 96,
+            'resource_recovery': {'supported': True, 'managed_models': [model], 'comfyui_cache': False},
+            **(patch or {})}
+    waiting = submit_llm(client, source='recovery-test')
+    with main.Session.begin() as db:
+        db.get(Job, waiting['id']).created_at = now() - timedelta(seconds=45)
+    return waiting
+
+
+def test_automatic_recovery_leases_unload_then_requires_fresh_telemetry(client):
+    waiting = recovery_host(client)
+    recovered = claim_job(client, 'recover-host')
+    assert recovered['source'] == 'scheduler-recovery'
+    assert recovered['model'] == 'lmstudio:idle-cache'
+    assert recovered['parameters']['recovery_for_job_id'] == waiting['id']
+    assert recovered['parameters']['resource_recovery'] is True
+    assert claim_job(client, 'recover-host') is None  # same host slot
+    complete_job(client, recovered, duration_s=1)
+    assert claim_job(client, 'recover-host') is None  # prior heartbeat cannot confirm recovery
+    register_gpu_host(client, 'recover-host')
+    assert claim_job(client, 'recover-host')['id'] == waiting['id']
+
+
+@pytest.mark.parametrize('patch', [
+    {'gpus': [{'index': 0, 'utilization': 100}]},
+    {'comfyui': {'status': 'online', 'running': [{'id': 'external'}], 'pending': []}},
+    {'comfyui': {'status': 'online', 'running': [], 'pending': [{'id': 'external'}]}},
+    {'resource_recovery': {'supported': False}},
+])
+def test_recovery_does_not_touch_busy_or_unsupported_runtime(client, patch):
+    recovery_host(client, patch=patch)
+    assert claim_job(client, 'recover-host') is None
+
+
+def test_recovery_does_not_override_manually_pinned_models(client):
+    recovery_host(client)
+    with main.Session.begin() as db:
+        db.add(Job(name='Manual residency', model='lmstudio:idle-cache', source='model-control',
+            status='completed', node_id='recover-host', priority=10,
+            finished_at=now() - timedelta(minutes=10), parameters={'model_action': 'load'}))
+    assert claim_job(client, 'recover-host') is None
+
+
+def test_recovery_skips_password_protected_hosts(client):
+    from app.models import Node
+    recovery_host(client)
+    with main.Session.begin() as db:
+        db.get(Node, 'recover-host').auth_password_hash = 'protected'
+    assert claim_job(client, 'recover-host') is None
+
+
+def test_recovery_obeys_policy_and_quiet_interval(client):
+    waiting = recovery_host(client)
+    with main.Session.begin() as db:
+        db.get(Job, waiting['id']).created_at = now()
+    assert claim_job(client, 'recover-host') is None
+    with main.Session.begin() as db:
+        db.get(Job, waiting['id']).created_at = now() - timedelta(seconds=45)
+    assert client.put('/api/scheduler/policy', json={'auto_resource_recovery': False}).status_code == 200
+    assert claim_job(client, 'recover-host') is None
+
+
+def test_recovery_has_cooldown_and_bounded_attempts(client):
+    from app.models import Node
+    waiting = recovery_host(client)
+    for attempt in range(3):
+        leased = claim_job(client, 'recover-host')
+        assert leased['parameters']['recovery_for_job_id'] == waiting['id']
+        complete_job(client, leased, duration_s=1)
+        assert claim_job(client, 'recover-host') is None
+        with main.Session.begin() as db:
+            node = db.get(Node, 'recover-host')
+            node.last_seen = now()
+            node.metrics = {**node.metrics, 'resource_metrics_sampled_at': now().isoformat()}
+        assert claim_job(client, 'recover-host') is None  # cooldown, even with fresh telemetry
+        with main.Session.begin() as db:
+            db.get(Job, leased['id']).finished_at = now() - timedelta(seconds=90)
+    assert claim_job(client, 'recover-host') is None  # at most 3 attempts per waiting request
+
+
+def test_recovery_prefers_available_healthy_host_over_cache_eviction(client):
+    waiting = recovery_host(client)
+    register_gpu_host(client, 'healthy')
+    assert claim_job(client, 'recover-host') is None
+    assert claim_job(client, 'healthy')['id'] == waiting['id']
+
+
+def test_recovery_of_idle_comfyui_cache_uses_same_control_queue(client):
+    recovery_host(client, patch={
+        'resource_recovery': {'supported': True, 'managed_models': [], 'comfyui_cache': True},
+        'comfyui': {'status': 'online', 'queue_status': 'online', 'running': [], 'pending': []},
+    })
+    leased = claim_job(client, 'recover-host')
+    assert leased['model'] == 'comfyui:*'
+    assert leased['parameters']['model_action'] == 'unload'
+
+
+def test_concurrent_recovery_claims_create_one_host_action(client):
+    from concurrent.futures import ThreadPoolExecutor
+    recovery_host(client)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        picked = list(pool.map(lambda _: claim_job(client, 'recover-host'), range(3)))
+    assert sum(j is not None for j in picked) == 1
+
+
+def test_delayed_pre_recovery_measurement_cannot_resume_inference(client):
+    from app.models import Node
+    waiting = recovery_host(client)
+    leased = claim_job(client, 'recover-host')
+    complete_job(client, leased, duration_s=1)
+    with main.Session.begin() as db:
+        node = db.get(Node, 'recover-host')
+        node.last_seen = now()  # delivery time is new, but the measurement is old
+        node.metrics = {**node.metrics, 'ram_percent': 30, 'ram_available_gb': 32}
+    assert claim_job(client, 'recover-host') is None
+    register_gpu_host(client, 'recover-host')
+    assert claim_job(client, 'recover-host')['id'] == waiting['id']
+
+
+def test_compute_power_hardware_and_observed_tps_routing(client):
+    register_gpu_host(
+        client,
+        'gpu-3060',
+        gpu_name='NVIDIA GeForce RTX 3060',
+        vram_total_mb=12288.0,
+        vram_used_mb=1024.0,
+        gpu_util=5.0,
+    )
+    register_gpu_host(
+        client,
+        'gpu-5090',
+        gpu_name='NVIDIA GeForce RTX 5090',
+        vram_total_mb=32768.0,
+        vram_used_mb=2048.0,
+        gpu_util=5.0,
+    )
+
+    state = client.get('/api/scheduler/state').json()
+    by_id = {n['node_id']: n for n in state['nodes']}
+    assert by_id['gpu-5090']['compute_score'] > by_id['gpu-3060']['compute_score'] + 0.35
+
+    # Under balanced default, weaker GPU yields to significantly stronger GPU.
+    job = submit_llm(client, name='compute-routed', source='chat-api')
+    assert claim_job(client, 'gpu-3060') is None
+    leased = claim_job(client, 'gpu-5090')
+    assert leased is not None and leased['id'] == job['id']
+    complete_job(client, leased, duration_s=1.0)
+
+    # Test empirical tokens/s learning on remote nodes without GPU telemetry.
+    register_gpu_host(client, 'remote-slow', gpus_override=[])
+    register_gpu_host(client, 'remote-fast', gpus_override=[])
+    with main.Session.begin() as db:
+        for i in range(3):
+            db.add(Job(
+                name=f'hist-fast-{i}',
+                source='bench',
+                model='ollama:qwen2.5:7b',
+                status='completed',
+                node_id='remote-fast',
+                started_at=now() - timedelta(minutes=5),
+                finished_at=now() - timedelta(minutes=4),
+                result={'simulated': False, 'tokens_per_second': 115.0},
+            ))
+            db.add(Job(
+                name=f'hist-slow-{i}',
+                source='bench',
+                model='ollama:qwen2.5:7b',
+                status='completed',
+                node_id='remote-slow',
+                started_at=now() - timedelta(minutes=5),
+                finished_at=now() - timedelta(minutes=4),
+                result={'simulated': False, 'tokens_per_second': 14.0},
+            ))
+
+    # Disable local GPU hosts so only the two remote hosts compete.
+    for nid in ('gpu-3060', 'gpu-5090'):
+        assert client.patch(f'/api/nodes/{nid}/maintenance', json={'enabled': True}).status_code == 200
+
+    st2 = client.get('/api/scheduler/state').json()
+    rem_by_id = {n['node_id']: n for n in st2['nodes']}
+    assert rem_by_id['remote-fast']['compute_source'] == 'observed'
+    assert rem_by_id['remote-fast']['observed_tps'] > 100.0
+    assert rem_by_id['remote-fast']['compute_score'] > rem_by_id['remote-slow']['compute_score'] + 0.3
+
+    emp_job = submit_llm(client, name='empirical-route', source='chat-api')
+    assert claim_job(client, 'remote-slow') is None
+    picked = claim_job(client, 'remote-fast')
+    assert picked is not None and picked['id'] == emp_job['id']
+    assert picked['scheduler_decision']['observed_model_tps'] > 100.0
+
+
+def test_model_vram_fit_penalizes_eviction_and_spill_risk(client):
+    big_model = 'ollama:qwen2.5:32b'
+    size_18g = 18 * 1024 * 1024 * 1024
+    register_gpu_host(
+        client,
+        'host-free',
+        models=[big_model],
+        model_sizes={big_model: size_18g},
+        gpu_name='RTX 4090',
+        vram_total_mb=24576.0,
+        vram_used_mb=2048.0,
+        gpu_util=5.0,
+    )
+    register_gpu_host(
+        client,
+        'host-crowded',
+        models=[big_model],
+        model_sizes={big_model: size_18g},
+        gpu_name='RTX 4090',
+        vram_total_mb=24576.0,
+        vram_used_mb=16384.0,
+        gpu_util=5.0,
+    )
+    register_gpu_host(
+        client,
+        'host-small',
+        models=[big_model],
+        model_sizes={big_model: size_18g},
+        gpu_name='RTX 3060',
+        vram_total_mb=12288.0,
+        vram_used_mb=1024.0,
+        gpu_util=5.0,
+    )
+
+    sim = client.post('/api/scheduler/simulate', json={'model': big_model, 'source': 'chat-api'}).json()
+    assert sim['selected_node_id'] == 'host-free'
+    cands = {c['node_id']: c for c in sim['candidates']}
+    assert cands['host-free']['model_fit'] == 'cold_fits'
+    assert cands['host-crowded']['model_fit'] == 'cold_evict'
+    assert cands['host-small']['model_fit'] == 'cold_spill'
+    assert cands['host-free']['score'] > cands['host-crowded']['score'] > cands['host-small']['score']
+
+    job = submit_llm(client, name='big-model-fit', source='chat-api', model=big_model)
+    assert claim_job(client, 'host-crowded') is None
+    assert claim_job(client, 'host-small') is None
+    assert claim_job(client, 'host-free')['id'] == job['id']
+
+
+def test_cross_runtime_dynamic_model_routing_and_auto(client):
+    # node-lm has lmstudio variant cold & busy; node-ol has ollama variant warm & idle.
+    register_gpu_host(
+        client,
+        'node-lm',
+        models=['lmstudio:qwen2.5:7b'],
+        warm_models=[],
+        gpu_util=75.0,
+        vram_used_mb=18000.0,
+    )
+    register_gpu_host(
+        client,
+        'node-ol',
+        models=['ollama:qwen2.5:7b'],
+        warm_models=['ollama:qwen2.5:7b'],
+        gpu_util=4.0,
+        vram_used_mb=5000.0,
+    )
+
+    # Simulator with bare model name & auto dynamically picks node-ol (ollama warm hit).
+    sim_bare = client.post('/api/scheduler/simulate', json={'model': 'qwen2.5:7b', 'source': 'chat-api'}).json()
+    assert sim_bare['selected_node_id'] == 'node-ol'
+    assert sim_bare['selected_model'] == 'ollama:qwen2.5:7b'
+
+    sim_auto = client.post('/api/scheduler/simulate', json={'model': 'auto', 'source': 'chat-api'}).json()
+    assert sim_auto['selected_node_id'] == 'node-ol'
+    assert sim_auto['selected_model'] == 'ollama:qwen2.5:7b'
+
+    # Submit bare model name via /api/jobs: attaches candidate_models and routes to node-ol.
+    job = submit_llm(client, name='bare-model', source='chat-api', model='qwen2.5:7b')
+    assert job['model'] == 'ollama:qwen2.5:7b'
+    assert set(job['parameters'].get('candidate_models') or []) == {'lmstudio:qwen2.5:7b', 'ollama:qwen2.5:7b'}
+    assert claim_job(client, 'node-lm') is None
+    leased = claim_job(client, 'node-ol')
+    assert leased is not None and leased['id'] == job['id']
+    assert leased['model'] == 'ollama:qwen2.5:7b'
+
+    # While node-ol is occupied, another bare request dynamically routes to node-lm without fallback penalty!
+    job2 = submit_llm(client, name='bare-model-overflow', source='chat-api', model='qwen2.5:7b')
+    leased2 = claim_job(client, 'node-lm')
+    assert leased2 is not None and leased2['id'] == job2['id']
+    assert leased2['model'] == 'lmstudio:qwen2.5:7b'
+    assert leased2['scheduler_decision']['used_fallback'] is False
+
+
+def test_true_idle_scoring_and_idle_first_preset(client):
+    register_gpu_host(
+        client,
+        'host-ext-busy',
+        gpu_util=85.0,
+        vram_used_mb=14000.0,
+        external_vram_mb=12000.0,
+        cpu_percent=88.0,
+        temp_c=62.0,
+    )
+    register_gpu_host(
+        client,
+        'host-truly-idle',
+        gpu_util=2.0,
+        vram_used_mb=1024.0,
+        external_vram_mb=0.0,
+        cpu_percent=8.0,
+        temp_c=45.0,
+    )
+
+    state = client.get('/api/scheduler/state').json()
+    by_id = {n['node_id']: n for n in state['nodes']}
+    assert by_id['host-truly-idle']['idle_state'] == 'idle'
+    assert by_id['host-ext-busy']['idle_state'] == 'busy'
+    assert by_id['host-truly-idle']['idle_score'] > by_id['host-ext-busy']['idle_score'] + 0.5
+
+    # Idle-first preset activates cleanly and routes to truly idle host.
+    pol = client.put('/api/scheduler/policy', json={'mode': 'idle_first', 'apply_preset': True})
+    assert pol.status_code == 200
+    assert pol.json()['weight_idle'] >= 4.0
+
+    job = submit_llm(client, name='idle-routed', source='chat-api')
+    assert claim_job(client, 'host-ext-busy') is None
+    leased = claim_job(client, 'host-truly-idle')
+    assert leased is not None and leased['id'] == job['id']
+
+
+def test_balanced_warm_beats_faster_cold_while_compute_first_flips_winner(client):
+    register_gpu_host(
+        client,
+        'host-warm-3060',
+        gpu_name='NVIDIA GeForce RTX 3060',
+        vram_total_mb=12288.0,
+        vram_used_mb=4096.0,
+        warm_models=['ollama:qwen2.5:7b'],
+        gpu_util=5.0,
+    )
+    register_gpu_host(
+        client,
+        'host-cold-5090',
+        gpu_name='NVIDIA GeForce RTX 5090',
+        vram_total_mb=32768.0,
+        vram_used_mb=2048.0,
+        warm_models=[],
+        gpu_util=5.0,
+    )
+
+    # Balanced default: Warm Hit > Idle > Compute -> warm 3060 wins!
+    sim_bal = client.post('/api/scheduler/simulate', json={'model': 'ollama:qwen2.5:7b'}).json()
+    assert sim_bal['selected_node_id'] == 'host-warm-3060'
+
+    # Switch to compute_first preset -> cold 5090 wins!
+    pol = client.put('/api/scheduler/policy', json={'mode': 'compute_first', 'apply_preset': True})
+    assert pol.status_code == 200
+    assert pol.json()['weight_compute'] >= 4.0
+    sim_comp = client.post('/api/scheduler/simulate', json={'model': 'ollama:qwen2.5:7b'}).json()
+    assert sim_comp['selected_node_id'] == 'host-cold-5090'
+
+
+def test_circuit_breaker_opens_on_consecutive_failures_then_half_open_recovers(client):
+    register_gpu_host(client, 'node-flaky', warm_models=['ollama:qwen2.5:7b'])
+    register_gpu_host(client, 'node-healthy', warm_models=[])
+
+    # 3 consecutive failures on node-flaky open its circuit breaker (default threshold=3, cooldown=60s).
+    with main.Session.begin() as db:
+        for i in range(3):
+            db.add(Job(
+                name=f'fail-{i}',
+                source='chat-api',
+                model='ollama:qwen2.5:7b',
+                status='failed',
+                node_id='node-flaky',
+                created_at=now() - timedelta(seconds=15 - i),
+                started_at=now() - timedelta(seconds=14 - i),
+                finished_at=now() - timedelta(seconds=10 - i),
+                error='CUDA OOM',
+            ))
+
+    st = client.get('/api/scheduler/state').json()
+    by_id = {n['node_id']: n for n in st['nodes']}
+    assert by_id['node-flaky']['circuit_state'] == 'open'
+    assert by_id['node-flaky']['consecutive_failures'] == 3
+    assert by_id['node-flaky']['circuit_cooldown_remaining_s'] > 0
+
+    job = submit_llm(client, name='avoid-flaky', source='chat-api')
+    explain = client.get(f"/api/jobs/{job['id']}/explain").json()
+    flaky_cand = next(c for c in explain['candidates'] if c['node_id'] == 'node-flaky')
+    assert 'circuit_breaker_open' in flaky_cand['blockers']
+    assert claim_job(client, 'node-flaky') is None
+    assert claim_job(client, 'node-healthy')['id'] == job['id']
+
+    # Model unload control action is never blocked by circuit breaker.
+    ctl = client.post('/api/nodes/node-flaky/model-actions', json={'model': 'ollama:qwen2.5:7b', 'action': 'unload'})
+    assert ctl.status_code in (200, 201)
+    picked_ctl = claim_job(client, 'node-flaky')
+    assert picked_ctl is not None and picked_ctl['parameters']['model_action'] == 'unload'
+    complete_job(client, picked_ctl, duration_s=1.0)
+
+    # After cooldown expires, node-flaky transitions to half_open and can recover on a successful probe.
+    with main.Session.begin() as db:
+        for row in db.query(Job).filter(Job.node_id == 'node-flaky', Job.status == 'failed').all():
+            row.finished_at = now() - timedelta(seconds=75)
+    assert client.patch('/api/nodes/node-healthy/maintenance', json={'enabled': True}).status_code == 200
+
+    st_half = client.get('/api/scheduler/state').json()
+    flaky_half = next(n for n in st_half['nodes'] if n['node_id'] == 'node-flaky')
+    assert flaky_half['circuit_state'] == 'half_open'
+
+    probe = submit_llm(client, name='probe-job', source='chat-api')
+    leased_probe = claim_job(client, 'node-flaky')
+    assert leased_probe is not None and leased_probe['id'] == probe['id']
+    assert leased_probe['scheduler_decision']['circuit_state'] == 'half_open'
+    complete_job(client, leased_probe, duration_s=1.0)
+
+    st_closed = client.get('/api/scheduler/state').json()
+    flaky_closed = next(n for n in st_closed['nodes'] if n['node_id'] == 'node-flaky')
+    assert flaky_closed['circuit_state'] == 'closed'
+    assert flaky_closed['consecutive_failures'] == 0
+
+
+def test_model_specific_circuit_breaker_isolates_only_broken_model(client):
+    register_gpu_host(client, 'host-1', models=['ollama:good-model', 'ollama:broken-model'])
+    with main.Session.begin() as db:
+        for i in range(3):
+            db.add(Job(
+                name=f'broken-{i}',
+                source='chat-api',
+                model='ollama:broken-model',
+                status='failed',
+                node_id='host-1',
+                finished_at=now() - timedelta(seconds=20 - i),
+                error='bad gguf',
+            ))
+        # A newer success on good-model keeps the node-level circuit closed.
+        db.add(Job(
+            name='good-ok',
+            source='chat-api',
+            model='ollama:good-model',
+            status='completed',
+            node_id='host-1',
+            finished_at=now() - timedelta(seconds=5),
+            result={'simulated': False, 'tokens_per_second': 60.0},
+        ))
+
+    broken_job = submit_llm(client, name='try-broken', model='ollama:broken-model')
+    assert claim_job(client, 'host-1') is None
+    explain = client.get(f"/api/jobs/{broken_job['id']}/explain").json()
+    assert 'model_circuit_open' in explain['candidates'][0]['blockers']
+
+    good_job = submit_llm(client, name='try-good', model='ollama:good-model')
+    assert claim_job(client, 'host-1')['id'] == good_job['id']
+
+
+def test_prefix_and_session_sticky_kv_cache_routing(client):
+    register_gpu_host(client, 'gpu-a', warm_models=['ollama:qwen2.5:7b'], gpu_util=5.0)
+    register_gpu_host(client, 'gpu-b', warm_models=['ollama:qwen2.5:7b'], gpu_util=5.0)
+
+    # 1. Explicit session_id sticky routing: seed Turn 1 completed on gpu-b.
+    with main.Session.begin() as db:
+        db.add(Job(
+            name='turn-1',
+            source='chat-api',
+            model='ollama:qwen2.5:7b',
+            status='completed',
+            node_id='gpu-b',
+            parameters={'prompt': 'hello', 'session_id': 'session-xyz-99'},
+            finished_at=now() - timedelta(seconds=10),
+            result={'simulated': False, 'tokens_per_second': 60.0},
+        ))
+
+    sim_sess = client.post(
+        '/api/scheduler/simulate',
+        json={'model': 'ollama:qwen2.5:7b', 'session_id': 'session-xyz-99'},
+    ).json()
+    assert sim_sess['selected_node_id'] == 'gpu-b'
+    cand_b = next(c for c in sim_sess['candidates'] if c['node_id'] == 'gpu-b')
+    assert cand_b['cache_hit'] == 'session'
+    assert cand_b['breakdown']['cache_affinity'] > 1.0
+
+    turn2 = submit_llm(client, name='turn-2', source='chat-api', session_id='session-xyz-99')
+    assert claim_job(client, 'gpu-a') is None
+    leased2 = claim_job(client, 'gpu-b')
+    assert leased2 is not None and leased2['id'] == turn2['id']
+    assert leased2['scheduler_decision']['cache_hit'] == 'session'
+    complete_job(client, leased2, duration_s=1.0)
+
+    # 2. Automatic KV-cache prefix routing (no session_id): shared long system_prompt + prefix on gpu-a.
+    shared_sys = 'You are an expert distributed systems engineer specializing in CUDA kernels and GPU scheduling.'
+    shared_prefix = 'Analyze the following multi-node inference cluster trace and summarize bottlenecks step by step: ' + ('x' * 220)
+    with main.Session.begin() as db:
+        db.add(Job(
+            name='rag-turn-1',
+            source='chat-api',
+            model='ollama:qwen2.5:7b',
+            status='completed',
+            node_id='gpu-a',
+            parameters={'system_prompt': shared_sys, 'prompt': shared_prefix + ' Question 1?'},
+            finished_at=now() - timedelta(seconds=8),
+            result={'simulated': False, 'tokens_per_second': 60.0},
+        ))
+
+    rag2 = submit_llm(
+        client,
+        name='rag-turn-2',
+        source='chat-api',
+        system_prompt=shared_sys,
+        prompt=shared_prefix + ' Question 2?',
+    )
+    assert claim_job(client, 'gpu-b') is None
+    leased_rag = claim_job(client, 'gpu-a')
+    assert leased_rag is not None and leased_rag['id'] == rag2['id']
+    assert (leased_rag['scheduler_decision']['cache_hit'] or '').startswith('prefix_')
+    complete_job(client, leased_rag, duration_s=1.0)
+
+    # 3. Unloading the model from gpu-a invalidates stale KV-cache affinity.
+    register_gpu_host(client, 'gpu-a', warm_models=[], gpu_util=5.0)
+    sim_evicted = client.post(
+        '/api/scheduler/simulate',
+        json={'model': 'ollama:qwen2.5:7b', 'prompt_prefix': shared_prefix + ' Question 3?'},
+    ).json()
+    cand_a_evicted = next(c for c in sim_evicted['candidates'] if c['node_id'] == 'gpu-a')
+    assert cand_a_evicted['cache_hit'] is None
+
+
+def test_peak_ewma_ttft_latency_aware_routing(client):
+    register_gpu_host(client, 'node-fast-ttft', gpus_override=[])
+    register_gpu_host(client, 'node-slow-ttft', gpus_override=[])
+
+    # Same tok/s (60), but dramatically different TTFT (120ms vs 9000ms).
+    with main.Session.begin() as db:
+        for i in range(3):
+            db.add(Job(
+                name=f'fast-ttft-{i}',
+                source='chat-api',
+                model='ollama:qwen2.5:7b',
+                status='completed',
+                node_id='node-fast-ttft',
+                finished_at=now() - timedelta(seconds=30 + i),
+                result={'simulated': False, 'tokens_per_second': 60.0, 'ttft_ms': 120.0},
+            ))
+            db.add(Job(
+                name=f'slow-ttft-{i}',
+                source='chat-api',
+                model='ollama:qwen2.5:7b',
+                status='completed',
+                node_id='node-slow-ttft',
+                finished_at=now() - timedelta(seconds=30 + i),
+                result={'simulated': False, 'tokens_per_second': 60.0, 'ttft_ms': 9000.0},
+            ))
+
+    assert client.put('/api/scheduler/policy', json={'mode': 'latency_first', 'apply_preset': True}).status_code == 200
+    st = client.get('/api/scheduler/state').json()
+    by_id = {n['node_id']: n for n in st['nodes']}
+    assert by_id['node-fast-ttft']['observed_ttft_ms'] < 200.0
+    assert by_id['node-slow-ttft']['observed_ttft_ms'] > 8000.0
+    assert by_id['node-fast-ttft']['compute_score'] > by_id['node-slow-ttft']['compute_score'] + 0.15
+
+    job = submit_llm(client, name='interactive-low-ttft', sla_class='interactive', max_tokens=128)
+    assert claim_job(client, 'node-slow-ttft') is None
+    leased = claim_job(client, 'node-fast-ttft')
+    assert leased is not None and leased['id'] == job['id']
+    assert leased['scheduler_decision']['observed_model_ttft_ms'] < 200.0

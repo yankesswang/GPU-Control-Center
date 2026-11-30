@@ -11,6 +11,13 @@ p = Path('.env')
 p.write_text(p.read_text().replace('replace-with-random-password', secrets.token_hex(24)).replace('replace-with-random-agent-token', secrets.token_hex(32)))
 PY
 fi
+# If the stack is already running, shut it down first via stop.sh. Recreating
+# containers in place can fail on hosts where AppArmor blocks the Docker daemon
+# from sending stop signals ("cannot stop container: permission denied").
+if [[ -n "$(docker ps -q --filter label=com.docker.compose.project=gpu-control-center)" ]]; then
+  echo "Existing gpu-control-center containers detected; stopping them first..."
+  scripts/stop.sh
+fi
 docker compose up -d --build --wait --wait-timeout 180
 docker compose ps
 if systemctl --user cat gpu-control-center-agent.service >/dev/null 2>&1; then

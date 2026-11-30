@@ -25,6 +25,8 @@ def worker_environment(node):
         'VLLM_URL',
         'LLAMACPP_API_KEY',
         'LLAMACPP_URL',
+        'GCC_SSH_KNOWN_HOSTS',
+        'GCC_SSH_PRIVATE_KEY_PATH',
     ):
         env.pop(key, None)
     env.update(API_URL=os.getenv('REMOTE_WORKER_API_URL', 'http://127.0.0.1:8000'),
