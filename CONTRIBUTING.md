@@ -105,6 +105,12 @@ docker compose exec api alembic upgrade head
 ## Project Layout
 
 - `backend/app/` — FastAPI central API, dynamic scheduler, OpenAI/REST external API, MCP server, host agent, runtimes (Ollama / LM Studio / ComfyUI), energy accounting, hardware history, webhooks, Prometheus `/metrics`, and optional Web Console auth.
+  - `main.py` assembles the app (middleware, error handlers, routers) and runs background tasks (lease reconciliation, SSH auto-connect, retention).
+  - `routers/` — console and agent HTTP routes, one module per area (`nodes`, `jobs`, `agent_api`, `energy`, `hardware`, `mcp_tokens`, `scheduling`, `system`).
+  - `external_api/` — `/v1` OpenAI-compatible (`openai_compat`) and `/api/v1` native (`rest_v1`) routes, plus `auth`, `schemas`, `resolution`, `jobs`.
+  - `scheduler/` — dynamic scheduler split by concern: `policy`, `cache`, `throughput`, `node_state`, `evaluation`, `dispatch`, `insight`.
+  - Shared logic lives in services (`cluster_service`, `job_service`, `node_control`) so console and External API routes never call each other.
+  - Tests patch runtime handles on their owning module (`app.db.Session`, `app.ssh_telemetry.ssh_telemetry`, `app.webhooks`, `app.artifacts`), not on `app.main`.
 - `backend/migrations/` — Alembic PostgreSQL migrations.
 - `backend/tests/` — Isolated PostgreSQL integration/unit tests and live MCP smoke test.
 - `frontend/` — React + TypeScript + Vite bilingual Web Console (`zh-TW` / `en`) served behind Nginx.
