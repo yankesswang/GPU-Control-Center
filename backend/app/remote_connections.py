@@ -7,7 +7,7 @@ import sys
 
 from sqlalchemy import select, text
 
-from .db import Session, engine
+from . import db as database
 from .models import Node
 
 log = logging.getLogger(__name__)
@@ -54,7 +54,7 @@ async def supervise_remote_connections():
     while True:
         try:
             # A session advisory lock allows only one API process to supervise.
-            with engine.connect() as lease:
+            with database.engine.connect() as lease:
                 acquired = lease.scalar(text('SELECT pg_try_advisory_lock(714289900)'))
                 lease.commit()
                 if not acquired:
@@ -62,7 +62,7 @@ async def supervise_remote_connections():
                     continue
                 try:
                     while True:
-                        with Session() as db:
+                        with database.Session() as db:
                             nodes = db.scalars(select(Node).where(Node.connection_host.is_not(None))).all()
                         ids = {node.id for node in nodes}
                         for node_id in list(workers):

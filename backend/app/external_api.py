@@ -1,7 +1,7 @@
 """External API Gateway: OpenAI-compatible (/v1/*) + Native REST (/api/v1/*).
 
 All inference jobs, image generations, and custom ComfyUI workflows are enqueued
-into the central PostgreSQL database via ``main.Session`` and dispatched through
+into the central PostgreSQL database via ``database.Session`` and dispatched through
 the central dynamic scheduler to host agents. No parallel queue exists here.
 """
 from __future__ import annotations
@@ -24,7 +24,8 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
-from . import main, web_auth
+from . import cluster_service, job_service, web_auth
+from . import db as database
 from .api_tokens import active_token_exists, find_api_token, record_token_use
 from .errors import ApiError
 from .job_records import encode, public_job_dict, record
@@ -129,7 +130,7 @@ def _authenticate_request(authorization: str | None, x_api_key: str | None) -> A
                 client_name='static-api-key',
             )
 
-    with main.Session.begin() as db:
+    with database.Session.begin() as db:
         if raw:
             tok = find_api_token(db, raw)
             if not tok or tok.revoked_at is not None:
@@ -252,7 +253,7 @@ def _parse_image_size(size_str: str) -> tuple[int, int]:
 
 
 def _online_nodes_snapshot() -> tuple[list[Node], dict[str, str]]:
-    with main.Session() as db:
+    with database.Session() as db:
         all_nodes = db.scalars(select(Node)).all()
     cutoff = now() - timedelta(seconds=20)
     online_nodes: list[Node] = []
@@ -284,7 +285,7 @@ def _resolve_llm_candidates(
     multiple runtimes/hosts, returns all matching available LLM candidates and
     picks the live-optimal initial primary via the central dynamic scheduler.
     """
-    catalog = main.models()
+    catalog = cluster_service.list_models()
     _, preferred_runtimes = _online_nodes_snapshot()
 
     def sort_key(m: dict[str, Any]) -> tuple[int, int, int, str]:
@@ -310,7 +311,7 @@ def _resolve_llm_candidates(
             raise HTTPException(503, 'No available LLM model on online hosts')
         candidates.sort(key=sort_key)
         candidate_ids = [m['id'] for m in candidates]
-        with main.Session() as db:
+        with database.Session() as db:
             primary = pick_best_candidate_model(
                 db, candidate_ids, source=source, preferred_node_id=preferred_node_id
             )
@@ -337,7 +338,7 @@ def _resolve_llm_candidates(
         llm_matches.sort(key=sort_key)
         candidate_ids = [m['id'] for m in llm_matches]
         if len(candidate_ids) > 1:
-            with main.Session() as db:
+            with database.Session() as db:
                 primary = pick_best_candidate_model(
                     db, candidate_ids, source=source, preferred_node_id=preferred_node_id
                 )
@@ -366,7 +367,7 @@ def _resolve_llm_model(requested: str | None) -> str:
 
 def _resolve_image_model(requested: str | None, *, is_workflow: bool = False) -> str:
     online_nodes, _ = _online_nodes_snapshot()
-    catalog = main.models()
+    catalog = cluster_service.list_models()
 
     has_workflow_host = any('comfyui.workflow' in (n.capabilities or []) for n in online_nodes)
     has_image_host = any(
@@ -420,7 +421,7 @@ def _resolve_image_model(requested: str | None, *, is_workflow: bool = False) ->
 def _normalize_fallback_models(raw_fallbacks: list[str] | None, primary_model: str) -> list[str]:
     if not raw_fallbacks:
         return []
-    catalog = {m['id']: m for m in main.models()}
+    catalog = {m['id']: m for m in cluster_service.list_models()}
     cleaned: list[str] = []
     for item in raw_fallbacks[:5]:
         fb = (item or '').strip()
@@ -504,7 +505,7 @@ def _enqueue_external_job(
             params['webhook_secret'] = webhook_secret.strip()
 
     try:
-        with main.Session.begin() as db:
+        with database.Session.begin() as db:
             if key:
                 existing = db.scalar(
                     select(Job).where(Job.source == source, Job.idempotency_key == key)
@@ -538,7 +539,7 @@ def _enqueue_external_job(
             return public_job_dict(job), False
     except IntegrityError:
         if key:
-            with main.Session() as db:
+            with database.Session() as db:
                 existing = db.scalar(
                     select(Job).where(Job.source == source, Job.idempotency_key == key)
                 )
@@ -573,7 +574,7 @@ def enqueue_dkol_image(
     params = {'task_type': 'dkol_image', 'dkol_params': body.params,
               'required_capabilities': sorted(set(required)), 'sla_class': 'interactive',
               'prompt': str(body.params.get('prompt') or '')[:4000]}
-    with main.Session() as db:
+    with database.Session() as db:
         hosts = db.scalars(select(Node)).all()
         if not any({body.model, *required}.issubset(set(n.capabilities or [])) for n in hosts):
             raise ApiError(503, 'dkol_capability_unavailable', 'No host reports the Digital KOL runner, model, LoRA or pose capability this request needs.')
@@ -589,7 +590,7 @@ def enqueue_dkol_image(
 
 
 def _read_job_snapshot(job_id: str) -> dict[str, Any] | None:
-    with main.Session() as db:
+    with database.Session() as db:
         job = db.get(Job, job_id)
         if not job:
             return None
@@ -629,7 +630,7 @@ def _extract_text_and_thinking(job: dict[str, Any]) -> tuple[str, str]:
 
 
 def _load_artifact_b64(artifact_id: str) -> str | None:
-    with main.Session() as db:
+    with database.Session() as db:
         art = db.get(JobArtifact, artifact_id)
         if not art:
             return None
@@ -1100,7 +1101,7 @@ def _build_image_parameters(
 
 @router.get('/v1/models', tags=['OpenAI-Compatible API'])
 def openai_list_models(_caller: ApiCaller = Depends(require_api_role('read'))):
-    catalog = main.models()
+    catalog = cluster_service.list_models()
     online_nodes, _ = _online_nodes_snapshot()
     created_ts = int(time.time())
     data: list[dict[str, Any]] = []
@@ -1532,7 +1533,7 @@ async def openai_images_generations(
 
 @router.get('/api/v1/info', tags=['External API v1'])
 def api_v1_info(caller: ApiCaller = Depends(require_api_role('read'))):
-    with main.Session() as db:
+    with database.Session() as db:
         active_tokens = db.scalar(
             select(func.count()).select_from(McpToken).where(McpToken.revoked_at.is_(None))
         ) or 0
@@ -1570,7 +1571,7 @@ def api_v1_models(
     include_hidden: bool = False,
     _caller: ApiCaller = Depends(require_api_role('read')),
 ):
-    items = main.models()
+    items = cluster_service.list_models()
     out = []
     for m in items:
         if not include_hidden and m.get('hidden'):
@@ -1590,12 +1591,12 @@ def api_v1_nodes(
     request: Request,
     _caller: ApiCaller = Depends(require_api_role('read')),
 ):
-    return main.nodes(request)
+    return cluster_service.list_nodes(request)
 
 
 @router.get('/api/v1/overview', tags=['External API v1'])
 def api_v1_overview(_caller: ApiCaller = Depends(require_api_role('read'))):
-    return main.overview()
+    return cluster_service.cluster_overview()
 
 
 @router.get('/api/v1/scheduler/state', tags=['External API v1'])
@@ -1603,7 +1604,7 @@ def api_v1_scheduler_state(
     decision_limit: int = Query(default=30, ge=1, le=200),
     _caller: ApiCaller = Depends(require_api_role('read')),
 ):
-    return main.get_scheduler_state(decision_limit=decision_limit)
+    return cluster_service.scheduler_state(decision_limit=decision_limit)
 
 
 @router.post('/api/v1/text/generate', tags=['External API v1'])
@@ -1992,7 +1993,7 @@ def api_v1_list_jobs(
     effective_source = source
     if mine_only and caller.source_tag:
         effective_source = caller.source_tag
-    with main.Session() as db:
+    with database.Session() as db:
         stmt = select(Job)
         if status:
             stmt = stmt.where(Job.status == status)
@@ -2007,7 +2008,7 @@ def api_v1_get_job(
     job_id: str,
     _caller: ApiCaller = Depends(require_api_role('read')),
 ):
-    with main.Session() as db:
+    with database.Session() as db:
         job = db.get(Job, job_id)
         if not job:
             raise HTTPException(404, 'Job not found')
@@ -2041,7 +2042,7 @@ def api_v1_explain_job(
     job_id: str,
     _caller: ApiCaller = Depends(require_api_role('read')),
 ):
-    return main.explain_wait(job_id)
+    return job_service.explain_job(job_id)
 
 
 @router.get('/api/v1/jobs/{job_id}/stream', tags=['External API v1'])
@@ -2069,7 +2070,7 @@ def api_v1_cancel_job(
     job_id: str,
     _caller: ApiCaller = Depends(require_api_role('infer')),
 ):
-    return main.cancel(job_id)
+    return job_service.cancel_job(job_id)
 
 
 @router.post('/api/v1/jobs/{job_id}/retry', status_code=201, tags=['External API v1'])
@@ -2077,7 +2078,7 @@ def api_v1_retry_job(
     job_id: str,
     _caller: ApiCaller = Depends(require_api_role('infer')),
 ):
-    return main.retry(job_id)
+    return job_service.retry_job(job_id)
 
 
 @router.get('/api/v1/artifacts/{artifact_id}', tags=['External API v1'])
@@ -2085,7 +2086,7 @@ def api_v1_get_artifact(
     artifact_id: str,
     _caller: ApiCaller = Depends(require_api_role('read')),
 ):
-    return main.get_artifact(artifact_id)
+    return job_service.artifact_response(artifact_id)
 
 
 @router.post('/api/v1/nodes/{node_id}/model-actions', status_code=201, tags=['External API v1'])
@@ -2099,7 +2100,7 @@ def api_v1_model_action(
     # verified auth_version to the shared service instead of minting an unlock token.
     verified_version: int | None = None
     if body.host_password:
-        with main.Session() as db:
+        with database.Session() as db:
             node = db.get(Node, node_id)
             if not node:
                 raise ApiError(404, 'node_not_found', 'Node not found')
@@ -2119,5 +2120,5 @@ def api_v1_model_action(
     action_data = body.model_dump(exclude={'host_password'})
     if caller.authenticated and caller.source_tag:
         action_data['source'] = caller.source_tag
-    with main.Session.begin() as db:
+    with database.Session.begin() as db:
         return create_model_action_job(db, node_id, ModelAction(**action_data), host_unlocked=host_unlocked)

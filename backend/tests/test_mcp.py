@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 
+from app import db as app_db
 from app import host_auth, main, mcp_server
 from app.db import Base, engine
 
@@ -21,8 +22,8 @@ def env(monkeypatch):
         conn.execute(text(f'CREATE SCHEMA {schema}'))
     test_engine = create_engine(engine.url, connect_args={'options': f'-csearch_path={schema}'})
     Base.metadata.create_all(test_engine)
-    monkeypatch.setattr(main, 'Session', sessionmaker(test_engine, expire_on_commit=False))
-    monkeypatch.setattr(main, 'engine', test_engine)
+    monkeypatch.setattr(app_db, 'Session', sessionmaker(test_engine, expire_on_commit=False))
+    monkeypatch.setattr(app_db, 'engine', test_engine)
     monkeypatch.setenv('ENABLE_REMOTE_WORKERS', 'false')
     monkeypatch.setenv('AGENT_TOKEN', 'mcp-test-agent-token')
     monkeypatch.setenv('INTERNAL_API_TOKEN', 'mcp-test-internal-token')

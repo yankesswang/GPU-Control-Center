@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 
+from app import db as app_db
 from app import host_auth, main
 from app.db import Base, engine
 from app.models import Job, now
@@ -22,8 +23,8 @@ def client(monkeypatch):
         conn.execute(text(f'CREATE SCHEMA {schema}'))
     test_engine = create_engine(engine.url, connect_args={'options': f'-csearch_path={schema}'})
     Base.metadata.create_all(test_engine)
-    monkeypatch.setattr(main, 'Session', sessionmaker(test_engine, expire_on_commit=False))
-    monkeypatch.setattr(main, 'engine', test_engine)
+    monkeypatch.setattr(app_db, 'Session', sessionmaker(test_engine, expire_on_commit=False))
+    monkeypatch.setattr(app_db, 'engine', test_engine)
     monkeypatch.setenv('ENABLE_REMOTE_WORKERS', 'false')
     monkeypatch.setenv('AGENT_TOKEN', 'scheduler-test-token')
     monkeypatch.setenv('ENABLE_DEMO', 'true')
@@ -130,7 +131,7 @@ def claim_job(client, node_id: str):
 
 
 def complete_job(client, job, duration_s: float = 60.0):
-    with main.Session.begin() as db:
+    with app_db.Session.begin() as db:
         row = db.get(Job, job['id'])
         row.started_at = now() - timedelta(seconds=duration_s)
     res = client.post(
@@ -182,7 +183,7 @@ def test_sla_class_and_deadline_urgency_ordering(client):
 
     # Give batch_job a tight imminent deadline that elevates it above standard when deadline weight is active
     deadline_job = submit_llm(client, name='urgent-deadline', source='svc-d', priority=2, sla_class='standard', deadline_seconds=15)
-    with main.Session.begin() as db:
+    with app_db.Session.begin() as db:
         db.get(Job, deadline_job['id']).created_at = now() - timedelta(seconds=14)
     picked2 = claim_job(client, 'gpu-1')
     assert picked2['id'] == deadline_job['id']
@@ -237,7 +238,7 @@ def test_smart_routing_yields_to_warm_healthy_host_and_falls_back_after_window(c
     # Verify anti-deadlock: if another job waits past route_reservation_s, host-hot CAN claim it.
     complete_job(client, leased, duration_s=1.0)
     old_job = submit_llm(client, name='aged-job', source='chat-api', model='ollama:qwen2.5:7b')
-    with main.Session.begin() as db:
+    with app_db.Session.begin() as db:
         db.get(Job, old_job['id']).created_at = now() - timedelta(seconds=20)
     leased_hot = claim_job(client, 'host-hot')
     assert leased_hot is not None
@@ -349,7 +350,7 @@ def test_admission_quota_and_policy_source_weights(client):
 
 def update_host_metrics(node_id, patch):
     from app.models import Node
-    with main.Session.begin() as db:
+    with app_db.Session.begin() as db:
         node = db.get(Node, node_id)
         node.metrics = {**node.metrics, **patch}
 
@@ -457,14 +458,14 @@ def test_resource_policy_validation(client, field, value):
 def recovery_host(client, *, model='lmstudio:idle-cache', patch=None):
     from app.models import Node
     register_gpu_host(client, 'recover-host')
-    with main.Session.begin() as db:
+    with app_db.Session.begin() as db:
         node = db.get(Node, 'recover-host')
         node.capabilities = node.capabilities + ['resource.recovery', 'comfyui.model_control']
         node.metrics = {**node.metrics, 'ram_percent': 96,
             'resource_recovery': {'supported': True, 'managed_models': [model], 'comfyui_cache': False},
             **(patch or {})}
     waiting = submit_llm(client, source='recovery-test')
-    with main.Session.begin() as db:
+    with app_db.Session.begin() as db:
         db.get(Job, waiting['id']).created_at = now() - timedelta(seconds=45)
     return waiting
 
@@ -496,7 +497,7 @@ def test_recovery_does_not_touch_busy_or_unsupported_runtime(client, patch):
 
 def test_recovery_does_not_override_manually_pinned_models(client):
     recovery_host(client)
-    with main.Session.begin() as db:
+    with app_db.Session.begin() as db:
         db.add(Job(name='Manual residency', model='lmstudio:idle-cache', source='model-control',
             status='completed', node_id='recover-host', priority=10,
             finished_at=now() - timedelta(minutes=10), parameters={'model_action': 'load'}))
@@ -506,17 +507,17 @@ def test_recovery_does_not_override_manually_pinned_models(client):
 def test_recovery_skips_password_protected_hosts(client):
     from app.models import Node
     recovery_host(client)
-    with main.Session.begin() as db:
+    with app_db.Session.begin() as db:
         db.get(Node, 'recover-host').auth_password_hash = 'protected'
     assert claim_job(client, 'recover-host') is None
 
 
 def test_recovery_obeys_policy_and_quiet_interval(client):
     waiting = recovery_host(client)
-    with main.Session.begin() as db:
+    with app_db.Session.begin() as db:
         db.get(Job, waiting['id']).created_at = now()
     assert claim_job(client, 'recover-host') is None
-    with main.Session.begin() as db:
+    with app_db.Session.begin() as db:
         db.get(Job, waiting['id']).created_at = now() - timedelta(seconds=45)
     assert client.put('/api/scheduler/policy', json={'auto_resource_recovery': False}).status_code == 200
     assert claim_job(client, 'recover-host') is None
@@ -530,12 +531,12 @@ def test_recovery_has_cooldown_and_bounded_attempts(client):
         assert leased['parameters']['recovery_for_job_id'] == waiting['id']
         complete_job(client, leased, duration_s=1)
         assert claim_job(client, 'recover-host') is None
-        with main.Session.begin() as db:
+        with app_db.Session.begin() as db:
             node = db.get(Node, 'recover-host')
             node.last_seen = now()
             node.metrics = {**node.metrics, 'resource_metrics_sampled_at': now().isoformat()}
         assert claim_job(client, 'recover-host') is None  # cooldown, even with fresh telemetry
-        with main.Session.begin() as db:
+        with app_db.Session.begin() as db:
             db.get(Job, leased['id']).finished_at = now() - timedelta(seconds=90)
     assert claim_job(client, 'recover-host') is None  # at most 3 attempts per waiting request
 
@@ -570,7 +571,7 @@ def test_delayed_pre_recovery_measurement_cannot_resume_inference(client):
     waiting = recovery_host(client)
     leased = claim_job(client, 'recover-host')
     complete_job(client, leased, duration_s=1)
-    with main.Session.begin() as db:
+    with app_db.Session.begin() as db:
         node = db.get(Node, 'recover-host')
         node.last_seen = now()  # delivery time is new, but the measurement is old
         node.metrics = {**node.metrics, 'ram_percent': 30, 'ram_available_gb': 32}
@@ -611,7 +612,7 @@ def test_compute_power_hardware_and_observed_tps_routing(client):
     # Test empirical tokens/s learning on remote nodes without GPU telemetry.
     register_gpu_host(client, 'remote-slow', gpus_override=[])
     register_gpu_host(client, 'remote-fast', gpus_override=[])
-    with main.Session.begin() as db:
+    with app_db.Session.begin() as db:
         for i in range(3):
             db.add(Job(
                 name=f'hist-fast-{i}',
@@ -818,7 +819,7 @@ def test_circuit_breaker_opens_on_consecutive_failures_then_half_open_recovers(c
     register_gpu_host(client, 'node-healthy', warm_models=[])
 
     # 3 consecutive failures on node-flaky open its circuit breaker (default threshold=3, cooldown=60s).
-    with main.Session.begin() as db:
+    with app_db.Session.begin() as db:
         for i in range(3):
             db.add(Job(
                 name=f'fail-{i}',
@@ -853,7 +854,7 @@ def test_circuit_breaker_opens_on_consecutive_failures_then_half_open_recovers(c
     complete_job(client, picked_ctl, duration_s=1.0)
 
     # After cooldown expires, node-flaky transitions to half_open and can recover on a successful probe.
-    with main.Session.begin() as db:
+    with app_db.Session.begin() as db:
         for row in db.query(Job).filter(Job.node_id == 'node-flaky', Job.status == 'failed').all():
             row.finished_at = now() - timedelta(seconds=75)
     assert client.patch('/api/nodes/node-healthy/maintenance', json={'enabled': True}).status_code == 200
@@ -876,7 +877,7 @@ def test_circuit_breaker_opens_on_consecutive_failures_then_half_open_recovers(c
 
 def test_model_specific_circuit_breaker_isolates_only_broken_model(client):
     register_gpu_host(client, 'host-1', models=['ollama:good-model', 'ollama:broken-model'])
-    with main.Session.begin() as db:
+    with app_db.Session.begin() as db:
         for i in range(3):
             db.add(Job(
                 name=f'broken-{i}',
@@ -912,7 +913,7 @@ def test_prefix_and_session_sticky_kv_cache_routing(client):
     register_gpu_host(client, 'gpu-b', warm_models=['ollama:qwen2.5:7b'], gpu_util=5.0)
 
     # 1. Explicit session_id sticky routing: seed Turn 1 completed on gpu-b.
-    with main.Session.begin() as db:
+    with app_db.Session.begin() as db:
         db.add(Job(
             name='turn-1',
             source='chat-api',
@@ -943,7 +944,7 @@ def test_prefix_and_session_sticky_kv_cache_routing(client):
     # 2. Automatic KV-cache prefix routing (no session_id): shared long system_prompt + prefix on gpu-a.
     shared_sys = 'You are an expert distributed systems engineer specializing in CUDA kernels and GPU scheduling.'
     shared_prefix = 'Analyze the following multi-node inference cluster trace and summarize bottlenecks step by step: ' + ('x' * 220)
-    with main.Session.begin() as db:
+    with app_db.Session.begin() as db:
         db.add(Job(
             name='rag-turn-1',
             source='chat-api',
@@ -983,7 +984,7 @@ def test_peak_ewma_ttft_latency_aware_routing(client):
     register_gpu_host(client, 'node-slow-ttft', gpus_override=[])
 
     # Same tok/s (60), but dramatically different TTFT (120ms vs 9000ms).
-    with main.Session.begin() as db:
+    with app_db.Session.begin() as db:
         for i in range(3):
             db.add(Job(
                 name=f'fast-ttft-{i}',

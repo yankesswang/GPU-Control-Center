@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 
+from app import db as app_db
 from app import main
 from app.db import Base, engine
 from app.energy import rate_at_timestamp, tiered_incremental_cost
@@ -22,8 +23,8 @@ def client(monkeypatch):
         conn.execute(text(f'CREATE SCHEMA {schema}'))
     test_engine = create_engine(engine.url, connect_args={'options': f'-csearch_path={schema}'})
     Base.metadata.create_all(test_engine)
-    monkeypatch.setattr(main, 'Session', sessionmaker(test_engine, expire_on_commit=False))
-    monkeypatch.setattr(main, 'engine', test_engine)
+    monkeypatch.setattr(app_db, 'Session', sessionmaker(test_engine, expire_on_commit=False))
+    monkeypatch.setattr(app_db, 'engine', test_engine)
     monkeypatch.setenv('ENABLE_REMOTE_WORKERS', 'false')
     monkeypatch.setenv('AGENT_TOKEN', 'integration-test-token')
     monkeypatch.setenv('ENABLE_DEMO', 'true')
@@ -149,7 +150,7 @@ def test_tariff_update_and_bill_ledger_reconciliation_and_csv(client):
 
     # Insert 1 hour of deterministic synthetic telemetry (400W GPU + 100W base = 500W * 1.1 PUE = 550W -> 0.55 kWh -> NT$ 2.20)
     base_ts = datetime(2026, 11, 20, 4, 0, tzinfo=timezone.utc)
-    with main.Session.begin() as db:
+    with app_db.Session.begin() as db:
         for i in range(12):
             db.add(PowerSample(
                 node_id='trx50',
@@ -299,7 +300,7 @@ def test_tiered_progressive_pricing_and_baseline_and_bimonthly(client):
 
     # Insert 50 kWh of summer telemetry (2026-07-15): 50 hours of 1000W = 50 kWh
     base_ts = datetime(2026, 7, 15, 0, 0, tzinfo=timezone.utc)
-    with main.Session.begin() as db:
+    with app_db.Session.begin() as db:
         for i in range(50):
             db.add(PowerSample(
                 node_id='rig-1',
@@ -325,7 +326,7 @@ def test_tou_3tier_multi_window_and_seasonal_schedules(client):
     assert body['tariff_mode'] == 'tou_3tier'
     assert body['currency'] == 'TWD'
 
-    with main.Session.begin() as db:
+    with app_db.Session.begin() as db:
         tariff = db.get(TariffSetting, 'default')
         # Summer Wednesday 18:00 UTC+8 (10:00 UTC) -> peak (7.01)
         rate, tier, is_summer = rate_at_timestamp(datetime(2026, 7, 15, 10, 0, tzinfo=timezone.utc), tariff)
@@ -378,7 +379,7 @@ def test_fixed_charge_tax_custom_currency_presets_and_env_defaults(client, monke
     # Insert 24h of 1000W = 24 kWh -> base energy = 4.80, prorated fixed (24h/720h * 30) = 1.00,
     # subtotal = 5.80, tax 10% = 0.58, total = 6.38
     base_ts = datetime(2026, 11, 20, 0, 0, tzinfo=timezone.utc)
-    with main.Session.begin() as db:
+    with app_db.Session.begin() as db:
         for i in range(24):
             db.add(PowerSample(
                 node_id='uk-rig',
@@ -401,7 +402,7 @@ def test_fixed_charge_tax_custom_currency_presets_and_env_defaults(client, monke
     assert summary['forecast']['projected_30d_cost'] == pytest.approx(191.40, abs=0.1)
 
     # Test .env default seeding when tariff row does not yet exist
-    with main.Session.begin() as db:
+    with app_db.Session.begin() as db:
         db.execute(text("DELETE FROM tariff_settings WHERE id = 'default'"))
     monkeypatch.setenv('TARIFF_PRESET', 'eu_flat')
     monkeypatch.setenv('TARIFF_CURRENCY', 'CHF')

@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 
+from app import db as app_db
 from app import host_auth, main
 from app.db import Base, engine
 from app.models import Job, now
@@ -21,8 +22,8 @@ def client(monkeypatch):
         conn.execute(text(f'CREATE SCHEMA {schema}'))
     test_engine = create_engine(engine.url, connect_args={'options': f'-csearch_path={schema}'})
     Base.metadata.create_all(test_engine)
-    monkeypatch.setattr(main, 'Session', sessionmaker(test_engine, expire_on_commit=False))
-    monkeypatch.setattr(main, 'engine', test_engine)
+    monkeypatch.setattr(app_db, 'Session', sessionmaker(test_engine, expire_on_commit=False))
+    monkeypatch.setattr(app_db, 'engine', test_engine)
     monkeypatch.setenv('ENABLE_REMOTE_WORKERS', 'false')
     monkeypatch.setenv('AGENT_TOKEN', 'integration-test-token')
     monkeypatch.setenv('ENABLE_DEMO', 'true')
@@ -149,7 +150,7 @@ def test_stale_attempt_and_lease_timeout_do_not_redispatch(client):
     new_job(client)
     job = claim(client)
     assert report(client, job, attempt_id='stale').status_code == 409
-    with main.Session.begin() as db:
+    with app_db.Session.begin() as db:
         db.get(Job, job['id']).lease_until = now() - timedelta(seconds=60)
     main.reconcile()
     assert client.get(f"/api/jobs/{job['id']}").json()['status'] == 'unknown'
@@ -189,7 +190,7 @@ def test_cancellation_intent_survives_lease_loss(client):
     new_job(client)
     job = claim(client)
     client.post(f"/api/jobs/{job['id']}/cancel")
-    with main.Session.begin() as db:
+    with app_db.Session.begin() as db:
         db.get(Job, job['id']).lease_until = now() - timedelta(seconds=60)
     main.reconcile()
     assert client.get(f"/api/jobs/{job['id']}").json()['status'] == 'unknown'
@@ -225,7 +226,7 @@ def test_explanation_without_workers_and_unknown_execution(client):
     assert client.get(f"/api/jobs/{job['id']}/explain").json()['reason'] == 'no_compatible_node'
     register(client)
     claim(client)
-    with main.Session.begin() as db:
+    with app_db.Session.begin() as db:
         db.get(Job, job['id']).lease_until = now() - timedelta(seconds=60)
     main.reconcile()
     assert client.get(f"/api/jobs/{job['id']}/explain").json()['reason'] == 'execution_unconfirmed'
@@ -605,7 +606,7 @@ def test_add_remote_connection_persists_and_uses_central_slot(client, remote_tra
     assert saved['status'] == 'offline'  # No invented successful heartbeat.
     assert client.post('/api/connections', json={'name': 'emily-pc', 'url': 'other-host'}).status_code == 409
     assert client.post('/api/connections', json={'name': 'another-name', 'url': 'http://10.8.22.92:1234'}).status_code == 409
-    with main.Session() as db:
+    with app_db.Session() as db:
         env = worker_environment(db.get(Node, 'emily-pc'))
     assert env['LMSTUDIO_URL'] == 'http://10.8.22.92:1234'
     assert 'LMSTUDIO_API_TOKEN' not in env

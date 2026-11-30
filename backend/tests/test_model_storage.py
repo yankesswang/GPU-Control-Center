@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+from app import db as app_db
+from app import ssh_telemetry as app_ssh
 from app import model_storage, main
 from test_control import client, AUTH, claim, report
 
@@ -110,7 +112,7 @@ def test_storage_rejects_locked_host_and_stale_remote_attempt(client):
     entry = dict(id='c'*64, name='test.gguf', provider='lmstudio', kind='file', size_bytes=10)
     register_storage(client, entry)
     from app.models import Node
-    with main.Session.begin() as db:
+    with app_db.Session.begin() as db:
         db.get(Node, 'storage-host').auth_password_hash = 'protected'
     response = client.post('/api/nodes/storage-host/storage/deletions', json={'entry_id': entry['id']})
     assert response.status_code == 403
@@ -154,16 +156,16 @@ def test_remote_delete_requires_live_attempt_and_reuses_saved_receipt(client, mo
     entry = dict(id='e'*64, name='remote.gguf', provider='lmstudio', kind='file', size_bytes=10)
     register_storage(client, entry)
     from app.models import Node
-    with main.Session.begin() as db:
+    with app_db.Session.begin() as db:
         db.get(Node, 'storage-host').connection_host = 'remote.test'
-    monkeypatch.setattr(main.ssh_telemetry, 'overlay', lambda node_id, metrics, **kwargs: metrics)
+    monkeypatch.setattr(app_ssh.ssh_telemetry, 'overlay', lambda node_id, metrics, **kwargs: metrics)
     calls = []
     def remote_storage(node_id, delete_id=None):
         if delete_id:
             calls.append(delete_id)
             return {'deleted': 'remote.gguf', 'size_bytes': 10}
         return {'entries': [entry], 'warnings': []}
-    monkeypatch.setattr(main.ssh_telemetry, 'model_storage', remote_storage)
+    monkeypatch.setattr(app_ssh.ssh_telemetry, 'model_storage', remote_storage)
     created = client.post('/api/nodes/storage-host/storage/deletions', json={'entry_id': entry['id']})
     assert created.status_code == 201, created.text
     job = claim(client, 'storage-host')

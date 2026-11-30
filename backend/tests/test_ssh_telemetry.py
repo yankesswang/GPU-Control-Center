@@ -12,6 +12,8 @@ from types import SimpleNamespace
 import paramiko
 import pytest
 
+from app import db as app_db
+from app import ssh_telemetry as app_ssh
 from app import main, ssh_telemetry as ssh
 from app.models import Node
 from app.ssh_probe import LINUX_PROBE
@@ -67,7 +69,7 @@ def ssh_client(monkeypatch):
 
     monkeypatch.setattr(ssh.paramiko, 'SSHClient', FakeSSH)
     manager = ssh.SSHTelemetry()
-    monkeypatch.setattr(main, 'ssh_telemetry', manager)
+    monkeypatch.setattr(app_ssh, 'ssh_telemetry', manager)
     yield manager, state, fingerprint
     manager.close()
 
@@ -80,7 +82,7 @@ def test_overview_unlocks_and_connects_in_one_request(client, remote_transport, 
     client.post('/api/connections', json={'name': 'remote', 'url': 'host', 'password': 'host-pass'})
     path = '/api/nodes/remote/ssh-telemetry/connect'
     calls = []
-    monkeypatch.setattr(main.ssh_telemetry, 'connect',
+    monkeypatch.setattr(app_ssh.ssh_telemetry, 'connect',
                         lambda node_id, host, login, *, trusted_keys: calls.append((host, trusted_keys)))
     payload = {'username': 'emily', 'password': 'test-only-password'}
     assert client.post(path, json=payload).status_code == 403
@@ -304,13 +306,13 @@ def test_connect_heartbeat_disconnect_keeps_one_host_and_runtime(client, remote_
     assert nodes[0]['metrics']['cpu_percent'] == 32
     assert nodes[0]['metrics']['lmstudio']['models'] == 1
     assert nodes[0]['ssh_telemetry']['connected']
-    with main.Session() as db:
+    with app_db.Session() as db:
         saved = db.get(Node, 'emily-pc')
         assert saved.metrics['gpus'][0]['memory_total_mb'] == 24576
         assert 'password' not in str(saved.metrics)
     assert client.delete(path).status_code == 200
     assert not client.get('/api/nodes').json()[0]['ssh_telemetry']['connected']
-    with main.Session() as db:
+    with app_db.Session() as db:
         assert db.get(Node, 'emily-pc').metrics['gpus'] == []
 
 
@@ -410,7 +412,7 @@ def test_install_key_bootstraps_with_password_then_verifies_key_login(client, re
 
     monkeypatch.setattr(ssh.paramiko, 'SSHClient', FakeKeySSH)
     manager = ssh.SSHTelemetry()
-    monkeypatch.setattr(main, 'ssh_telemetry', manager)
+    monkeypatch.setattr(app_ssh, 'ssh_telemetry', manager)
     try:
         assert client.post('/api/connections', json={'name': 'emily-pc', 'url': '10.8.22.92'}).status_code == 201
         res = client.post('/api/nodes/emily-pc/ssh-telemetry/connect', json={
@@ -434,7 +436,7 @@ def test_install_key_bootstraps_with_password_then_verifies_key_login(client, re
         assert events['clients'][0].closed is True
         assert pub_key.encode('ascii') in b''.join(events['installed_stdin'])
         assert manager.sessions['emily-pc'].expires == float('inf')
-        with main.Session() as db:
+        with app_db.Session() as db:
             saved = db.get(Node, 'emily-pc')
             assert saved.ssh_auto_connect is True
             assert saved.ssh_username == 'emily'
@@ -524,7 +526,7 @@ def test_real_ssh_publickey_auth_and_autoconnect_after_restart(client, remote_tr
     server_thread = threading.Thread(target=serve, daemon=True)
     server_thread.start()
     manager = ssh.SSHTelemetry()
-    monkeypatch.setattr(main, 'ssh_telemetry', manager)
+    monkeypatch.setattr(app_ssh, 'ssh_telemetry', manager)
     try:
         assert client.post('/api/connections', json={'name': 'emily-pc', 'url': '127.0.0.1'}).status_code == 201
         res = client.post('/api/nodes/emily-pc/ssh-telemetry/connect', json={

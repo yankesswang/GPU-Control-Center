@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 
+from app import db as app_db
 from app import host_auth, main, metrics, web_auth
 from app.db import Base, engine
 from app.models import Node, now
@@ -26,8 +27,8 @@ def client(monkeypatch):
         conn.execute(text(f'CREATE SCHEMA {schema}'))
     test_engine = create_engine(engine.url, connect_args={'options': f'-csearch_path={schema}'})
     Base.metadata.create_all(test_engine)
-    monkeypatch.setattr(main, 'Session', sessionmaker(test_engine, expire_on_commit=False))
-    monkeypatch.setattr(main, 'engine', test_engine)
+    monkeypatch.setattr(app_db, 'Session', sessionmaker(test_engine, expire_on_commit=False))
+    monkeypatch.setattr(app_db, 'engine', test_engine)
     monkeypatch.setenv('ENABLE_REMOTE_WORKERS', 'false')
     monkeypatch.setenv('AGENT_TOKEN', 'integration-test-token')
     monkeypatch.setenv('INTERNAL_API_TOKEN', 'integration-internal-token')
@@ -135,7 +136,7 @@ def test_metrics_endpoint_exposes_nodes_gpus_jobs_and_models(client):
         'metrics': {'simulated': False, 'gpus': [{'index': 0, 'name': 'Stale GPU', 'utilization': 99}]},
     })
     assert r4.status_code == 200
-    with main.Session.begin() as db:
+    with app_db.Session.begin() as db:
         off = db.get(Node, 'offline-node')
         off.last_seen = now() - timedelta(seconds=120)
 

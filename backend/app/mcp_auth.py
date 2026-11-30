@@ -2,6 +2,7 @@
 import hashlib
 import re
 import secrets
+from collections.abc import Sequence
 from typing import Literal
 
 TOKEN_PREFIX = 'gcc_mcp_'
@@ -339,7 +340,7 @@ API_ENDPOINT_CATALOG: list[dict[str, str]] = [
 ]
 
 
-def normalize_allowed_apis(raw: list[str] | None) -> list[str]:
+def normalize_allowed_apis(raw: Sequence[str] | None) -> list[str]:
     if raw is None or len(raw) == 0:
         return list(DEFAULT_ALLOWED_APIS)
     seen: set[str] = set()
@@ -361,7 +362,7 @@ def hash_token(raw_token: str) -> str:
     return hashlib.sha256(raw_token.encode('utf-8')).hexdigest()
 
 
-def generate_token(allowed_apis: list[str] | None = None) -> tuple[str, str, str]:
+def generate_token(allowed_apis: Sequence[str] | None = None) -> tuple[str, str, str]:
     """Return (raw_token, display_prefix, sha256_hex)."""
     normalized = normalize_allowed_apis(allowed_apis) if allowed_apis is not None else None
     prefix_tag = API_TOKEN_PREFIX if normalized == ['api'] else TOKEN_PREFIX
@@ -373,7 +374,7 @@ def generate_token(allowed_apis: list[str] | None = None) -> tuple[str, str, str
 def sanitize_source_tag(
     name: str,
     source_tag: str | None = None,
-    allowed_apis: list[str] | None = None,
+    allowed_apis: Sequence[str] | None = None,
 ) -> str:
     candidate = (source_tag or '').strip()
     if not candidate:

@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import URL, create_engine, text
 from sqlalchemy.orm import sessionmaker
 
+from app import db as app_db
 from app import connections, host_auth, main, openai_runtimes, web_auth
 from app.db import Base, engine as default_engine
 from app.openai_runtimes import generate_openai_compat, llamacpp_inventory, vllm_inventory
@@ -70,8 +71,8 @@ def pg_client(monkeypatch):
         conn.execute(text(f'CREATE SCHEMA {schema}'))
     test_engine = create_engine(base_engine.url, connect_args={'options': f'-csearch_path={schema}'})
     Base.metadata.create_all(test_engine)
-    monkeypatch.setattr(main, 'Session', sessionmaker(test_engine, expire_on_commit=False))
-    monkeypatch.setattr(main, 'engine', test_engine)
+    monkeypatch.setattr(app_db, 'Session', sessionmaker(test_engine, expire_on_commit=False))
+    monkeypatch.setattr(app_db, 'engine', test_engine)
     monkeypatch.setenv('ENABLE_REMOTE_WORKERS', 'false')
     monkeypatch.setenv('AGENT_TOKEN', 'openai-rt-test-token')
     monkeypatch.setenv('ENABLE_DEMO', 'true')

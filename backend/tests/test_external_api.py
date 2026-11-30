@@ -19,6 +19,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 
+from app import db as app_db
 from app import host_auth, main, runtimes, services, webhooks
 from app.db import Base, engine
 
@@ -50,8 +51,8 @@ def env(monkeypatch, tmp_path):
     test_engine = create_engine(engine.url, connect_args={'options': f'-csearch_path={schema}'})
     Base.metadata.create_all(test_engine)
 
-    monkeypatch.setattr(main, 'Session', sessionmaker(test_engine, expire_on_commit=False))
-    monkeypatch.setattr(main, 'engine', test_engine)
+    monkeypatch.setattr(app_db, 'Session', sessionmaker(test_engine, expire_on_commit=False))
+    monkeypatch.setattr(app_db, 'engine', test_engine)
     monkeypatch.setenv('GCC_ARTIFACTS_DIR', str(tmp_path))
     monkeypatch.setenv('ENABLE_REMOTE_WORKERS', 'false')
     monkeypatch.setenv('AGENT_TOKEN', AGENT_TOKEN)
@@ -835,7 +836,7 @@ def test_webhook_secret_redaction_and_delivery_hooks(env, monkeypatch):
     def fake_schedule(job_dict, webhook_url, webhook_secret=None):
         recorded_hooks.append((job_dict, webhook_url, webhook_secret))
 
-    monkeypatch.setattr(main, 'schedule_webhook_delivery', fake_schedule)
+    monkeypatch.setattr(webhooks, 'schedule_webhook_delivery', fake_schedule)
 
     # Submit job with webhook_url + webhook_secret
     sub = client.post('/api/v1/jobs', json={
