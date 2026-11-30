@@ -8,7 +8,7 @@ type Result = {ok:boolean;message:string;services?:Service[];checks?:{provider:s
 const labels:Record<string,string>={lmstudio:'LM Studio',ollama:'Ollama',comfyui:'ComfyUI',vllm:'vLLM',llamacpp:'llama.cpp'};
 
 export function AddHost({nodes,onClose,onAdded}:{nodes:Node[];onClose:()=>void;onAdded:()=>Promise<void>}) {
-  const { t, translateApiText } = useI18n();
+  const { t, translateApiText, apiErrorText } = useI18n();
   const ref=useRef<HTMLDialogElement>(null);
   const request=useRef(0);
   const [name,setName]=useState('');
@@ -37,7 +37,7 @@ export function AddHost({nodes,onClose,onAdded}:{nodes:Node[];onClose:()=>void;o
     try {
       const response=await api<Result>('/connections/test','POST',{url:address.trim()});
       if(request.current===id) setResult(response);
-    } catch(e) {if(request.current===id) setResult({ok:false,message:e instanceof Error ? translateApiText(e.message) : t('測試失敗', 'Connection test failed')});}
+    } catch(e) {if(request.current===id) setResult({ok:false,message:apiErrorText(e, t('測試失敗', 'Connection test failed'))});}
     finally {if(request.current===id) setTesting(false);}
   }
   async function save() {
@@ -49,7 +49,7 @@ export function AddHost({nodes,onClose,onAdded}:{nodes:Node[];onClose:()=>void;o
       await onAdded();
       onClose();
     }
-    catch(e) {setError(e instanceof Error ? translateApiText(e.message) : t('新增失敗', 'Failed to add host'));setSaving(false);}
+    catch(e) {setError(apiErrorText(e, t('新增失敗', 'Failed to add host')));setSaving(false);}
   }
   return <dialog ref={ref} className="gcc-dialog gcc-create-dialog gcc-add-host-dialog" aria-labelledby="add-host-title" onCancel={e=>{if(saving) e.preventDefault();else onClose();}}>
     <div className="gcc-dialog-head"><span><DesktopTower size={18}/>{t('連接運算設備', 'Connect Compute Host')}</span><button className="gcc-icon-button" aria-label={t('關閉新增主機', 'Close add host dialog')} onClick={onClose} disabled={saving}><X size={21}/></button></div>

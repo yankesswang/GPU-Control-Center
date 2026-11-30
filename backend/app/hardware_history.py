@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import csv
 import io
-import math
 import os
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -865,7 +864,6 @@ def compute_hardware_analytics(
         hc = _stats(ha['cpus'])
         hr = _stats(ha['rams'])
         ht = _stats(ha['cpu_temps'])
-        hd = _stats(ha['disks'])
         hl = _stats(ha['loads'])
         host_profiles.append({
             'node_id': nid,

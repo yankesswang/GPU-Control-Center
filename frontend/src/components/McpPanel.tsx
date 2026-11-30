@@ -75,7 +75,7 @@ function scopeBadges(allowed?: AllowedApi[]): AllowedApi[] {
 }
 
 export function McpPanel() {
-  const { isZh, t, formatTime, translateApiText } = useI18n();
+  const { isZh, t, formatTime, translateApiText, apiErrorText } = useI18n();
   const [info, setInfo] = useState<McpInfo | null>(null);
   const [tokens, setTokens] = useState<McpToken[]>([]);
   const [loading, setLoading] = useState(true);
@@ -113,7 +113,7 @@ export function McpPanel() {
         setApiBaseUrl(window.location.origin);
       }
     } catch (e) {
-      setError(e instanceof Error ? translateApiText(e.message) : t('無法載入 API 與 MCP 設定', 'Failed to load API & MCP settings'));
+      setError(apiErrorText(e, t('無法載入 API 與 MCP 設定', 'Failed to load API & MCP settings')));
     } finally {
       setLoading(false);
     }
@@ -358,7 +358,7 @@ export function McpPanel() {
       setConfirming(null);
       await load();
     } catch (e) {
-      setError(e instanceof Error ? translateApiText(e.message) : t('撤銷失敗', 'Failed to revoke token'));
+      setError(apiErrorText(e, t('撤銷失敗', 'Failed to revoke token')));
     } finally {
       setBusy(false);
     }
@@ -373,7 +373,7 @@ export function McpPanel() {
       setConfirming(null);
       await load();
     } catch (e) {
-      setError(e instanceof Error ? translateApiText(e.message) : t('刪除失敗', 'Failed to delete token'));
+      setError(apiErrorText(e, t('刪除失敗', 'Failed to delete token')));
     } finally {
       setBusy(false);
     }
@@ -780,7 +780,7 @@ function IssueTokenDialog({
   onClose: () => void;
   onCreated: (token: McpCreatedToken) => Promise<void>;
 }) {
-  const { t, translateApiText } = useI18n();
+  const { t, translateApiText, apiErrorText } = useI18n();
   const ref = useRef<HTMLDialogElement>(null);
   const [name, setName] = useState('');
   const [sourceTag, setSourceTag] = useState('');
@@ -812,7 +812,7 @@ function IssueTokenDialog({
       });
       await onCreated(created);
     } catch (err) {
-      setError(err instanceof Error ? translateApiText(err.message) : t('發行失敗', 'Failed to issue token'));
+      setError(apiErrorText(err, t('發行失敗', 'Failed to issue token')));
       setSubmitting(false);
     }
   }

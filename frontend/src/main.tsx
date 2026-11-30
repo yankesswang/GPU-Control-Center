@@ -60,7 +60,7 @@ function sortHosts(nodes: Node[], order: string[]): Node[] {
 }
 
 function App() {
-  const { locale, setLocale, t, formatTime, formatNowClock, blockerLabel, translateApiText } = useI18n();
+  const { locale, setLocale, t, formatTime, formatNowClock, blockerLabel, translateApiText, apiErrorText } = useI18n();
   const [webAuth, setWebAuth] = useState<WebAuthStatus | null>(null);
   const [signingOut, setSigningOut] = useState(false);
   const [page, setPage] = useState('overview');
@@ -176,7 +176,7 @@ function App() {
       setUpdated(formatNowClock());
     } catch(e) {
       if (e instanceof ApiError && e.webAuthRequired) return;
-      setError(e instanceof Error ? translateApiText(e.message) : t('無法連線到中央服務', 'Unable to connect to the central API'));
+      setError(apiErrorText(e, t('無法連線到中央服務', 'Unable to connect to the central API')));
     }
     finally {refreshing.current = false;}
   },[formatNowClock, t, translateApiText]);
@@ -196,7 +196,7 @@ function App() {
         if(current) {setDetail(result);setExplanation(why);}
       } catch(e) {
         if (e instanceof ApiError && e.webAuthRequired) return;
-        if(current) setActionError(e instanceof Error ? translateApiText(e.message) : t('讀取失敗', 'Failed to load job details'));
+        if(current) setActionError(apiErrorText(e, t('讀取失敗', 'Failed to load job details')));
       }
     };
     void load();const id=setInterval(() => void load(),2000);
@@ -210,7 +210,7 @@ function App() {
       else if(selected && path.startsWith(`/jobs/${selected}/`)) setDetail(await api<Job>(`/jobs/${selected}`));
     } catch(e) {
       if (e instanceof ApiError && e.webAuthRequired) return;
-      setActionError(e instanceof Error ? translateApiText(e.message) : t('操作失敗', 'Action failed'));
+      setActionError(apiErrorText(e, t('操作失敗', 'Action failed')));
     }
     finally {setBusy(false);}
   }
@@ -287,7 +287,7 @@ function App() {
           setUnlockTarget({node, pendingAction: {label, run: runAction}});
           return;
         }
-        setActionError(e instanceof Error ? translateApiText(e.message) : t('操作失敗', 'Action failed'));
+        setActionError(apiErrorText(e, t('操作失敗', 'Action failed')));
       } finally {
         setBusy(false);
       }
@@ -312,7 +312,7 @@ function App() {
           setUnlockTarget({node, pendingAction: {label, run}});
           return;
         }
-        setActionError(e instanceof Error ? translateApiText(e.message) : t('操作失敗', 'Action failed'));
+        setActionError(apiErrorText(e, t('操作失敗', 'Action failed')));
       } finally {
         setBusy(false);
       }
@@ -646,7 +646,7 @@ function CopyButton({text,label}:{text:string;label?:string}) {
 }
 
 function JobDetails({detail,explanation,busy,error,onAction}:{detail:Job;explanation:Explanation|null;busy:boolean;error:string;onAction:(path:string)=>void}) {
-  const { t, formatTime, blockerLabel, translateApiText } = useI18n();
+  const { t, formatTime, blockerLabel, translateApiText, apiErrorText } = useI18n();
   const control=!!detail.parameters.model_action;
   const isImageJob = !control && (
     detail.model.startsWith('comfyui:')

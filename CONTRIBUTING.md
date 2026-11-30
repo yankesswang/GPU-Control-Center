@@ -51,7 +51,11 @@ If running locally outside Docker (matching CI):
 cd backend
 alembic upgrade head
 pytest -q
+ruff check .   # lint: syntax, pyflakes, bugbear (config: backend/ruff.toml)
+mypy           # gradually typed modules listed in backend/mypy.ini
 ```
+
+New backend modules should be added to `files` in `backend/mypy.ini` once they type-check.
 
 ### 3. Run the Live MCP Protocol Smoke Test
 
@@ -69,8 +73,18 @@ make test-mcp
 ```bash
 cd frontend
 npm ci
-npm run build
+npm test        # node:test unit tests in frontend/tests (Node 22+)
+npm run build   # tsc type-check + production bundle
 ```
+
+### API Error Contract
+
+Every error response is `{"detail": "<English message>", "code": "<snake_case_code>"}`.
+Raise `ApiError(status, code, message)` from `backend/app/errors.py` for errors a user or client can act on;
+plain `HTTPException` still works and gets a status-derived code (`not_found`, `conflict`, ...).
+Request validation errors keep pydantic's error list in `detail` with `code: "validation_error"`.
+Write messages in English and add the Traditional Chinese text for new codes to
+`API_ERROR_ZH` in `frontend/src/apiErrorText.ts`; the console translates by `code`.
 
 ### 5. Create a Database Migration
 

@@ -9,8 +9,9 @@ import secrets
 import threading
 import time
 
-from fastapi import HTTPException, Request, Response
+from fastapi import Request, Response
 
+from .errors import ApiError
 from .net_trust import client_ip, is_secure_request
 
 COOKIE_NAME = 'gcc_host_auth'
@@ -215,7 +216,7 @@ def check_rate_limit(request: Request, node_id: str) -> None:
         else:
             _failed_attempts.pop(key, None)
         if len(recent) >= RATE_LIMIT_MAX_FAILURES:
-            raise HTTPException(429, '密碼嘗試次數過多，請稍後再試。')
+            raise ApiError(429, 'host_password_rate_limited', 'Too many failed password attempts. Try again shortly.')
 
 
 def record_auth_failure(request: Request, node_id: str) -> None:

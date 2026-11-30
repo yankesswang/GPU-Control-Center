@@ -192,7 +192,7 @@ export function CreateJobDialog({
     comfyOpts?: ComfyLoadOptions | null,
   ) => void;
 }) {
-  const { t, translateApiText } = useI18n();
+  const { t, translateApiText, apiErrorText } = useI18n();
   const { isAnyFavorite } = useFavoriteModels();
   const { getUsageCount } = useModelMemory();
 
@@ -574,7 +574,7 @@ export function CreateJobDialog({
       if (!demo && !isComfyWorkflow) recordModelUsage(preferredNodeId || null, model, job.id);
       await onCreated(job.id);
     } catch (err) {
-      setError(err instanceof Error ? translateApiText(err.message) : t('建立失敗，請稍後重試', 'Failed to create job, please try again'));
+      setError(apiErrorText(err, t('建立失敗，請稍後重試', 'Failed to create job, please try again')));
       setBusy(false);
     }
   }

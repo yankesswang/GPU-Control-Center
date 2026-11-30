@@ -270,7 +270,7 @@ def test_web_auth_lifecycle_exemptions_and_agent_bypass(client, monkeypatch):
     # Wrong credentials fail with 401
     bad_pw = client.post('/api/auth/login', json={'username': 'admin', 'password': 'wrong'})
     assert bad_pw.status_code == 401
-    assert bad_pw.json() == {'detail': 'Invalid username or password.'}
+    assert bad_pw.json() == {'detail': 'Invalid username or password.', 'code': 'invalid_credentials'}
 
     bad_user = client.post('/api/auth/login', json={'username': 'root', 'password': 'super-secret-pass'})
     assert bad_user.status_code == 401
@@ -344,7 +344,7 @@ def test_web_auth_rate_limiting(client, monkeypatch):
         headers={'X-Forwarded-For': '10.0.0.42'},
     )
     assert throttled.status_code == 429
-    assert throttled.json() == {'detail': 'Too many failed login attempts. Try again later.'}
+    assert throttled.json() == {'detail': 'Too many failed login attempts. Try again later.', 'code': 'login_rate_limited'}
 
     # A different client address forwarded by the trusted proxy is unaffected
     other_ip = via_nginx.post(
@@ -498,3 +498,43 @@ def test_maintenance_toggle_requires_host_unlock(client):
     ok = fresh.patch('/api/nodes/locked-box/maintenance', json={'enabled': True})
     assert ok.status_code == 200
     assert ok.json()['maintenance'] is True
+
+
+def test_error_responses_carry_stable_codes(client):
+    # Explicit codes from ApiError
+    missing = client.post('/api/nodes/ghost/model-actions', json={'model': 'ollama:x', 'action': 'load'})
+    assert missing.status_code == 404
+    assert missing.json() == {'detail': 'Node not found', 'code': 'node_not_found'}
+    # Plain HTTPException gets a status-derived code
+    no_job = client.get('/api/jobs/00000000-0000-0000-0000-000000000000')
+    assert no_job.status_code == 404 and no_job.json()['code'] == 'not_found'
+    # Request validation keeps pydantic's error list and adds a code
+    invalid = client.post('/api/nodes/ghost/model-actions', json={'model': 'ollama:x', 'action': 'explode'})
+    assert invalid.status_code == 422
+    assert invalid.json()['code'] == 'validation_error' and isinstance(invalid.json()['detail'], list)
+    # Host-lock errors keep the header the console relies on
+    client.put('/api/agent/nodes/locked-2', headers=AUTH, json={'name': 'L2', 'mode': 'host'})
+    client.patch('/api/nodes/locked-2/auth/password', json={'new_password': 'pw-1234'})
+    locked = TestClient(main.app).patch('/api/nodes/locked-2/maintenance', json={'enabled': True})
+    assert locked.json()['code'] == 'host_locked'
+    assert locked.headers['X-Host-Auth-Required'] == 'true'
+
+
+def test_external_model_action_inline_host_password(client):
+    """External API verifies the inline password itself; no unlock cookie is minted as a side effect."""
+    hb = {'name': 'Ext', 'mode': 'host', 'capabilities': ['ollama:llama3', 'ollama.model_control'],
+          'model_catalog': [{'id': 'ollama:llama3', 'name': 'llama3', 'runtime': 'ollama',
+                             'runtime_model': 'llama3', 'capability': 'ollama:llama3'}],
+          'metrics': {'ollama': {'status': 'online', 'loaded_models_status': 'online', 'loaded_models': []}}}
+    assert client.put('/api/agent/nodes/ext-host', headers=AUTH, json=hb).status_code == 200
+    assert client.patch('/api/nodes/ext-host/auth/password', json={'new_password': 'ext-pass'}).status_code == 200
+    api = TestClient(main.app)
+    body = {'model': 'ollama:llama3', 'action': 'load'}
+    locked = api.post('/api/v1/nodes/ext-host/model-actions', json=body)
+    assert locked.status_code == 403 and locked.json()['code'] == 'host_locked'
+    wrong = api.post('/api/v1/nodes/ext-host/model-actions', json={**body, 'host_password': 'nope'})
+    assert wrong.status_code == 401 and wrong.json()['code'] == 'host_password_invalid'
+    ok = api.post('/api/v1/nodes/ext-host/model-actions', json={**body, 'host_password': 'ext-pass'})
+    assert ok.status_code == 201, ok.text
+    assert ok.json()['parameters']['model_action'] == 'load'
+    assert 'gcc_host_auth' not in ok.headers.get('set-cookie', '')

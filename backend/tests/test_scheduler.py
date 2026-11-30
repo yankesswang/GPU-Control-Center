@@ -525,7 +525,7 @@ def test_recovery_obeys_policy_and_quiet_interval(client):
 def test_recovery_has_cooldown_and_bounded_attempts(client):
     from app.models import Node
     waiting = recovery_host(client)
-    for attempt in range(3):
+    for _attempt in range(3):
         leased = claim_job(client, 'recover-host')
         assert leased['parameters']['recovery_for_job_id'] == waiting['id']
         complete_job(client, leased, duration_s=1)

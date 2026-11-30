@@ -17,7 +17,7 @@ import re
 import time
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
@@ -25,12 +25,15 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
 from . import main, web_auth
+from .api_tokens import active_token_exists, find_api_token, record_token_use
+from .errors import ApiError
+from .job_records import encode, public_job_dict, record
+from .node_control import ModelAction, create_model_action_job
 from .artifacts import load_artifact_bytes
 from .host_auth import (
-    HEADER_NAME as HOST_AUTH_HEADER,
     check_rate_limit,
     clear_auth_failures,
-    issue_unlock,
+    get_node_unlock_expiry,
     record_auth_failure,
     verify_password,
 )
@@ -38,7 +41,6 @@ from .mcp_auth import (
     API_ENDPOINT_CATALOG,
     DEFAULT_ALLOWED_APIS,
     ROLE_LEVEL,
-    hash_token,
     role_allows,
 )
 from .models import Event, Job, JobArtifact, McpToken, Node, now
@@ -120,7 +122,7 @@ def _authenticate_request(authorization: str | None, x_api_key: str | None) -> A
 
     with main.Session.begin() as db:
         if raw:
-            tok = main.find_api_token(db, raw)
+            tok = find_api_token(db, raw)
             if not tok or tok.revoked_at is not None:
                 raise HTTPException(
                     401,
@@ -133,7 +135,7 @@ def _authenticate_request(authorization: str | None, x_api_key: str | None) -> A
                     403,
                     'This token is not authorized for External API access',
                 )
-            main.record_token_use(db, tok)
+            record_token_use(db, tok)
             return ApiCaller(
                 authenticated=True,
                 role=tok.role,
@@ -142,7 +144,7 @@ def _authenticate_request(authorization: str | None, x_api_key: str | None) -> A
                 token_id=tok.id,
             )
 
-        enforced = _auth_enforced_by_env() or main.active_token_exists(db)
+        enforced = _auth_enforced_by_env() or active_token_exists(db)
         if enforced:
             raise HTTPException(
                 401,
@@ -499,7 +501,7 @@ def _enqueue_external_job(
                     select(Job).where(Job.source == source, Job.idempotency_key == key)
                 )
                 if existing is not None:
-                    return main.public_job_dict(existing), True
+                    return public_job_dict(existing), True
 
             allowed, reason = check_admission(
                 db,
@@ -523,8 +525,8 @@ def _enqueue_external_job(
             db.add(job)
             db.flush()
             sla_note = f'（SLA={sla_class}）' if sla_class else ''
-            main.record(db, job, f'外部 API 任務已建立{sla_note}，交由動態排程引擎分配主機。')
-            return main.public_job_dict(job), False
+            record(db, job, f'外部 API 任務已建立{sla_note}，交由動態排程引擎分配主機。')
+            return public_job_dict(job), False
     except IntegrityError:
         if key:
             with main.Session() as db:
@@ -532,7 +534,7 @@ def _enqueue_external_job(
                     select(Job).where(Job.source == source, Job.idempotency_key == key)
                 )
                 if existing is not None:
-                    return main.public_job_dict(existing), True
+                    return public_job_dict(existing), True
         raise
 
 
@@ -541,7 +543,7 @@ def _read_job_snapshot(job_id: str) -> dict[str, Any] | None:
         job = db.get(Job, job_id)
         if not job:
             return None
-        return main.public_job_dict(job)
+        return public_job_dict(job)
 
 
 async def _wait_for_job_terminal(
@@ -953,23 +955,8 @@ class UnifiedJobSubmitRequest(BaseModel):
     input_images: dict[str, str] | None = None
 
 
-class ExternalModelAction(main.ModelAction):
+class ExternalModelAction(ModelAction):
     host_password: str | None = Field(default=None, max_length=128)
-
-
-class _HeaderOverlayRequest:
-    """Lightweight request proxy that overlays one header without mutating Starlette's scope."""
-
-    def __init__(self, inner: Request, extra_headers: dict[str, str]):
-        self._inner = inner
-        merged = dict(inner.headers)
-        for k, v in extra_headers.items():
-            merged[k] = v
-            merged[k.lower()] = v
-        self.headers = merged
-
-    def __getattr__(self, name: str):
-        return getattr(self._inner, name)
 
 
 def _build_image_parameters(
@@ -1962,7 +1949,7 @@ def api_v1_list_jobs(
         if effective_source:
             stmt = stmt.where(Job.source == effective_source)
         stmt = stmt.order_by(Job.created_at.desc()).limit(max(1, min(limit, 500)))
-        return [main.public_job_dict(j) for j in db.scalars(stmt)]
+        return [public_job_dict(j) for j in db.scalars(stmt)]
 
 
 @router.get('/api/v1/jobs/{job_id}', tags=['External API v1'])
@@ -1975,7 +1962,7 @@ def api_v1_get_job(
         if not job:
             raise HTTPException(404, 'Job not found')
         events = [
-            main.encode(e)
+            encode(e)
             for e in db.scalars(select(Event).where(Event.job_id == job_id).order_by(Event.id))
         ]
         artifacts = [
@@ -1996,7 +1983,7 @@ def api_v1_get_job(
                 select(JobArtifact).where(JobArtifact.job_id == job_id).order_by(JobArtifact.created_at)
             )
         ]
-        return {**main.public_job_dict(job), 'events': events, 'artifacts': artifacts}
+        return {**public_job_dict(job), 'events': events, 'artifacts': artifacts}
 
 
 @router.get('/api/v1/jobs/{job_id}/explain', tags=['External API v1'])
@@ -2056,26 +2043,31 @@ def api_v1_model_action(
     node_id: str,
     body: ExternalModelAction,
     request: Request,
-    response: Response,
     caller: ApiCaller = Depends(require_api_role('admin')),
 ):
-    effective_request: Any = request
+    # Verify an inline host password up front (rate limited, outside the row lock), then hand the
+    # verified auth_version to the shared service instead of minting an unlock token.
+    verified_version: int | None = None
     if body.host_password:
         with main.Session() as db:
             node = db.get(Node, node_id)
             if not node:
-                raise HTTPException(404, 'Node not found')
+                raise ApiError(404, 'node_not_found', 'Node not found')
             if node.auth_password_hash:
                 check_rate_limit(request, node_id)
                 if not verify_password(body.host_password, node.auth_password_hash):
                     record_auth_failure(request, node_id)
-                    raise HTTPException(401, '主機操作密碼錯誤。')
+                    raise ApiError(401, 'host_password_invalid', 'Incorrect host operation password.')
                 clear_auth_failures(request, node_id)
-                token, _, _ = issue_unlock(request, response, node.id, node.auth_version)
-                effective_request = _HeaderOverlayRequest(request, {HOST_AUTH_HEADER: token})
+                verified_version = node.auth_version
+
+    def host_unlocked(node: Node) -> bool:
+        if verified_version is not None and node.auth_version == verified_version:
+            return True
+        return get_node_unlock_expiry(request, node) is not None
 
     action_data = body.model_dump(exclude={'host_password'})
     if caller.authenticated and caller.source_tag:
         action_data['source'] = caller.source_tag
-    action_body = main.ModelAction(**action_data)
-    return main.model_action(node_id, action_body, effective_request)
+    with main.Session.begin() as db:
+        return create_model_action_job(db, node_id, ModelAction(**action_data), host_unlocked=host_unlocked)

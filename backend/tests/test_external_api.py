@@ -387,7 +387,7 @@ def test_openai_models_and_chat_completions_sync_vision(env):
 
         def worker():
             claimed = _claim_until_found(client, 'gpu-node-01')
-            claimed_holder['job'] = claimed
+            claimed_holder['job'] = claimed  # noqa: B023 - thread is joined within this iteration
             rep = client.post(
                 f"/api/agent/jobs/{claimed['id']}/report",
                 headers=AGENT_HEADERS,
@@ -397,7 +397,7 @@ def test_openai_models_and_chat_completions_sync_vision(env):
                     'progress': 100,
                     'status': 'completed',
                     'result': {
-                        'text': f'Vision reply for {requested_model}',
+                        'text': f'Vision reply for {requested_model}',  # noqa: B023
                         'thinking': 'Inspecting image',
                         'tokens_generated': 27,
                         'tokens_per_second': 62.5,

@@ -22,7 +22,7 @@ from sqlalchemy import desc, func, inspect, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from .energy import get_or_create_tariff, rate_at_timestamp
-from .models import Event, Job, Node, SchedulerDecision, SchedulerPolicy, TariffSetting, now
+from .models import Event, Job, Node, SchedulerDecision, SchedulerPolicy, now
 
 ACTIVE_STATUSES = ('running', 'cancelling', 'unknown')
 SLA_CLASSES = ('realtime', 'interactive', 'standard', 'batch', 'background')

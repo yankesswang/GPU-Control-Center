@@ -768,8 +768,6 @@ def summarize_process_entry(proc: dict[str, Any]) -> tuple[str, str]:
     except ValueError:
         tokens = cmdline.split() if cmdline else []
     script, model_hint, port_hint = _parse_safe_hints(tokens)
-    lower_cwd = cwd.lower()
-    lower_cmd = cmdline.lower()
 
     if _is_comfyui_process(proc):
         label = f'ComfyUI (:{port_hint})' if port_hint else 'ComfyUI'

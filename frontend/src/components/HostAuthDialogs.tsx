@@ -109,7 +109,7 @@ export function HostUnlockDialog({
   onClose: () => void;
   onUnlocked: (expiresAt: string | null) => Promise<void> | void;
 }) {
-  const { t, translateApiText } = useI18n();
+  const { t, translateApiText, apiErrorText } = useI18n();
   const ref = useRef<HTMLDialogElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const [password, setPassword] = useState('');
@@ -134,7 +134,7 @@ export function HostUnlockDialog({
       );
       await onUnlocked(result.browser_expires_at ?? result.expires_at);
     } catch (err) {
-      setError(err instanceof Error ? translateApiText(err.message) : t('密碼驗證失敗', 'Password verification failed'));
+      setError(apiErrorText(err, t('密碼驗證失敗', 'Password verification failed')));
       setSubmitting(false);
       setPassword('');
       setTimeout(() => inputRef.current?.focus(), 0);
@@ -250,7 +250,7 @@ export function HostPasswordSettingsDialog({
   onClose: () => void;
   onUpdated: () => Promise<void>;
 }) {
-  const { t, translateApiText } = useI18n();
+  const { t, translateApiText, apiErrorText } = useI18n();
   const ref = useRef<HTMLDialogElement>(null);
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
@@ -284,7 +284,7 @@ export function HostPasswordSettingsDialog({
       await onUpdated();
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? translateApiText(err.message) : t('密碼更新失敗', 'Failed to update password'));
+      setError(apiErrorText(err, t('密碼更新失敗', 'Failed to update password')));
       setSaving(false);
     }
   }
@@ -301,7 +301,7 @@ export function HostPasswordSettingsDialog({
       await onUpdated();
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? translateApiText(err.message) : t('移除密碼失敗', 'Failed to remove password'));
+      setError(apiErrorText(err, t('移除密碼失敗', 'Failed to remove password')));
       setSaving(false);
     }
   }

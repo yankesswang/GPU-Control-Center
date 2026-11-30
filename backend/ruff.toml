@@ -1,0 +1,18 @@
+# Backend lint: syntax errors, pyflakes (unused/undefined names) and bugbear.
+target-version = "py312"
+line-length = 160
+
+[lint]
+select = ["E9", "F", "B"]
+ignore = [
+    "B008",  # FastAPI dependency defaults (Depends/Header/Query) are calls by design
+]
+
+[lint.per-file-ignores]
+"tests/*" = ["F401", "F811"]  # pytest fixtures are shared by importing them
+# TODO: these files have in-flight changes on main; fix the findings and drop these entries after it lands.
+#   agent.py B023: pulse() closes over loop variables `job`/`pulse_stop` (late binding if a pulse
+#   thread outlives join(timeout=15)).
+"app/agent.py" = ["B023", "B904"]
+"app/runtimes.py" = ["B023"]
+"app/services.py" = ["B904"]

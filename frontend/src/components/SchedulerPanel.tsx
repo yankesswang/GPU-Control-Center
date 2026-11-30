@@ -187,7 +187,7 @@ export function SchedulerPanel({
   models: Model[];
   onOpenJob: (id: string) => void;
 }) {
-  const { isZh, t, formatTime, blockerLabel, translateApiText } = useI18n();
+  const { isZh, t, formatTime, blockerLabel, translateApiText, apiErrorText } = useI18n();
   const [state, setState] = useState<SchedulerState | null>(null);
   const [draft, setDraft] = useState<SchedulerPolicy | null>(null);
   const [dirty, setDirty] = useState(false);
@@ -235,7 +235,7 @@ export function SchedulerPanel({
       setDraft(prev => (prev && dirty ? prev : st.policy));
       setError('');
     } catch (e) {
-      setError(e instanceof Error ? translateApiText(e.message) : t('無法載入排程狀態', 'Failed to load scheduler state'));
+      setError(apiErrorText(e, t('無法載入排程狀態', 'Failed to load scheduler state')));
     }
   }, [actionFilter, dirty, t, translateApiText]);
 
@@ -295,7 +295,7 @@ export function SchedulerPanel({
       setSavedToast(t('排程策略已即時生效', 'Scheduler policy applied live'));
       await load();
     } catch (e) {
-      setError(e instanceof Error ? translateApiText(e.message) : t('儲存策略失敗', 'Failed to update policy'));
+      setError(apiErrorText(e, t('儲存策略失敗', 'Failed to update policy')));
     } finally {
       setSaving(false);
     }
@@ -341,7 +341,7 @@ export function SchedulerPanel({
       const res = await api<SchedulerSimulationResult>('/scheduler/simulate', 'POST', body);
       setSimResult(res);
     } catch (e) {
-      setError(e instanceof Error ? translateApiText(e.message) : t('模擬試算失敗', 'Simulation failed'));
+      setError(apiErrorText(e, t('模擬試算失敗', 'Simulation failed')));
     } finally {
       setSimBusy(false);
     }

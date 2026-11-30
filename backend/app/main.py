@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from pydantic import BaseModel, Field, model_validator
-from sqlalchemy import and_, or_, func, inspect, select, text, update
+from sqlalchemy import or_, func, select, text
 from sqlalchemy.dialects.postgresql import insert
 from .db import Session, engine
 from .models import (
@@ -24,7 +24,6 @@ from .models import (
     McpToken,
     Node,
     SchedulerDecision,
-    SchedulerPolicy,
     now,
 )
 from .artifacts import delete_artifact_file, load_artifact_bytes, store_artifact_file
@@ -60,7 +59,6 @@ from .mcp_auth import (
     AllowedApi,
     McpRole,
     generate_token,
-    hash_token,
     normalize_allowed_apis,
     sanitize_source_tag,
     serialize_token,
@@ -81,29 +79,14 @@ from .metrics import PROMETHEUS_CONTENT_TYPE, render_prometheus_metrics, verify_
 from .remote_connections import supervise_remote_connections
 from .ssh_telemetry import SSHLogin, SSHOverviewLogin, TelemetryError, public_key_info, ssh_telemetry
 from . import web_auth
+from .errors import ApiError, install_error_handlers
+from .job_records import ACTIVE, encode, public_job_dict, record
+from .api_tokens import active_token_exists, client_auth_required, find_api_token, record_token_use  # noqa: F401
+from .node_control import LmStudioLoadConfig, ModelAction, create_model_action_job  # noqa: F401 (re-exported)
 from sqlalchemy.exc import IntegrityError
 
-ACTIVE = ('running', 'cancelling', 'unknown')
 MODELS = [{'id': 'demo.progress', 'name': '排程驗證工作', 'runtime': 'demo',
            'description': '模擬步驟與進度，不執行 AI 推論。', 'capability': 'demo.progress'}]
-
-
-def record(db, job, message):
-    db.add(Event(job_id=job.id, message=message))
-
-
-def encode(obj):
-    return {c.key: getattr(obj, c.key) for c in inspect(obj).mapper.column_attrs}
-
-
-def public_job_dict(job) -> dict:
-    data = encode(job)
-    params = data.get('parameters')
-    if isinstance(params, dict) and 'webhook_secret' in params:
-        clean_params = dict(params)
-        clean_params.pop('webhook_secret', None)
-        data['parameters'] = clean_params
-    return data
 
 
 def node_dict(node, request: Request | None = None):
@@ -204,6 +187,7 @@ async def lifespan(app):
 
 app = FastAPI(title='GPU Control Center', version='0.1.0', lifespan=lifespan)
 app.add_middleware(web_auth.WebAuthMiddleware)
+install_error_handlers(app)
 
 
 def agent_auth(x_agent_token: str = Header(default='')):
@@ -217,18 +201,6 @@ def internal_auth(x_internal_token: str = Header(default='')):
     expected = os.getenv('INTERNAL_API_TOKEN', '').strip()
     if not expected or not hmac.compare_digest(expected.encode('utf-8'), x_internal_token.encode('utf-8')):
         raise HTTPException(401, 'Invalid internal token')
-
-
-class LmStudioLoadConfig(BaseModel):
-    context_length: int | None = Field(default=None, ge=256, le=262144)
-    gpu_offload_ratio: float | None = Field(default=None, ge=0.0, le=1.0)
-    eval_batch_size: int | None = Field(default=None, ge=16, le=8192)
-    flash_attention: bool | None = None
-    offload_kv_cache_to_gpu: bool | None = None
-    kv_cache_quantization: Literal['f16', 'q8_0', 'q4_0'] | None = None
-    keep_model_in_memory: bool | None = None
-    try_mmap: bool | None = None
-    seed: int | None = Field(default=None, ge=0, le=2147483647)
 
 
 class JobInput(BaseModel):
@@ -417,18 +389,6 @@ class ModelNoteUpdate(BaseModel):
 class HiddenModelsUpdate(BaseModel):
     hide: list[str] = Field(default_factory=list, max_length=200)
     unhide: list[str] = Field(default_factory=list, max_length=200)
-
-
-class ModelAction(BaseModel):
-    model: str = Field(min_length=1, max_length=100)
-    action: Literal['load', 'unload']
-    gpu_indices: list[int] | None = Field(default=None, max_length=32)
-    replace: bool = False
-    source: str | None = Field(default=None, max_length=60)
-    clip_type: str | None = Field(default=None, max_length=40)
-    clip_device: Literal['default', 'cpu'] | None = None
-    weight_dtype: Literal['default', 'fp8_e4m3fn', 'fp8_e4m3fn_fast', 'fp8_e5m2'] | None = None
-    load_config: LmStudioLoadConfig | None = None
 
 
 class HostUnlockInput(BaseModel):
@@ -648,7 +608,7 @@ def web_auth_login(body: WebAuthLoginInput, request: Request, response: Response
     web_auth.check_rate_limit(request)
     if not web_auth.verify_credentials(body.username, body.password):
         web_auth.record_auth_failure(request)
-        raise HTTPException(401, 'Invalid username or password.')
+        raise ApiError(401, 'invalid_credentials', 'Invalid username or password.')
     web_auth.clear_auth_failures(request)
     expected_username = web_auth.configured_username()
     web_auth.issue_session(request, response, expected_username)
@@ -709,7 +669,7 @@ async def add_connection(body: AddConnectionInput, request: Request):
             from urllib.parse import urlsplit
             host = urlsplit(body.url).hostname.lower()
             if db.get(Node, body.name) or db.scalar(select(Node.id).where(Node.connection_host == host)):
-                raise HTTPException(409, '此主機名稱或位址已加入。')
+                raise ApiError(409, 'host_already_registered', 'This host name or address is already registered.')
             password_hash = hash_password(body.password) if body.password else None
             default_rt = next(
                 (p for p in ('lmstudio', 'ollama', 'vllm', 'llamacpp') if p in services),
@@ -725,14 +685,14 @@ async def add_connection(body: AddConnectionInput, request: Request):
             db.flush()
             return node_dict(node, request)
     except IntegrityError:
-        raise HTTPException(409, '此主機名稱或位址已加入。')
+        raise ApiError(409, 'host_already_registered', 'This host name or address is already registered.') from None
 
 
 def verify_host_unlock_password(request: Request, node: Node, password: str) -> None:
     check_rate_limit(request, node.id)
     if not verify_password(password, node.auth_password_hash):
         record_auth_failure(request, node.id)
-        raise HTTPException(401, '主機操作密碼錯誤。')
+        raise ApiError(401, 'host_password_invalid', 'Incorrect host operation password.')
     clear_auth_failures(request, node.id)
 
 
@@ -878,12 +838,12 @@ def update_node_password(node_id: str, body: HostPasswordUpdate, request: Reques
         if not node:
             raise HTTPException(404, 'Node not found')
         if node.mode == 'demo':
-            raise HTTPException(422, '模擬主機不支援操作密碼設定。')
+            raise ApiError(422, 'host_password_unsupported', 'Simulated hosts do not support operation passwords.')
         if node.auth_password_hash:
             check_rate_limit(request, node_id)
             if not body.current_password or not verify_password(body.current_password, node.auth_password_hash):
                 record_auth_failure(request, node_id)
-                raise HTTPException(401, '目前密碼錯誤。')
+                raise ApiError(401, 'current_password_invalid', 'Current password is incorrect.')
             clear_auth_failures(request, node_id)
         node.auth_password_hash = hash_password(new_pw) if new_pw is not None else None
         node.auth_version = (node.auth_version or 0) + 1
@@ -909,7 +869,7 @@ def maintenance(node_id: str, body: Maintenance, request: Request):
         if not node:
             raise HTTPException(404, 'Node not found')
         if node.auth_password_hash and get_node_unlock_expiry(request, node) is None:
-            raise HTTPException(403, '請先解鎖主機，再切換接單狀態。', headers={'X-Host-Auth-Required': 'true'})
+            raise ApiError(403, 'host_locked', 'Unlock this host before pausing or resuming scheduling.', headers={'X-Host-Auth-Required': 'true'})
         changed = node.maintenance != body.enabled
         node.maintenance = body.enabled
         if changed:
@@ -1051,17 +1011,19 @@ def delete_stored_model(node_id: str, body: StorageDelete, request: Request):
         if not node:
             raise HTTPException(404, 'Node not found')
         if node.auth_password_hash and get_node_unlock_expiry(request, node) is None:
-            raise HTTPException(403, '請先解鎖主機，再刪除模型。', headers={'X-Host-Auth-Required': 'true'})
+            raise ApiError(403, 'host_locked', 'Unlock this host before deleting models.', headers={'X-Host-Auth-Required': 'true'})
         if node.mode != 'host' or node.maintenance or node.last_seen < now() - timedelta(seconds=20):
-            raise HTTPException(409, '主機目前無法操作。')
+            raise ApiError(409, 'host_unavailable', 'Host is offline or in maintenance.')
         pending = db.scalar(select(Job.id).where(
             or_(Job.node_id == node_id, Job.parameters['target_node_id'].as_string() == node_id),
             Job.status.in_(('queued', *ACTIVE))).limit(1))
         if pending:
-            raise HTTPException(409, '主機仍有排隊、執行中或待確認的工作，請等待完成。')
+            raise ApiError(409, 'host_busy', 'The host still has queued, running or unconfirmed jobs; wait for them to finish.')
         entry = next((e for e in storage_snapshot(node)['entries'] if e['id'] == body.entry_id), None)
         if not entry or not entry['deletable']:
-            raise HTTPException(409, entry.get('delete_reason') if entry else '模型已變更，請重新整理。')
+            if not entry:
+                raise ApiError(409, 'storage_entry_changed', 'The model file changed; refresh the inventory.')
+            raise ApiError(409, 'storage_entry_not_deletable', entry.get('delete_reason') or 'This model file cannot be deleted right now.')
         model = entry['id'] if entry['kind'] == 'ollama' else 'storage:' + entry['id']
         job = Job(name=('刪除磁碟模型 ' + entry['name'])[:120], source='storage-control', model=model,
             priority=10, parameters={'model_action': 'delete', 'storage_delete': entry,
@@ -1114,100 +1076,10 @@ def overview():
 @app.post('/api/nodes/{node_id}/model-actions', status_code=201)
 def model_action(node_id: str, body: ModelAction, request: Request):
     with Session.begin() as db:
-        node = db.get(Node, node_id, with_for_update=True)
-        if not node:
-            raise HTTPException(404, 'Node not found')
-        if node.auth_password_hash and get_node_unlock_expiry(request, node) is None:
-            raise HTTPException(
-                403,
-                '此主機已啟用操作密碼保護，請先驗證密碼以解鎖模型操作。',
-                headers={'X-Host-Auth-Required': 'true'},
-            )
-        provider = body.model.split(':', 1)[0]
-        if provider in ('vllm', 'llamacpp'):
-            raise HTTPException(
-                400,
-                'vLLM and llama-server manage model lifecycle at server startup; dynamic load/unload is not supported (vLLM 與 llama-server 於啟動時管理模型，不支援動態載入/卸載)。',
-            )
-        if provider not in ('ollama', 'lmstudio', 'comfyui'):
-            raise HTTPException(422, 'Unsupported runtime')
-        if node.mode != 'host' or provider + '.model_control' not in node.capabilities:
-            raise HTTPException(409, '請更新主機 Agent 以支援模型載入與卸載。')
-        if node.maintenance or node.last_seen < now() - timedelta(seconds=20):
-            raise HTTPException(409, '主機目前離線或停止接單，無法操作模型。')
-        if provider == 'comfyui':
-            if node.metrics.get('comfyui', {}).get('status') != 'online':
-                raise HTTPException(409, '尚未連線至 ComfyUI 服務，無法操作模型。')
-            installed = {m['id'] for m in node.model_catalog if m.get('runtime') == 'comfyui'}
-            if body.action == 'load' and body.model not in installed:
-                raise HTTPException(422, '請選擇此主機 ComfyUI 可載入的模型。')
-            if body.action == 'unload' and body.model != 'comfyui:*' and body.model not in installed:
-                raise HTTPException(422, '請選擇有效的 ComfyUI 模型或卸載全部快取。')
-        else:
-            if node.metrics.get(provider, {}).get('loaded_models_status') != 'online':
-                raise HTTPException(409, '尚未取得執行器狀態，請等待 Agent 更新。')
-            loaded = node.metrics.get(provider, {}).get('loaded_models') or []
-            installed = {m['id'] for m in node.model_catalog}
-            resident = {provider + ':' + m['name'] for m in loaded}
-            if body.model not in (installed if body.action == 'load' else installed | resident):
-                raise HTTPException(422, '請選擇此主機已安裝或已載入的模型。')
-        normalized_gpus = None
-        if body.gpu_indices is not None:
-            if body.action != 'load':
-                raise HTTPException(422, '只有載入模型時可以指定 GPU。')
-            if provider == 'ollama':
-                raise HTTPException(422, 'Ollama 目前的連線方式不支援逐模型指定 GPU。')
-            if provider == 'comfyui':
-                if node.metrics.get('comfyui', {}).get('gpu_placement_supported') is False:
-                    raise HTTPException(409, '此 ComfyUI 服務不支援指定目標 GPU。')
-                if len(body.gpu_indices) != 1:
-                    raise HTTPException(422, 'ComfyUI 單一模型僅支援指定一張 GPU。')
-            if provider == 'lmstudio' and node.metrics.get('lmstudio', {}).get('gpu_placement_supported') is False:
-                raise HTTPException(409, 'LM Studio SDK 尚未就緒，暫時無法指定 GPU 載入。')
-            if not body.gpu_indices or any(i < 0 for i in body.gpu_indices) or len(set(body.gpu_indices)) != len(body.gpu_indices):
-                raise HTTPException(422, '請選擇有效的 GPU 編號。')
-            host_gpus = {g.get('index') for g in node.metrics.get('gpus', []) if isinstance(g.get('index'), int)}
-            if not host_gpus or any(i not in host_gpus for i in body.gpu_indices):
-                raise HTTPException(422, '指定的 GPU 編號不在此主機的可用裝置清單中。')
-            normalized_gpus = sorted(body.gpu_indices)
-        if body.replace and (body.action != 'load' or provider not in ('lmstudio', 'comfyui')):
-            raise HTTPException(422, '只有 LM Studio 或 ComfyUI 載入模型時可以切換配置。')
-        cleaned_load_config = body.load_config.model_dump(exclude_none=True) if body.load_config else {}
-        if cleaned_load_config and (body.action != 'load' or provider != 'lmstudio'):
-            raise HTTPException(422, '只有 LM Studio 載入模型時可以設定載入參數。')
-        if (body.weight_dtype or body.clip_device) and (body.action != 'load' or provider != 'comfyui'):
-            raise HTTPException(422, '只有 ComfyUI 載入模型時可以設定 weight_dtype 或 clip_device。')
-        pending = db.scalars(select(Job).where(or_(Job.node_id == node_id, Job.parameters['target_node_id'].as_string() == node_id), Job.status.in_(('queued', *ACTIVE)))).all()
-        if any(j.status in ACTIVE or j.parameters.get('model_action') for j in pending):
-            raise HTTPException(409, '主機有執行中或待確認的工作，請等待完成後操作模型。')
-        raw_short = 'ComfyUI 快取' if body.model == 'comfyui:*' else body.model.split(':', 1)[1]
-        short_model = (node.model_aliases or {}).get(body.model) or raw_short
-        gpu_suffix = f"（{'、'.join(f'GPU {i:02d}' for i in normalized_gpus)}）" if normalized_gpus is not None else ('（自動分配）' if body.replace and provider == 'lmstudio' else '')
-        ctx_suffix = f" · ctx {cleaned_load_config['context_length']}" if cleaned_load_config.get('context_length') else ''
-        comfy_suffix = f" · {body.weight_dtype}" if (provider == 'comfyui' and body.weight_dtype and body.weight_dtype != 'default') else ''
-        job_title = f"{'切換 GPU 載入' if (body.replace and provider == 'lmstudio' and not cleaned_load_config) else ('套用參數載入' if (cleaned_load_config and body.replace) else ('載入' if body.action == 'load' else '卸載'))} {short_model}{gpu_suffix}{ctx_suffix}{comfy_suffix}"
-        params = {'model_action': body.action, 'target_node_id': node_id}
-        if normalized_gpus is not None:
-            params['gpu_indices'] = normalized_gpus
-        if body.replace:
-            params['replace'] = True
-        if cleaned_load_config:
-            params['load_config'] = cleaned_load_config
-        cleaned_clip_type = (body.clip_type or '').strip()
-        if cleaned_clip_type and provider == 'comfyui' and body.action == 'load':
-            params['clip_type'] = cleaned_clip_type
-        if body.clip_device and provider == 'comfyui' and body.action == 'load':
-            params['clip_device'] = body.clip_device
-        if body.weight_dtype and provider == 'comfyui' and body.action == 'load':
-            params['weight_dtype'] = body.weight_dtype
-        job_source = (body.source or '').strip() or 'model-control'
-        job = Job(name=job_title[:120],
-                  source=job_source, model=body.model, priority=10,
-                  parameters=params)
-        db.add(job)
-        db.flush()
-        record(db, job, f'已請求模型{body.action}{gpu_suffix}{ctx_suffix}{comfy_suffix}，等待指定主機 Agent。')
-        return public_job_dict(job)
+        return create_model_action_job(
+            db, node_id, body,
+            host_unlocked=lambda node: get_node_unlock_expiry(request, node) is not None,
+        )
 
 
 @app.get('/api/jobs')
@@ -1234,7 +1106,7 @@ def create_job(body: JobInput):
             if body.model not in catalog:
                 raise HTTPException(422, 'Unknown ComfyUI model; select one from /api/models')
             if catalog[body.model].get('model_type') not in ('checkpoint', 'diffusion', 'diffusion_gguf'):
-                raise HTTPException(422, '此 ComfyUI 模型僅提供預載，請選擇 Checkpoint / Diffusion / GGUF 模型或自訂 Workflow。')
+                raise ApiError(422, 'comfyui_preload_only', 'This ComfyUI model can only be preloaded; choose a Checkpoint / Diffusion / GGUF model or a custom workflow.')
         if is_workflow:
             if not isinstance(body.workflow, dict) or not body.workflow:
                 raise HTTPException(422, 'A non-empty ComfyUI workflow object is required')
@@ -1445,7 +1317,7 @@ def cancel(job_id: str):
             became_cancelled = True
         elif job.status in ('running', 'unknown'):
             if job.parameters.get('model_action'):
-                raise HTTPException(409, '模型操作已送出，必須等待執行器確認完成。')
+                raise ApiError(409, 'model_action_in_flight', 'The model operation was already sent; wait for the runtime to confirm it.')
             job.cancel_requested = True
             job.status = 'cancelling'
             record(db, job, '已請求取消，等待 Agent 確認停止。')
@@ -1477,7 +1349,7 @@ def retry(job_id: str):
         if old.status not in ('failed', 'cancelled'):
             raise HTTPException(409, 'Only confirmed failed or cancelled jobs may be retried')
         if old.parameters.get('model_action'):
-            raise HTTPException(409, '請從模型管理重新提交操作，以重新檢查主機狀態。')
+            raise ApiError(409, 'model_action_retry_unsupported', 'Resubmit model operations from model management so host state is re-checked.')
         job = Job(name=old.name, source=old.source, model=old.model, priority=old.priority, steps=old.steps, parameters=dict(old.parameters))
         db.add(job)
         db.flush()
@@ -1515,7 +1387,7 @@ def heartbeat(node_id: str, body: Heartbeat):
     with Session.begin() as db:
         existing = db.get(Node, node_id, with_for_update=True)
         if existing and bool(existing.connection_host) != bool(body.metrics.get('remote')):
-            raise HTTPException(409, '主機識別名稱已由另一種連線方式使用。')
+            raise ApiError(409, 'node_id_conflict', 'This host ID is already used by a different connection type.')
         ts = now()
         values = dict(id=node_id, **body.model_dump(), last_seen=ts, maintenance=False)
         if existing and existing.name_customized:
@@ -1817,28 +1689,6 @@ def delete_mcp_token(token_id: str):
             raise HTTPException(404, 'MCP token not found')
         db.delete(tok)
         return {'ok': True, 'id': token_id}
-
-
-def active_token_exists(db) -> bool:
-    return bool(db.scalar(select(McpToken.id).where(McpToken.revoked_at.is_(None)).limit(1)))
-
-
-def client_auth_required(db) -> bool:
-    """Token auth is mandatory once any token exists or the console itself is password protected."""
-    return web_auth.is_enabled() or active_token_exists(db)
-
-
-def find_api_token(db, raw: str) -> McpToken | None:
-    return db.scalar(select(McpToken).where(McpToken.token_hash == hash_token(raw)))
-
-
-def record_token_use(db, tok: McpToken) -> None:
-    # Atomic increment: no SELECT ... FOR UPDATE, so concurrent requests on one token do not queue on a row lock.
-    db.execute(
-        update(McpToken)
-        .where(McpToken.id == tok.id)
-        .values(request_count=func.coalesce(McpToken.request_count, 0) + 1, last_used_at=now())
-    )
 
 
 @app.post('/api/mcp/tokens/verify', dependencies=[Depends(internal_auth)])

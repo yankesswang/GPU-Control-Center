@@ -11,9 +11,10 @@ import secrets
 import threading
 import time
 
-from fastapi import HTTPException, Request, Response
+from fastapi import Request, Response
 from fastapi.responses import JSONResponse
 
+from .errors import ApiError
 from .host_auth import verify_password
 from .net_trust import client_ip, is_secure_request
 
@@ -228,7 +229,7 @@ def check_rate_limit(request: Request) -> None:
         else:
             _failed_attempts.pop(key, None)
         if len(recent) >= RATE_LIMIT_MAX_FAILURES:
-            raise HTTPException(429, 'Too many failed login attempts. Try again later.')
+            raise ApiError(429, 'login_rate_limited', 'Too many failed login attempts. Try again later.')
 
 
 def record_auth_failure(request: Request) -> None:
