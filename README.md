@@ -15,7 +15,7 @@
 
 **English** | [繁體中文](README.zh-TW.md)
 
-[Try in 30s (No GPU)](#try-in-30-seconds-no-gpu-required) · [30-Second Examples](#use-it-your-way) · [Benchmark](#reproducible-contention-benchmark) · [How It Compares](#how-it-compares) · [API Docs](docs/external-api.en.md) · [MCP Guide](docs/mcp.en.md)
+[Try in 30s (No GPU)](#try-in-30-seconds-no-gpu-required) · [30-Second Examples](#use-it-your-way) · [Scheduling Algorithm](#how-the-dynamic-scheduling-algorithm-works) · [Benchmark](#reproducible-contention-benchmark) · [How It Compares](#how-it-compares) · [API Docs](docs/external-api.en.md) · [MCP Guide](docs/mcp.en.md)
 
 </div>
 
@@ -68,7 +68,8 @@ Running **Ollama**, **LM Studio**, **ComfyUI**, **vLLM**, and **llama.cpp** on 1
 
 | Without GPU Control Center | With GPU Control Center |
 | :--- | :--- |
-| Batch image workflows stall interactive chats or cause OOM collisions | **PostgreSQL Fair-Share SLA queue** + opt-in **Cooperative VRAM Handoff** keeps interactive work responsive |
+| Local GPU hits 95% VRAM or gets tied up by ComfyUI → every new request stalls or OOMs | **Dynamic scoring algorithm automatically overflows jobs to idle remote GPUs**, or falls back to healthy runtimes/models |
+| Batch image workflows starve interactive chats and coding agents | **PostgreSQL Fair-Share SLA queue** + opt-in **Cooperative VRAM Handoff** keeps interactive work responsive |
 | Hardcoding `:11434`, `:1234`, `:8188`, `:8000`, `:8080` across multiple hosts | **One `/v1` OpenAI + `/v1/messages` Anthropic + `/mcp` gateway** with `model: "auto"`, tool calling, embeddings & KV-cache affinity |
 | Migrating weights or giving containers Docker-socket root access | **Keep your existing runtimes & model folders** — native agent (Linux / macOS / Windows) or agentless LAN/SSH discovery |
 | Guessing why a job is stuck or what your GPUs cost on your power bill | **Explainable routing** (`/explain`, Dry-Run), **TOU power-bill & Cloud API ROI analytics**, and ready-to-import **Grafana** dashboard |
@@ -140,6 +141,43 @@ img = client.images.generate(model="comfyui:auto", prompt="minimalist dark works
   - **Flexible tariff engine**: Flat, 6-tier Progressive Block, and 2/3-tier Time-of-Use (TOU) with regional presets (`TW / US / EU / UK / JP / CN`), standing charges, VAT, 7×24 heatmaps, per-GPU/per-model attribution, and CSV export.
   - **Local Electricity vs. Cloud API Savings ROI**: Automatically compares completed local LLM tokens, embeddings, and ComfyUI images against transparent, configurable USD reference API rates (`CLOUD_REF_*`) right in the Monitor workspace and MCP `get_energy_analytics`.
   - **Prometheus `/metrics` + Ready-to-Import Grafana Dashboard**: Import [`deploy/grafana/dashboard.json`](deploy/grafana/dashboard.json) directly into Grafana.
+
+---
+
+## How the Dynamic Scheduling Algorithm Works
+
+GPU Control Center is **not** a static round-robin proxy or manual dashboard. Every queued job is continuously scored against live cluster telemetry across **three stages**:
+
+```text
+Incoming Request (/v1, /v1/messages, /api/v1, /mcp)
+  │
+  ├─ Stage 1 · Safety & Health Admission Guards
+  │    Blocks overloaded or unsafe hosts before dispatch: active slot lock (FOR UPDATE SKIP LOCKED),
+  │    RAM / Linux memory PSI, per-card VRAM cold-load guard (bypassed when opt-in AUTO_VRAM_HANDOFF
+  │    has idle cross-runtime VRAM to evict), GPU thermal hard limit, per-node & per-model circuit
+  │    breakers, and peak-tariff deferral (automatically overridden when deadline_seconds is urgent).
+  │
+  ├─ Stage 2 · Multi-Factor Dynamic Scoring  (Score = Task Urgency + Node Fit)
+  │    • Task Urgency: SLA tier (realtime → background) + Priority + Anti-starvation Aging
+  │                    + Deadline EDF urgency - Multi-service Fair-Share pressure + SJF hint
+  │    • Node Fit:     Warm VRAM hit / Single-card VRAM fit + KV-Cache & Session sticky affinity
+  │                    + Peak-EWMA TTFT & observed tok/s + True Idleness + Thermal health + Reliability
+  │    (Switchable across 7 presets: Balanced, Compute-First, Idle-First, Latency-First, Fair-Share, Warm, Eco)
+  │
+  └─ Stage 3 · Smart Cross-Host Overflow, Yield & Failover
+       • Local GPU busy/full/hot? Automatically overflows to an idle compatible remote host first
+         (never evicts local weights if another healthy host can run the job).
+       • Slower host polls first? Yields within `route_reservation_s` to a materially better idle host.
+       • Primary model missing or circuit-broken? Automatically fails over across `candidate_models`
+         or `X-GCC-Fallback-Models` — and every decision is inspectable via `/explain` and Dry-Run.
+```
+
+| Real-World Scenario | What the Scheduler Algorithm Does Automatically |
+| :--- | :--- |
+| **Local RTX GPU is full (≥94% VRAM) or running ComfyUI** | Immediately overflows new LLM requests to an idle remote host (e.g., Mac Studio / second workstation) without stalling or evicting local models. |
+| **Multi-turn chat (`X-GCC-Session-ID`) or shared RAG prompt** | Scores KV-cache prefix & session locality higher so follow-up turns stick to the host with warm KV cache. |
+| **One runtime or model crashes 3 times in a row** | Opens a **per-model circuit breaker** (60s cooldown → half-open probe) and automatically routes to another healthy runtime or `fallback_models`. |
+| **Nightly batch flood hits while Claude Code is active** | SLA + Fair-Share pressure puts `realtime` / `interactive` work ahead of `batch` while anti-starvation aging prevents batch jobs from starving forever. |
 
 ---
 

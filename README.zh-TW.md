@@ -15,7 +15,7 @@
 
 [English](README.md) | **繁體中文**
 
-[30 秒免顯卡體驗](#30-秒立即體驗免-gpu) · [30 秒上手範例](#四種最順手的接入方式) · [壓測實測](#可重現多應用搶卡基準測試) · [工具比較](#與其他工具的差異) · [API 指南](docs/external-api.md) · [MCP 指南](docs/mcp.md)
+[30 秒免顯卡體驗](#30-秒立即體驗免-gpu) · [30 秒上手範例](#四種最順手的接入方式) · [動態排程演算法](#動態排程演算法怎麼自動幫你派工) · [壓測實測](#可重現多應用搶卡基準測試) · [工具比較](#與其他工具的差異) · [API 指南](docs/external-api.md) · [MCP 指南](docs/mcp.md)
 
 </div>
 
@@ -68,7 +68,8 @@
 
 | 沒有 GPU Control Center | 使用 GPU Control Center |
 | :--- | :--- |
-| 批次生圖直接卡死即時對話，甚至把 Ollama 撞到 OOM | **PostgreSQL Fair-Share SLA 佇列** ＋ 選用**協作式顯存交接**，保住即時互動回應速度 |
+| 本機 GPU 顯存衝上 95% 或正在跑 ComfyUI → 新請求直接卡死或 OOM | **動態評分演算法自動將任務溢流至空閒的遠端算力**，或自動降級至健康執行器／備援模型 |
+| 批次生圖直接卡死即時對話與 Coding Agent | **PostgreSQL Fair-Share SLA 佇列** ＋ 選用**協作式顯存交接**，保住即時互動回應速度 |
 | 多台主機到處硬編碼 `:11434`、`:1234`、`:8188`、`:8000`、`:8080` | **單一 `/v1` OpenAI ＋ `/v1/messages` Anthropic ＋ `/mcp` 閘道**，內建 `model: "auto"`、Tool Calling、Embeddings 與 KV-Cache 親和路由 |
 | 為了管理模型得轉換格式、搬移權重或掛載 Docker socket | **完全保留既有執行器與模型目錄** — 跨平台原生 Agent（Linux / macOS / Windows）或免安裝區網／SSH 納管 |
 | 任務卡住找不到原因，也不知道 4090 / Mac Studio 每月燒了多少電費 | **可解釋排程**（`/explain`、Dry-Run 試算）、**TOU 電費與雲端 API 省錢 ROI**，並附一鍵匯入 **Grafana** 儀表板 |
@@ -140,6 +141,41 @@ img = client.images.generate(model="comfyui:auto", prompt="minimalist dark works
   - **彈性電價引擎**：支援單一固定電價、台電 6 級累進、2/3 段時間電價（TOU），內建 `TW / US / EU / UK / JP / CN` 預設方案、基本月費、稅率、7×24 熱力圖、逐卡／逐模型成本歸因與 CSV 匯出。
   - **實測電費 vs. 雲端 API 省錢試算**：自動彙整區間內完成的本機 LLM tokens、embeddings 與 ComfyUI 生圖數量，對照透明可調的 USD 雲端參考費率（`CLOUD_REF_*`），於監控面板與 MCP `get_energy_analytics` 即時呈現淨省金額與節省倍率。
   - **Prometheus `/metrics` ＋ 開箱即用 Grafana 儀表板**：直接匯入 [`deploy/grafana/dashboard.json`](deploy/grafana/dashboard.json) 即可上線監控。
+
+---
+
+## 動態排程演算法怎麼自動幫你派工？
+
+GPU Control Center **不是**單純的輪詢代理（round-robin）或靜態監控面板。每一筆進來的請求都會依即時叢集遙測，經過**三階段動態排程演算法**決定要派給本機還是遠端主機：
+
+```text
+收到請求（/v1、/v1/messages、/api/v1、/mcp）
+  │
+  ├─ 第一階段 · 安全與健康保護閘（Admission Guards）
+  │    派工前先濾除過載或不安全主機：PostgreSQL 單槽鎖（FOR UPDATE SKIP LOCKED）、
+  │    RAM / Linux 記憶體 PSI、逐卡 VRAM 冷載入保護（若開啟 AUTO_VRAM_HANDOFF 且有閒置跨執行器
+  │    顯存可讓出則自動放行）、GPU 硬性高溫上限、逐節點／逐模型熔斷器，以及尖峰電價延後（快過期時自動放行）。
+  │
+  ├─ 第二階段 · 多因子動態評分（總分 = 任務急迫度 + 節點適配度）
+  │    • 任務急迫度：SLA 等級（realtime → background）＋ 優先權 ＋ 防飢餓等待老化
+  │                  ＋ Deadline EDF 急迫度 − 多服務 Fair-Share 公平壓力 ＋ 短任務優先（SJF）
+  │    • 節點適配度：常駐模型熱命中 / 單卡顯存容納 ＋ KV-Cache 與對話階段黏著
+  │                  ＋ Peak-EWMA TTFT 與實測 tok/s ＋ 真實閒置度 ＋ 溫控健康度 ＋ 穩定度
+  │    （介面提供 7 種策略一鍵切換：動態均衡、算力優先、閒置分散、低延遲、公平分配、熱模型、溫控節能）
+  │
+  └─ 第三階段 · 跨主機自動溢流、讓位與故障轉移
+       • 本機滿載／顯存滿／過熱？優先自動轉派給空閒的遠端主機執行（有別台能跑就絕不隨便卸載本機模型）。
+       • 較慢的主機先輪詢到？在 `route_reservation_s` 視窗內主動 `yield` 讓位給適配度更高的空閒主機。
+       • 主模型不存在或熔斷？自動跨 `candidate_models` 或 `X-GCC-Fallback-Models` 故障轉移，
+         每一筆派工評分與阻擋原因都能透過 `/explain` 與 Dry-Run 完整檢視。
+```
+
+| 常見真實場景 | 動態排程演算法會自動做什麼 |
+| :--- | :--- |
+| **本機 RTX 顯存滿了（≥94%）或正在跑 ComfyUI** | 立刻把新的 LLM 請求**自動溢流到空閒的遠端主機**（例如 Mac Studio 或第二台工作站），不卡隊也不強制清空本機模型。 |
+| **多輪對話（`X-GCC-Session-ID`）或共用長系統提示詞** | 自動提高 KV-Cache 前綴與對話黏著分數，讓後續輪次優先回到還留有熱快取的同一台主機。 |
+| **某個執行器或模型連續失敗 3 次** | 觸發**逐模型熔斷器**（冷卻 60 秒 → 半開探測），自動把流量切到同主機其他健康執行器或 `fallback_models`。 |
+| **夜間批次洪水湧入，同時 Claude Code 在即時互動** | 透過 SLA 與 Fair-Share 讓 `realtime` / `interactive` 插隊先跑，同時以防飢餓老化確保批次任務最終一定完成。 |
 
 ---
 
