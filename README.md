@@ -86,25 +86,35 @@ ANTHROPIC_API_KEY=gcc_api_YOUR_TOKEN \
 claude
 ```
 
-### 2. Give Coding Agents 23 RBAC MCP Tools + Built-in Agent Skill
-```bash
-# Streamable HTTP MCP (Claude Code)
-claude mcp add --transport http gpu-control-center \
-  http://<host>:8090/mcp \
-  --header "Authorization: Bearer gcc_mcp_YOUR_TOKEN"
-```
-> **Agent Skill included**: Copy [`skills/gpu-control-center/SKILL.md`](skills/gpu-control-center/SKILL.md) into your Claude Code / Codex skills folder so agents automatically follow queue safety rules, handle thinking-model token budgets, reuse `session_id` for KV-cache locality, and ask before unloading shared models.
+### 2. Give AI Agents 23 RBAC MCP Tools + Built-in Agent Skill + `gpucc` CLI
 
-### 3. Run Prompts, Images & Power Reports from Your Terminal (`gpucc` CLI)
-```bash
-# Pipe logs into your local LLM, generate ComfyUI images, or inspect power bills & queue blockers
-cat error.log | gpucc ask "Explain the root cause in 3 bullets" --no-think
-gpucc image "isometric homelab server rack, glowing emerald LEDs" -o rack.png
-gpucc energy --range 7d
-gpucc explain <job_id>
-```
+| What you want to do (ask your agent or run in terminal) | MCP Tools (`read` / `infer` / `admin`) | `gpucc` CLI |
+| :--- | :--- | :--- |
+| **Inspect fleet**: GPU VRAM, temp, power, loaded models & slot holders | `list_nodes`, `list_models` (`read`) | `gpucc nodes`, `gpucc models --llm` |
+| **Run local LLM**: single prompt or KV-cache sticky multi-turn chat | `run_inference`, `chat` (`infer`) | `cat err.log \| gpucc ask "root cause?" --no-think` |
+| **Generate & view images**: run ComfyUI and return the image inline | `generate_image` → `get_artifact` (`infer` / `read`) | `gpucc image "homelab rack, studio light" -o out.png` |
+| **Async & queue control**: submit batch jobs, wait, cancel, or retry | `submit_job`, `wait_for_job`, `cancel_job`, `retry_job` | `gpucc jobs`, `gpucc wait <id>`, `gpucc cancel <id>` |
+| **Explain & simulate routing**: why is a job waiting? which host wins? | `explain_wait`, `simulate_dispatch`, `get_scheduler_state` | `gpucc explain <id>` |
+| **Power bill, Cloud ROI & alerts**: kWh, TOU cost, savings & thermal alerts | `get_energy_analytics`, `get_hardware_events`, `get_hardware_analytics` | `gpucc energy --range 7d`, `gpucc hw events` |
+| **Fleet admin**: load/unload models, switch default runtime, maintenance | `manage_model`, `set_default_runtime`, `set_node_maintenance` (`admin`) | `gpucc call manage_model ...` |
 
-### 4. Drop-In OpenAI SDK (Chat + Tool Calling + Embeddings + ComfyUI Images)
+- **MCP Server (23 Tools · 3 Resources · 2 Prompts)** — Connects Claude Code, Cursor, Windsurf, Codex & Claude Desktop with RBAC-scoped tokens (`read` / `infer` / `admin`):
+  ```bash
+  claude mcp add --transport http gpu-control-center \
+    http://<host>:8090/mcp \
+    --header "Authorization: Bearer gcc_mcp_YOUR_TOKEN"
+  ```
+- **Built-in Agent Skill ([`skills/gpu-control-center/SKILL.md`](skills/gpu-control-center/SKILL.md))** — Drop into your Claude Code / Codex skills directory so agents automatically know *how* to operate shared GPUs safely: never bypass the central queue to hit `:11434`/`:8188` directly, pass `think=False` so reasoning models don't exhaust `max_tokens`, reuse `session_id` for KV-cache hits, call `get_artifact` to inspect generated images, and ask before unloading someone else's model.
+- **`gpucc` CLI ([`mcp-package/`](mcp-package/))** — Zero-install terminal client (`uvx`) for shell pipes, cron scripts, or agents without MCP:
+  ```bash
+  alias gpucc='uvx --from "git+https://github.com/yankesswang/GPU-Control-Center.git#subdirectory=mcp-package" gpucc'
+  cat error.log | gpucc ask "Explain the root cause in 3 bullets" --no-think
+  gpucc image "isometric homelab server rack, glowing emerald LEDs" -o rack.png
+  gpucc energy --range 7d
+  gpucc explain <job_id>
+  ```
+
+### 3. Drop-In OpenAI SDK (Chat + Tool Calling + Embeddings + ComfyUI Images)
 ```python
 from openai import OpenAI
 

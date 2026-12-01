@@ -15,7 +15,7 @@
 
 [English](README.md) | **繁體中文**
 
-[30 秒免顯卡體驗](#30-秒立即體驗免-gpu) · [30 秒上手範例](#四種最順手的接入方式) · [動態排程演算法](#動態排程演算法怎麼自動幫你派工) · [壓測實測](#可重現多應用搶卡基準測試) · [工具比較](#與其他工具的差異) · [API 指南](docs/external-api.md) · [MCP 指南](docs/mcp.md)
+[30 秒免顯卡體驗](#30-秒立即體驗免-gpu) · [30 秒上手範例](#三種最順手的接入方式) · [動態排程演算法](#動態排程演算法怎麼自動幫你派工) · [壓測實測](#可重現多應用搶卡基準測試) · [工具比較](#與其他工具的差異) · [API 指南](docs/external-api.md) · [MCP 指南](docs/mcp.md)
 
 </div>
 
@@ -76,7 +76,7 @@
 
 ---
 
-## 四種最順手的接入方式
+## 三種最順手的接入方式
 
 ### 1. 讓 Claude Code 直連全家本機 GPU（`/v1/messages`）
 ```bash
@@ -86,25 +86,35 @@ ANTHROPIC_API_KEY=gcc_api_YOUR_TOKEN \
 claude
 ```
 
-### 2. 給 AI Coding Agent 23 個 RBAC MCP 工具 ＋ 原生 Agent Skill
-```bash
-# Streamable HTTP MCP（Claude Code）
-claude mcp add --transport http gpu-control-center \
-  http://<host>:8090/mcp \
-  --header "Authorization: Bearer gcc_mcp_YOUR_TOKEN"
-```
-> **內建 Agent Skill**：將 [`skills/gpu-control-center/SKILL.md`](skills/gpu-control-center/SKILL.md) 放入 Claude Code / Codex 的 skills 目錄，讓 Agent 自動遵守佇列規範、正確處理思考模型 token 預算、重用 `session_id` 提升 KV-Cache 命中率，並在卸載共享模型前主動確認。
+### 2. 給 AI Agent 用：23 個 MCP 工具 ＋ 原生 Agent Skill ＋ `gpucc` CLI
 
-### 3. 終端機一行呼叫推論、生圖與電費報表（`gpucc` CLI）
-```bash
-# 直接把 log 管線送進本機模型、叫 ComfyUI 生圖，或查詢本週電費與排隊原因
-cat error.log | gpucc ask "用 3 點說明根本原因" --no-think
-gpucc image "isometric homelab server rack, glowing emerald LEDs" -o rack.png
-gpucc energy --range 7d
-gpucc explain <job_id>
-```
+| 你想做什麼（直接對 Agent 下口語指令，或在終端機執行） | MCP 工具（含 `read` / `infer` / `admin` 權限） | `gpucc` 終端機 CLI |
+| :--- | :--- | :--- |
+| **查機隊狀態**：各卡 VRAM、溫度、功耗、常駐模型與誰佔著工作槽 | `list_nodes`、`list_models`（`read`） | `gpucc nodes`、`gpucc models --llm` |
+| **跑本機 LLM**：單輪問答或帶 KV-Cache 黏著的多輪對話 | `run_inference`、`chat`（`infer`） | `cat err.log \| gpucc ask "找根因" --no-think` |
+| **呼叫 ComfyUI 生圖並直接看圖**：生圖並以 MCP 影像回傳檢視 | `generate_image` → `get_artifact`（`infer` / `read`） | `gpucc image "homelab rack, studio light" -o out.png` |
+| **批次任務與佇列控制**：非同步送單、等待、取消或重試 | `submit_job`、`wait_for_job`、`cancel_job`、`retry_job` | `gpucc jobs`、`gpucc wait <id>`、`gpucc cancel <id>` |
+| **排隊診斷與派工試算**：「我的任務為什麼還沒跑？會派到哪台？」 | `explain_wait`、`simulate_dispatch`、`get_scheduler_state` | `gpucc explain <id>` |
+| **電費、省錢 ROI 與硬體告警**：用電度數、電費估算與過熱事件 | `get_energy_analytics`、`get_hardware_events`、`get_hardware_analytics` | `gpucc energy --range 7d`、`gpucc hw events` |
+| **機隊維運管理**：載入／卸載模型、切換預設執行器、維護模式 | `manage_model`、`set_default_runtime`、`set_node_maintenance`（`admin`） | `gpucc call manage_model ...` |
 
-### 4. 標準 OpenAI SDK 無痛切換（對話 ＋ Tool Calling ＋ Embeddings ＋ ComfyUI 生圖）
+- **MCP Server（23 工具 · 3 Resources · 2 Prompts）** — 讓 Claude Code、Cursor、Windsurf、Codex 與 Claude Desktop 透過 RBAC 分級 Token（`read` / `infer` / `admin`）直接操作你的 GPU 機隊：
+  ```bash
+  claude mcp add --transport http gpu-control-center \
+    http://<host>:8090/mcp \
+    --header "Authorization: Bearer gcc_mcp_YOUR_TOKEN"
+  ```
+- **內建 Agent Skill（[`skills/gpu-control-center/SKILL.md`](skills/gpu-control-center/SKILL.md)）** — 放進 Claude Code / Codex 的 skills 目錄，教會 Agent **正確操作共享顯卡的紀律**：絕不繞過中央佇列直打 `:11434`/`:8188`、避免思考模型把 `max_tokens` 吃光（自動帶 `think=False`）、多輪重用 `session_id` 提升 KV-Cache 命中、生圖後主動調 `get_artifact` 看圖，以及在卸載別人正在用的模型前先向你確認。
+- **`gpucc` CLI（[`mcp-package/`](mcp-package/)）** — 免安裝（`uvx`）終端機工具，適合 Shell 管線、排程腳本、CI 或未接 MCP 的環境：
+  ```bash
+  alias gpucc='uvx --from "git+https://github.com/yankesswang/GPU-Control-Center.git#subdirectory=mcp-package" gpucc'
+  cat error.log | gpucc ask "用 3 點說明根本原因" --no-think
+  gpucc image "isometric homelab server rack, glowing emerald LEDs" -o rack.png
+  gpucc energy --range 7d
+  gpucc explain <job_id>
+  ```
+
+### 3. 標準 OpenAI SDK 無痛切換（對話 ＋ Tool Calling ＋ Embeddings ＋ ComfyUI 生圖）
 ```python
 from openai import OpenAI
 
