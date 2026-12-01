@@ -18,7 +18,7 @@ from ..job_records import public_job_dict, record
 from ..models import Job, JobArtifact
 from ..scheduler import check_admission
 from ..webhooks import validate_webhook_url
-from .resolution import TERMINAL_STATUSES, _round_dim8
+from .resolution import TERMINAL_STATUSES, _as_dict, _round_dim8
 
 
 def _enqueue_external_job(
@@ -123,15 +123,18 @@ async def _wait_for_job_terminal(
 
 
 def _extract_text_and_thinking(job: dict[str, Any]) -> tuple[str, str]:
-    result = job.get('result') if isinstance(job.get('result'), dict) else {}
-    rt = job.get('runtime_state') if isinstance(job.get('runtime_state'), dict) else {}
-    text = result.get('text') if isinstance(result.get('text'), str) and result.get('text') else (
-        rt.get('text') if isinstance(rt.get('text'), str) else ''
-    )
-    thinking = result.get('thinking') if isinstance(result.get('thinking'), str) and result.get('thinking') else (
-        rt.get('thinking') if isinstance(rt.get('thinking'), str) else ''
-    )
-    return text, thinking
+    result = _as_dict(job.get('result'))
+    rt = _as_dict(job.get('runtime_state'))
+
+    def pick(key: str) -> str:
+        # Prefer the final result; fall back to the streaming runtime_state snapshot.
+        final = result.get(key)
+        if isinstance(final, str) and final:
+            return final
+        partial = rt.get(key)
+        return partial if isinstance(partial, str) else ''
+
+    return pick('text'), pick('thinking')
 
 
 def _load_artifact_b64(artifact_id: str) -> str | None:
@@ -200,7 +203,7 @@ async def _stream_openai_chat(job_id: str, model_label: str, timeout_seconds: fl
 
         status = snap.get('status')
         if status == 'completed':
-            result = snap.get('result') if isinstance(snap.get('result'), dict) else {}
+            result = _as_dict(snap.get('result'))
             prompt_tokens = int(result.get('prompt_tokens') or 0)
             completion_tokens = int(result.get('completion_tokens') or result.get('tokens_generated') or 0)
             usage = {
@@ -257,7 +260,7 @@ async def _stream_job_events(job_id: str, timeout_seconds: float):
             yield _sse('error', {'job_id': job_id, 'error': 'Job not found'})
             return
 
-        rt = snap.get('runtime_state') if isinstance(snap.get('runtime_state'), dict) else {}
+        rt = _as_dict(snap.get('runtime_state'))
         status = str(snap.get('status') or 'unknown')
         state_key = (status, snap.get('progress'), rt.get('phase'), snap.get('node_id'))
         if state_key != last_state_key:

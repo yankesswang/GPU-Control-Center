@@ -15,6 +15,8 @@ from .jobs import _build_image_parameters, _enqueue_external_job, _enrich_images
 from .resolution import (
     RUNTIME_SORT_ORDER,
     TEXT_RUNTIMES,
+    _as_dict,
+    _as_list,
     _default_job_name,
     _extract_prompt_preview,
     _normalize_fallback_models,
@@ -262,7 +264,7 @@ async def openai_chat_completions(
             },
         )
 
-    result = final_job.get('result') if isinstance(final_job.get('result'), dict) else {}
+    result = _as_dict(final_job.get('result'))
     text, thinking = _extract_text_and_thinking(final_job)
     prompt_tokens = int(result.get('prompt_tokens') or 0)
     completion_tokens = int(result.get('completion_tokens') or result.get('tokens_generated') or 0)
@@ -421,8 +423,8 @@ async def openai_images_generations(
             },
         )
 
-    result = final_job.get('result') if isinstance(final_job.get('result'), dict) else {}
-    raw_images = result.get('images') if isinstance(result.get('images'), list) else []
+    result = _as_dict(final_job.get('result'))
+    raw_images = _as_list(result.get('images'))
     want_b64 = body.response_format == 'b64_json'
     enriched = await asyncio.to_thread(_enrich_images, raw_images, include_b64=want_b64)
 

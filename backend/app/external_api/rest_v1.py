@@ -38,7 +38,15 @@ from .jobs import (
     _stream_job_events,
     _wait_for_job_terminal,
 )
-from .resolution import _default_job_name, _extract_prompt_preview, _normalize_fallback_models, _resolve_image_model, _resolve_llm_candidates
+from .resolution import (
+    _as_dict,
+    _as_list,
+    _default_job_name,
+    _extract_prompt_preview,
+    _normalize_fallback_models,
+    _resolve_image_model,
+    _resolve_llm_candidates,
+)
 from .schemas import DkolImageRequest, ExternalModelAction, NativeImageGenerateRequest, NativeTextGenerateRequest, UnifiedJobSubmitRequest
 
 router = APIRouter()
@@ -185,7 +193,7 @@ async def api_v1_text_generate(
 
     messages_dicts = [m.model_dump(exclude_none=True) for m in body.messages] if body.messages else None
     prompt_preview = (
-        body.prompt.strip()
+        (body.prompt or '').strip()
         if has_prompt
         else _extract_prompt_preview(messages_dicts or [])
     )
@@ -373,8 +381,8 @@ async def api_v1_images_generate(
         )
 
     final_job, timed_out = await _wait_for_job_terminal(job['id'], body.timeout_seconds)
-    result = final_job.get('result') if isinstance(final_job.get('result'), dict) else {}
-    raw_images = result.get('images') if isinstance(result.get('images'), list) else []
+    result = _as_dict(final_job.get('result'))
+    raw_images = _as_list(result.get('images'))
     images = (
         await asyncio.to_thread(_enrich_images, raw_images, include_b64=True)
         if body.include_b64
@@ -420,7 +428,7 @@ def api_v1_submit_job(
         )
         fallbacks = _normalize_fallback_models(body.fallback_models, resolved_model)
         messages_dicts = [m.model_dump(exclude_none=True) for m in body.messages] if body.messages else None
-        prompt_preview = body.prompt.strip() if has_prompt else _extract_prompt_preview(messages_dicts or [])
+        prompt_preview = (body.prompt or '').strip() if has_prompt else _extract_prompt_preview(messages_dicts or [])
         job_name = (
             body.name.strip()[:120]
             if body.name and body.name.strip()

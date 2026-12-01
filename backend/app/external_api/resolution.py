@@ -38,6 +38,16 @@ _SIZE_RE = re.compile(r'^\s*(\d{2,4})\s*[xX]\s*(\d{2,4})\s*$')
 SlaClass = Literal['realtime', 'interactive', 'standard', 'batch', 'background']
 
 
+
+def _as_dict(value: Any) -> dict[str, Any]:
+    """`value` if it is a dict (e.g. a job's JSON `result`), else an empty dict."""
+    return value if isinstance(value, dict) else {}
+
+
+def _as_list(value: Any) -> list[Any]:
+    """`value` if it is a list, else an empty list."""
+    return value if isinstance(value, list) else []
+
 def _parse_optional_int_header(value: str | None, name: str, minimum: int, maximum: int) -> int | None:
     if value is None or not value.strip():
         return None
