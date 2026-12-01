@@ -50,6 +50,9 @@ def pick_best_candidate_model(
     *,
     source: str = 'api',
     preferred_node_id: str | None = None,
+    session_id: str | None = None,
+    sla_class: str | None = None,
+    cache_routing: dict[str, Any] | None = None,
     now_ts: datetime | None = None,
 ) -> str:
     """Dynamically pick the best initial primary model from `candidate_models` using live cluster state."""
@@ -59,12 +62,18 @@ def pick_best_candidate_model(
     policy, _tariff, tariff_tier, node_states, _active_jobs, _queued_jobs, service_usage, throughput = _cluster_snapshot(db, ts)
 
     best_model = candidate_models[0]
-    best_key: tuple[int, int, float, int] | None = None
+    best_key: tuple[int, float, int, int] | None = None
 
     for idx, model_id in enumerate(candidate_models):
         params: dict[str, Any] = {'prompt': '(route-resolve)', 'max_tokens': 256}
         if preferred_node_id:
             params['preferred_node_id'] = preferred_node_id
+        if session_id:
+            params['session_id'] = session_id
+        if sla_class:
+            params['sla_class'] = sla_class
+        if cache_routing:
+            params['cache_routing'] = cache_routing
         probe = Job(
             id='00000000-0000-0000-0000-000000000000',
             name='Model Route Probe',
@@ -94,12 +103,12 @@ def pick_best_candidate_model(
         compatible = [e for e in evals if 'unsupported_capability' not in e.blockers]
         if runnable:
             top = max(runnable, key=lambda e: e.node_fit_score)
-            rank_key = (0, 0 if top.warm_hit else 1, -top.node_fit_score, idx)
+            rank_key = (0, -top.node_fit_score, 0 if top.warm_hit else 1, idx)
         elif compatible:
             top = max(compatible, key=lambda e: e.node_fit_score)
-            rank_key = (1, 0 if top.warm_hit else 1, -top.node_fit_score, idx)
+            rank_key = (1, -top.node_fit_score, 0 if top.warm_hit else 1, idx)
         else:
-            rank_key = (2, 1, 0.0, idx)
+            rank_key = (2, 0.0, 1, idx)
         if best_key is None or rank_key < best_key:
             best_key = rank_key
             best_model = model_id
@@ -428,7 +437,7 @@ def select_job_for_claim(
         # Primary availability check across ALL ready nodes (determines whether fallback is permitted now).
         primary_ready_elsewhere = any(
             (not is_control)
-            and (_job_compatible_model_for_node(job, st, allow_fallback=False, throughput=throughput)[0] is not None)
+            and (_job_compatible_model_for_node(job, st, allow_fallback=False, throughput=throughput, policy=policy, now_ts=ts)[0] is not None)
             and evaluate_job_on_node(
                 job,
                 st,
@@ -442,11 +451,6 @@ def select_job_for_claim(
             ).runnable
             for st in other_ready_states
         )
-        primary_supported_here = _job_compatible_model_for_node(
-            job, claiming_state, allow_fallback=False, throughput=throughput
-        )[0] is not None
-        allow_fallback_here = (not primary_ready_elsewhere) and (not primary_supported_here)
-
         cand = evaluate_job_on_node(
             job,
             claiming_state,
@@ -454,10 +458,44 @@ def select_job_for_claim(
             policy,
             tariff_tier,
             ts,
-            allow_fallback=allow_fallback_here,
+            allow_fallback=False,
             throughput=throughput,
             all_node_states=node_states,
         )
+
+        # Permit fallback on this host when no other ready host can run the primary AND
+        # this host either lacks the primary or the primary is blocked only by model-level guards
+        # (model circuit open or cold-load VRAM guard where a warm healthy fallback may exist).
+        _MODEL_SCOPED_GUARDS = {'model_circuit_open', 'vram_cold_load_guard'}
+        primary_blocked_only_by_model = (
+            (cand.blockers == ['unsupported_capability'] and not cand.guard_blockers)
+            or (
+                not cand.blockers
+                and bool(cand.guard_blockers)
+                and set(cand.guard_blockers).issubset(_MODEL_SCOPED_GUARDS)
+            )
+        )
+        if (
+            not is_control
+            and not cand.runnable
+            and not primary_ready_elsewhere
+            and primary_blocked_only_by_model
+            and params.get('fallback_models')
+        ):
+            fb_cand = evaluate_job_on_node(
+                job,
+                claiming_state,
+                service_usage,
+                policy,
+                tariff_tier,
+                ts,
+                allow_fallback=True,
+                force_fallback=True,
+                throughput=throughput,
+                all_node_states=node_states,
+            )
+            if fb_cand.runnable:
+                cand = fb_cand
 
         if cand.blockers:
             continue

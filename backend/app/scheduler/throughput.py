@@ -166,6 +166,8 @@ def estimate_hardware_compute_rating(gpus: list[dict[str, Any]]) -> tuple[float 
             cores = _finite(g.get('cores'))
 
             if base_tier is not None:
+                if any(tok in low for tok in ('laptop', 'mobile', 'max-q')):
+                    base_tier *= 0.72
                 if unified:
                     v_gb = vram_gb if vram_gb is not None else 32.0
                     vram_factor = 0.75 + 0.25 * min(2.0, (v_gb / 32.0) ** 0.4)

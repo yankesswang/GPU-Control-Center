@@ -43,7 +43,7 @@ from .services import (
     control_comfyui,
     generate_comfyui,
 )
-from .vram_handoff import maybe_handoff_vram
+from .vram_handoff import handoff_enabled, maybe_handoff_vram
 from .model_storage import inventory as storage_inventory, delete_file, require_idle
 from .resource_recovery import execute_resource_recovery, is_local_runtime_url
 from . import dkol_runtime
@@ -344,6 +344,7 @@ def main():
                             'comfyui_cache': is_local_runtime_url(comfyui_url) and bool(comfy_metrics.get('loaded_models') or comfy_metrics.get('active_models') or any(
                                 (d.get('torch_vram_total') or 0) > 0 for d in comfy_metrics.get('devices') or [])),
                         }
+                        metrics['vram_handoff'] = {'enabled': handoff_enabled()}
                         capabilities.append('resource.recovery')
                         if autostart is not None:
                             autostart.maybe_start(node_settings[0], metrics)

@@ -33,11 +33,54 @@ def _estimate_model_fit(node_state: NodeState, model_id: str | None, warm_hit: b
         return 'cold_ready'
     # Include ~15% runtime/KV-cache overhead when estimating cold-load VRAM requirement.
     need_mb = (size_bytes / (1024.0 * 1024.0)) * 1.15
-    if node_state.free_vram_mb >= need_mb:
+    single_free = node_state.max_gpu_free_vram_mb if node_state.max_gpu_free_vram_mb is not None else node_state.free_vram_mb
+    single_total = node_state.max_gpu_total_vram_mb if node_state.max_gpu_total_vram_mb is not None else node_state.total_vram_mb
+    if single_free >= need_mb:
         return 'cold_fits'
-    if node_state.total_vram_mb is not None and node_state.total_vram_mb >= need_mb:
+    if node_state.gpu_count > 1 and node_state.free_vram_mb >= need_mb:
+        # Only fits if sharded across multiple GPUs; avoid falsely awarding single-card cold_fits.
+        return 'cold_ready'
+    if (single_total is not None and single_total >= need_mb) or (
+        node_state.total_vram_mb is not None and node_state.total_vram_mb >= need_mb
+    ):
         return 'cold_evict'
     return 'cold_spill'
+
+
+_LLM_HANDOFF_RUNTIMES = frozenset({'ollama', 'lmstudio', 'vllm', 'llamacpp'})
+
+
+def _can_cooperative_vram_handoff(node_state: NodeState, effective_model: str | None) -> bool:
+    """Return True if the host agent has opt-in AUTO_VRAM_HANDOFF enabled and idle cross-runtime VRAM to evict."""
+    if not node_state.vram_handoff_enabled or not effective_model or ':' not in effective_model:
+        return False
+    target_rt = effective_model.split(':', 1)[0]
+    if target_rt == 'comfyui':
+        return node_state.ollama_has_loaded_models
+    if target_rt in _LLM_HANDOFF_RUNTIMES:
+        return (
+            node_state.comfyui_has_vram_cache
+            and node_state.comfyui_running == 0
+            and node_state.comfyui_pending == 0
+        )
+    return False
+
+
+def _model_circuit_state(
+    node_state: NodeState,
+    model_id: str,
+    throughput: ThroughputStats | None,
+    policy: SchedulerPolicy | None,
+    now_ts: datetime | None,
+) -> tuple[str, int]:
+    if throughput is None or policy is None or now_ts is None:
+        return 'closed', 0
+    mf_pair = throughput.node_model_failures.get((node_state.node.id, model_id))
+    if mf_pair is None:
+        return 'closed', 0
+    count, ts = mf_pair
+    state, _rem = _evaluate_circuit_state(count, ts, policy, now_ts)
+    return state, count
 
 
 _MODEL_FIT_RANK: dict[str, int] = {
@@ -54,7 +97,10 @@ def _job_compatible_model_for_node(
     node_state: NodeState,
     *,
     allow_fallback: bool,
+    force_fallback: bool = False,
     throughput: ThroughputStats | None = None,
+    policy: SchedulerPolicy | None = None,
+    now_ts: datetime | None = None,
 ) -> tuple[str | None, bool]:
     """Return (effective_model, used_fallback) if node can execute job, else (None, False)."""
     params = job.parameters or {}
@@ -100,13 +146,16 @@ def _job_compatible_model_for_node(
             seen_primary.add(m)
             primary_list.append(m)
 
-    supported_primaries = [m for m in primary_list if _supported(m)]
+    supported_primaries = [] if force_fallback else [m for m in primary_list if _supported(m)]
     if supported_primaries:
         if len(supported_primaries) == 1:
             return supported_primaries[0], False
 
-        def _candidate_rank(m: str) -> tuple[int, int, int, float, int]:
+        def _candidate_rank(m: str) -> tuple[int, int, int, int, int, float, int]:
             warm = m in node_state.warm_models
+            c_state, _ = _model_circuit_state(node_state, m, throughput, policy, now_ts)
+            circuit_pen = 1 if c_state == 'open' else 0
+            vram_blocked = 1 if (node_state.vram_pressure_high and not warm and not _can_cooperative_vram_handoff(node_state, m)) else 0
             fit = _estimate_model_fit(node_state, m, warm)
             rt = m.split(':', 1)[0] if ':' in m else ''
             pref_rt = 0 if rt == node_state.node.default_runtime else 1
@@ -115,7 +164,7 @@ def _job_compatible_model_for_node(
                 pair = throughput.node_model_tps.get((node_state.node.id, m))
                 if pair is not None:
                     tps = pair[0]
-            return (0 if warm else 1, _MODEL_FIT_RANK.get(fit, 2), pref_rt, -tps, primary_list.index(m))
+            return (circuit_pen, vram_blocked, 0 if warm else 1, _MODEL_FIT_RANK.get(fit, 2), pref_rt, -tps, primary_list.index(m))
 
         best_primary = min(supported_primaries, key=_candidate_rank)
         return best_primary, False
@@ -123,11 +172,16 @@ def _job_compatible_model_for_node(
     if allow_fallback:
         fallbacks = params.get('fallback_models') or []
         if isinstance(fallbacks, list):
-            for fb in fallbacks:
-                if not isinstance(fb, str):
-                    continue
-                if _supported(fb):
-                    return fb, True
+            supported_fbs = [fb for fb in fallbacks if isinstance(fb, str) and fb and _supported(fb)]
+            if supported_fbs:
+                def _fb_rank(fb: str) -> tuple[int, int, int, int]:
+                    warm = fb in node_state.warm_models
+                    c_state, _ = _model_circuit_state(node_state, fb, throughput, policy, now_ts)
+                    circuit_pen = 1 if c_state == 'open' else 0
+                    vram_blocked = 1 if (node_state.vram_pressure_high and not warm and not _can_cooperative_vram_handoff(node_state, fb)) else 0
+                    return (circuit_pen, vram_blocked, 0 if warm else 1, supported_fbs.index(fb))
+
+                return min(supported_fbs, key=_fb_rank), True
     return None, False
 
 
@@ -277,6 +331,7 @@ def evaluate_job_on_node(
     now_ts: datetime,
     *,
     allow_fallback: bool = True,
+    force_fallback: bool = False,
     throughput: ThroughputStats | None = None,
     all_node_states: dict[str, NodeState] | None = None,
 ) -> CandidateEval:
@@ -285,7 +340,13 @@ def evaluate_job_on_node(
     guard_blockers: list[str] = []
 
     effective_model, used_fallback = _job_compatible_model_for_node(
-        job, node_state, allow_fallback=allow_fallback, throughput=throughput
+        job,
+        node_state,
+        allow_fallback=allow_fallback,
+        force_fallback=force_fallback,
+        throughput=throughput,
+        policy=policy,
+        now_ts=now_ts,
     )
     if effective_model is None:
         blockers.append('unsupported_capability')
@@ -321,11 +382,24 @@ def evaluate_job_on_node(
             elif m_state == 'half_open' and eff_circuit_state == 'closed':
                 eff_circuit_state = 'half_open'
 
+    created_at = _ensure_utc(job.created_at) or now_ts
+    wait_s = max(0.0, (now_ts - created_at).total_seconds())
+    deadline_s = _finite(params.get('deadline_seconds'))
+    deadline_urgent = (
+        deadline_s is not None
+        and deadline_s > 0
+        and (deadline_s - wait_s) <= max(300.0, 0.25 * deadline_s)
+    )
+
     # Unloading can relieve pressure. Loading models consumes resources just like
     # inference, and realtime/allow_defer=False must never bypass safety guards.
     if params.get('model_action') not in ('unload', 'delete'):
         guard_blockers.extend(node_state.resource_guard_blockers)
-        if node_state.vram_pressure_high and not warm_hit:
+        if (
+            node_state.vram_pressure_high
+            and not warm_hit
+            and not _can_cooperative_vram_handoff(node_state, effective_model)
+        ):
             guard_blockers.append('vram_cold_load_guard')
         if node_state.thermal_hard_blocked:
             guard_blockers.append('thermal_guard')
@@ -334,11 +408,14 @@ def evaluate_job_on_node(
                 guard_blockers.append('circuit_breaker_open')
             elif eff_circuit_state == 'open':
                 guard_blockers.append('model_circuit_open')
-        if not is_control and policy.defer_batch_on_peak_tariff and tariff_tier == 'peak' and (sla_class == 'background' or allow_defer):
+        if (
+            not is_control
+            and policy.defer_batch_on_peak_tariff
+            and tariff_tier == 'peak'
+            and (sla_class == 'background' or allow_defer)
+            and not deadline_urgent
+        ):
             guard_blockers.append('peak_tariff_deferred')
-
-    created_at = _ensure_utc(job.created_at) or now_ts
-    wait_s = max(0.0, (now_ts - created_at).total_seconds())
 
     if is_control:
         total = 100.0 + float(job.priority) + wait_s / max(1.0, float(policy.aging_interval_s))

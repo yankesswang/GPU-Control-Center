@@ -161,6 +161,8 @@ def _resolve_llm_candidates(
     *,
     source: str = 'api',
     preferred_node_id: str | None = None,
+    session_id: str | None = None,
+    sla_class: str | None = None,
 ) -> tuple[str, list[str]]:
     """Resolve an LLM request into (primary_model_id, candidate_model_ids).
 
@@ -201,7 +203,12 @@ def _resolve_llm_candidates(
         candidate_ids = [m['id'] for m in candidates]
         with database.Session() as db:
             primary = pick_best_candidate_model(
-                db, candidate_ids, source=source, preferred_node_id=preferred_node_id
+                db,
+                candidate_ids,
+                source=source,
+                preferred_node_id=preferred_node_id,
+                session_id=session_id,
+                sla_class=sla_class,
             )
         ordered = [primary] + [mid for mid in candidate_ids if mid != primary]
         return primary, ordered
@@ -228,7 +235,12 @@ def _resolve_llm_candidates(
         if len(candidate_ids) > 1:
             with database.Session() as db:
                 primary = pick_best_candidate_model(
-                    db, candidate_ids, source=source, preferred_node_id=preferred_node_id
+                    db,
+                    candidate_ids,
+                    source=source,
+                    preferred_node_id=preferred_node_id,
+                    session_id=session_id,
+                    sla_class=sla_class,
                 )
             ordered = [primary] + [mid for mid in candidate_ids if mid != primary]
             return primary, ordered

@@ -127,10 +127,14 @@ async def openai_chat_completions(
         x_gcc_session_id.strip() if x_gcc_session_id and x_gcc_session_id.strip() else None
     )
     source = _resolve_source(caller, body.source, x_gcc_source)
-    resolved_model, candidate_models = _resolve_llm_candidates(
-        body.model, source=source, preferred_node_id=preferred_node_id
-    )
     sla_class = body.sla_class or _parse_sla_header(x_gcc_sla)
+    resolved_model, candidate_models = _resolve_llm_candidates(
+        body.model,
+        source=source,
+        preferred_node_id=preferred_node_id,
+        session_id=session_id,
+        sla_class=sla_class,
+    )
     priority = (
         body.priority
         if body.priority is not None

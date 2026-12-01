@@ -197,14 +197,28 @@ def _resolve_anthropic_model(
     *,
     source: str,
     preferred_node_id: str | None,
+    session_id: str | None = None,
+    sla_class: str | None = None,
 ) -> tuple[str, list[str]]:
     """Resolve an Anthropic model request, mapping unknown `claude-*` aliases to local `auto`."""
     req = (requested or '').strip()
     try:
-        return _resolve_llm_candidates(req or 'auto', source=source, preferred_node_id=preferred_node_id)
+        return _resolve_llm_candidates(
+            req or 'auto',
+            source=source,
+            preferred_node_id=preferred_node_id,
+            session_id=session_id,
+            sla_class=sla_class,
+        )
     except HTTPException as exc:
         if exc.status_code == 422 and req.lower().startswith('claude'):
-            return _resolve_llm_candidates('auto', source=source, preferred_node_id=preferred_node_id)
+            return _resolve_llm_candidates(
+                'auto',
+                source=source,
+                preferred_node_id=preferred_node_id,
+                session_id=session_id,
+                sla_class=sla_class,
+            )
         raise
 
 
@@ -445,10 +459,14 @@ async def anthropic_messages(
         or (meta_user[:128] if meta_user else None)
     )
     source = _resolve_source(caller, body.source or 'anthropic-client', x_gcc_source)
-    resolved_model, candidate_models = _resolve_anthropic_model(
-        body.model, source=source, preferred_node_id=preferred_node_id
-    )
     sla_class = body.sla_class or _parse_sla_header(x_gcc_sla)
+    resolved_model, candidate_models = _resolve_anthropic_model(
+        body.model,
+        source=source,
+        preferred_node_id=preferred_node_id,
+        session_id=session_id,
+        sla_class=sla_class,
+    )
     priority = (
         body.priority
         if body.priority is not None

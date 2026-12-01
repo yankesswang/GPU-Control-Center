@@ -1017,3 +1017,173 @@ def test_peak_ewma_ttft_latency_aware_routing(client):
     leased = claim_job(client, 'node-fast-ttft')
     assert leased is not None and leased['id'] == job['id']
     assert leased['scheduler_decision']['observed_model_ttft_ms'] < 200.0
+
+
+def test_fallback_penetrates_open_model_circuit_and_candidates_skip_broken_runtime(client):
+    register_gpu_host(
+        client,
+        'gpu-multi-rt',
+        models=['ollama:qwen3:32b', 'lmstudio:qwen3:32b', 'ollama:qwen3:8b'],
+        warm_models=['ollama:qwen3:8b'],
+    )
+    # Trip model-level circuit breaker for ollama:qwen3:32b only (3 consecutive failures).
+    with app_db.Session.begin() as db:
+        for i in range(3):
+            db.add(Job(
+                name=f'fail-{i}',
+                source='app-a',
+                model='ollama:qwen3:32b',
+                status='failed',
+                node_id='gpu-multi-rt',
+                finished_at=now() - timedelta(seconds=5 + i),
+                error='OOM',
+            ))
+        # Reset node-level failure streak with a recent success on another model so only model circuit is open.
+        db.add(Job(
+            name='ok-other',
+            source='app-a',
+            model='ollama:qwen3:8b',
+            status='completed',
+            node_id='gpu-multi-rt',
+            finished_at=now() - timedelta(seconds=2),
+            result={'simulated': False, 'tokens_per_second': 90.0},
+        ))
+
+    # 1. Fallback penetrates model_circuit_open on the same host
+    submit_llm(
+        client,
+        name='fallback-on-circuit',
+        source='app-a',
+        model='ollama:qwen3:32b',
+        fallback_models=['ollama:qwen3:8b'],
+    )
+    leased_fb = claim_job(client, 'gpu-multi-rt')
+    assert leased_fb is not None
+    assert leased_fb['model'] == 'ollama:qwen3:8b'
+    assert leased_fb['scheduler_decision']['used_fallback'] is True
+    complete_job(client, leased_fb, duration_s=1.0)
+
+    # 2. Cross-runtime candidate_models skips the circuit-open runtime automatically
+    with app_db.Session.begin() as db:
+        db.add(Job(
+            name='candidate-skip-open',
+            source='app-a',
+            model='ollama:qwen3:32b',
+            status='queued',
+            parameters={'prompt': 'hi', 'candidate_models': ['ollama:qwen3:32b', 'lmstudio:qwen3:32b']},
+        ))
+    leased_cand = claim_job(client, 'gpu-multi-rt')
+    assert leased_cand is not None
+    assert leased_cand['model'] == 'lmstudio:qwen3:32b'
+
+
+def test_vram_handoff_unblocks_vram_cold_load_guard_safely(client):
+    def _heartbeat(handoff: bool):
+        res = client.put('/api/agent/nodes/handoff-box', headers=AUTH, json={
+            'name': 'handoff-box',
+            'mode': 'host',
+            'capabilities': ['ollama:qwen3:32b', 'comfyui:flux.safetensors', 'comfyui.txt2img'],
+            'model_catalog': [
+                {'id': 'ollama:qwen3:32b', 'name': 'qwen3:32b', 'runtime': 'ollama', 'model_type': 'llm', 'runtime_model': 'qwen3:32b', 'capability': 'ollama:qwen3:32b'},
+                {'id': 'comfyui:flux.safetensors', 'name': 'flux.safetensors', 'runtime': 'comfyui', 'model_type': 'checkpoint', 'runtime_model': 'flux.safetensors', 'capability': 'comfyui:flux.safetensors'},
+            ],
+            'metrics': {
+                'simulated': False,
+                'ram_percent': 40.0,
+                'ram_available_gb': 32.0,
+                'gpus': [{'index': 0, 'name': 'RTX 4090', 'utilization': 2.0, 'memory_used_mb': 23600.0, 'memory_total_mb': 24576.0, 'temperature_c': 48.0, 'power_w': 35.0}],
+                'ollama': {'status': 'online', 'loaded_models_status': 'online', 'loaded_models': [{'name': 'qwen3:32b', 'vram_bytes': 22_000_000_000}]},
+                'comfyui': {'status': 'online', 'running': [], 'pending': []},
+                'vram_handoff': {'enabled': handoff},
+            },
+        })
+        assert res.status_code == 200, res.text
+
+    _heartbeat(handoff=False)
+    job = client.post('/api/jobs', json={
+        'name': 'comfy-handoff-job',
+        'source': 'img-app',
+        'model': 'comfyui:flux.safetensors',
+        'prompt': 'sunset',
+    }).json()
+
+    # Without AUTO_VRAM_HANDOFF, 96% VRAM blocks cold ComfyUI load.
+    assert claim_job(client, 'handoff-box') is None
+
+    # With AUTO_VRAM_HANDOFF=true and idle resident Ollama weights, scheduler allows ComfyUI handoff.
+    _heartbeat(handoff=True)
+    leased = claim_job(client, 'handoff-box')
+    assert leased is not None and leased['id'] == job['id']
+
+
+def test_multi_gpu_single_card_fit_and_laptop_gpu_rating(client):
+    from app.scheduler.throughput import estimate_hardware_compute_rating
+
+    desktop_rating, _, _ = estimate_hardware_compute_rating([{'name': 'NVIDIA GeForce RTX 4090', 'memory_total_mb': 24576}])
+    laptop_rating, _, _ = estimate_hardware_compute_rating([{'name': 'NVIDIA GeForce RTX 4090 Laptop GPU', 'memory_total_mb': 16384}])
+    assert desktop_rating is not None and laptop_rating is not None
+    assert laptop_rating < desktop_rating * 0.8
+
+    # Dual-GPU host: each GPU has 10 GiB free (20 GiB total free, 48 GiB total).
+    register_gpu_host(
+        client,
+        'dual-4090',
+        models=['ollama:model-15g', 'ollama:model-8g'],
+        model_sizes={
+            'ollama:model-15g': 15 * 1024 * 1024 * 1024,
+            'ollama:model-8g': 8 * 1024 * 1024 * 1024,
+        },
+        gpus_override=[
+            {'index': 0, 'name': 'RTX 4090', 'utilization': 5, 'memory_used_mb': 14336.0, 'memory_total_mb': 24576.0, 'temperature_c': 45, 'power_w': 40},
+            {'index': 1, 'name': 'RTX 4090', 'utilization': 5, 'memory_used_mb': 14336.0, 'memory_total_mb': 24576.0, 'temperature_c': 45, 'power_w': 40},
+        ],
+    )
+    sim15 = client.post('/api/scheduler/simulate', json={'model': 'ollama:model-15g'}).json()
+    sim8 = client.post('/api/scheduler/simulate', json={'model': 'ollama:model-8g'}).json()
+    assert sim15['candidates'][0]['model_fit'] == 'cold_ready'
+    assert sim8['candidates'][0]['model_fit'] == 'cold_fits'
+
+
+def test_fair_share_ignores_failed_jobs_and_peak_tariff_respects_urgent_deadline(client):
+    register_gpu_host(client, 'eco-box', models=['ollama:qwen2.5:7b'])
+
+    # Failed jobs for app-victim must not inflate its fairness pressure.
+    with app_db.Session.begin() as db:
+        for i in range(4):
+            db.add(Job(
+                name=f'victim-fail-{i}',
+                source='app-victim',
+                model='ollama:qwen2.5:7b',
+                status='failed',
+                node_id='eco-box',
+                started_at=now() - timedelta(seconds=90 + i * 10),
+                finished_at=now() - timedelta(seconds=30 + i * 10),
+                error='runtime crash',
+            ))
+    st = client.get('/api/scheduler/state').json()
+    victim = next((s for s in st['services'] if s['source'] == 'app-victim'), None)
+    assert victim is None or victim['recent_compute_s'] == 0.0
+
+    # Use a clean host for peak-tariff deadline check (eco-box tripped its circuit breaker from the 4 failures above).
+    register_gpu_host(client, 'eco-tariff-box', models=['ollama:qwen2.5:7b'])
+
+    # Force peak tariff 24/7 + thermal_eco (defer_batch_on_peak_tariff=True).
+    assert client.put('/api/energy/tariff', json={
+        'tariff_mode': 'tou_custom',
+        'peak_start_hour': 0,
+        'peak_end_hour': 24,
+        'weekend_off_peak': False,
+        'peak_rate': 5.0,
+        'off_peak_rate': 2.0,
+    }).status_code == 200
+    assert client.put('/api/scheduler/policy', json={'mode': 'thermal_eco', 'apply_preset': True}).status_code == 200
+
+    # Batch without deadline -> deferred during peak tariff.
+    batch_defer = submit_llm(client, name='batch-no-deadline', sla_class='batch', allow_defer=True)
+    assert claim_job(client, 'eco-tariff-box') is None
+
+    # Batch with urgent deadline (120s <= 300s urgency floor) -> allowed through despite peak tariff!
+    batch_urgent = submit_llm(client, name='batch-urgent', sla_class='batch', allow_defer=True, deadline_seconds=120)
+    leased = claim_job(client, 'eco-tariff-box')
+    assert leased is not None and leased['id'] == batch_urgent['id']
+    assert leased['id'] != batch_defer['id']

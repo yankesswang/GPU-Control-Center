@@ -59,6 +59,11 @@ class NodeState:
     circuit_state: str = 'closed'
     consecutive_failures: int = 0
     circuit_cooldown_remaining_s: float = 0.0
+    max_gpu_free_vram_mb: float | None = None
+    max_gpu_total_vram_mb: float | None = None
+    vram_handoff_enabled: bool = False
+    ollama_has_loaded_models: bool = False
+    comfyui_has_vram_cache: bool = False
 
 
 @dataclass
@@ -147,6 +152,8 @@ def evaluate_node_state(
     has_power = False
     external_vram = 0.0
     gpu_vram_pcts: list[float] = []
+    gpu_free_vrams: list[float] = []
+    gpu_total_vrams: list[float] = []
     display_gpu_busy = False
 
     for g in gpus:
@@ -161,10 +168,13 @@ def evaluate_node_state(
         mt = _finite(g.get('memory_total_mb'))
         mu = _finite(g.get('memory_used_mb'))
         if mt is not None and mt > 0 and mu is not None and mu >= 0:
+            clamped_mu = min(mu, mt)
             total_vram += mt
-            used_vram += min(mu, mt)
+            used_vram += clamped_mu
             has_vram = True
-            gpu_vram_pcts.append(min(mu, mt) / mt * 100.0)
+            gpu_vram_pcts.append(clamped_mu / mt * 100.0)
+            gpu_free_vrams.append(max(0.0, mt - clamped_mu))
+            gpu_total_vrams.append(mt)
         if g.get('display_active') is True:
             display_gpu_busy = display_gpu_busy or (u is not None and u >= 90.0) or (
                 mt is not None and mt > 0 and mu is not None and mu / mt * 100.0 >= policy.vram_guard_pct
@@ -189,6 +199,15 @@ def evaluate_node_state(
     comfy = metrics.get('comfyui') if isinstance(metrics.get('comfyui'), dict) else {}
     comfy_running = len(comfy.get('running') or []) if comfy.get('status') == 'online' else 0
     comfy_pending = len(comfy.get('pending') or []) if comfy.get('status') == 'online' else 0
+    ollama_info = metrics.get('ollama') if isinstance(metrics.get('ollama'), dict) else {}
+    ollama_has_loaded = bool(ollama_info.get('loaded_models'))
+    comfy_has_vram_cache = comfy.get('status') == 'online' and bool(
+        comfy.get('loaded_models')
+        or comfy.get('active_models')
+        or any((_finite(d.get('torch_vram_total')) or 0.0) > 0 for d in (comfy.get('devices') or []) if isinstance(d, dict))
+    )
+    handoff_info = metrics.get('vram_handoff') if isinstance(metrics.get('vram_handoff'), dict) else {}
+    vram_handoff_enabled = bool(handoff_info.get('enabled') is True)
 
     health_notes: list[str] = []
     # Compute normalized health score in roughly [-2.0, 1.0].
@@ -388,6 +407,11 @@ def evaluate_node_state(
         circuit_state=circuit_state,
         consecutive_failures=consecutive_failures,
         circuit_cooldown_remaining_s=circuit_cooldown_remaining_s,
+        max_gpu_free_vram_mb=round(max(gpu_free_vrams), 1) if gpu_free_vrams else None,
+        max_gpu_total_vram_mb=round(max(gpu_total_vrams), 1) if gpu_total_vrams else None,
+        vram_handoff_enabled=vram_handoff_enabled,
+        ollama_has_loaded_models=ollama_has_loaded,
+        comfyui_has_vram_cache=comfy_has_vram_cache,
     )
 
 
@@ -453,7 +477,7 @@ def compute_service_usage(
     cutoff = now_ts - timedelta(seconds=window_s)
     recent_finished = db.scalars(
         select(Job).where(
-            Job.status.in_(('completed', 'failed', 'cancelled')),
+            Job.status.in_(('completed', 'cancelled')),
             Job.finished_at >= cutoff,
         )
     ).all()
