@@ -197,13 +197,19 @@ Measured with `python3 scripts/benchmark_contention.py` against a single-slot **
 
 ## How It Compares
 
-| Project | Primary Focus | Local Runtimes | API Gateways | Built-in MCP + CLI | Fair-Share Queue & Explain | Power / Cloud ROI & Grafana |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **GPU Control Center** | Control plane for 1–3+ local/hybrid hosts (Linux, macOS, Windows) | Ollama, LM Studio, ComfyUI, vLLM, llama.cpp *(existing installs)* | OpenAI `/v1` (Chat, Tools, Embeddings, Images) + Anthropic `/v1/messages` + ComfyUI REST | 23 RBAC tools, `uvx` bridge, `gpucc` CLI & Agent Skill | PG queue, SLA, Fair-Share, EWMA/KV affinity, circuit breakers, guards, Dry-Run *(1 slot/host)* | TOU billing, **Cloud Savings ROI**, `/metrics` & Grafana JSON |
-| **llama-swap** | Lightweight on-demand process switcher / proxy | llama.cpp, Ollama, ComfyUI, CLI servers | OpenAI proxy | — | Model swap / TTL / groups | — |
-| **LiteLLM** | Multi-provider LLM API gateway & spend proxy | Cloud APIs + local OpenAI endpoints | Extensive LLM gateway (not a local GPU/ComfyUI host manager) | MCP gateway | Rate limits & fallbacks (no GPU thermals/leases) | Token spend & Prometheus |
-| **GPUStack** | Full GPU cluster & model deployment platform | Managed vLLM, llama-box, VoxBox | OpenAI-compatible API | — | Multi-node placement & autoscaling (heavier footprint) | Cluster GPU monitoring |
-| **gpuq** | Linux multi-GPU VRAM lease & HTTP gate | Ollama, vLLM, ComfyUI via HTTP gate | Passes through to native services | — | Per-GPU VRAM accounting & cooperative yield | — |
+| Capability | **GPU Control Center** | llama-swap | LiteLLM | GPUStack | gpuq |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| Keep existing Ollama / LM Studio / ComfyUI / vLLM installs | ✅ | ✅ | ⚠️ *(proxy only)* | ❌ *(managed)* | ✅ |
+| Multi-host & cross-OS (Linux + macOS + Windows) | ✅ | ❌ | ❌ | ✅ | ❌ *(Linux)* |
+| OpenAI `/v1` + Anthropic `/v1/messages` + ComfyUI API | ✅ | ⚠️ *(OpenAI)* | ⚠️ *(LLM only)* | ⚠️ *(OpenAI)* | ❌ *(pass-through)* |
+| Dynamic Fair-Share queue, SLA, KV-cache & auto-overflow | ✅ *(1 slot/host)* | ❌ | ⚠️ *(rate limits)* | ✅ | ⚠️ *(per-GPU lease)* |
+| Built-in RBAC MCP Server (23 tools) + `gpucc` CLI + Skill | ✅ | ❌ | ⚠️ *(MCP gateway)* | ❌ | ❌ |
+| Explainable routing (`/explain` & Dry-Run simulator) | ✅ | ❌ | ❌ | ❌ | ❌ |
+| Real TOU electricity bills, Cloud ROI & Grafana JSON | ✅ | ❌ | ⚠️ *(API spend)* | ⚠️ *(GPU metrics)* | ❌ |
+| Per-GPU multi-slot VRAM packing / hard reservation | ❌ *(1 slot/host)* | ❌ | ❌ | ✅ | ✅ |
+
+> **Legend**: ✅ Built-in · ⚠️ Partial / different layer · ❌ Not a primary focus.  
+> **Best fit**: Pick **GPU Control Center** if you already run Ollama, LM Studio, ComfyUI, vLLM, or llama.cpp across 1–3+ machines and want one smart gateway + Fair-Share queue + power-cost dashboard without migrating models into a heavy cluster orchestrator.
 
 ---
 

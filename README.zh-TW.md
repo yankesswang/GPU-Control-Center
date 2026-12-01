@@ -195,13 +195,19 @@ GPU Control Center **不是**單純的輪詢代理（round-robin）或靜態監�
 
 ## 與其他工具的差異
 
-| 專案 | 核心定位 | 支援本機執行器 | API 閘道能力 | 內建 MCP ＋ CLI | Fair-Share 佇列與可解釋性 | 電費／省錢 ROI 與 Grafana |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **GPU Control Center** | 1–3+ 台本機／混合 GPU 主機控制平面（Linux / macOS / Windows） | Ollama、LM Studio、ComfyUI、vLLM、llama.cpp *（直連既有安裝）* | OpenAI `/v1`（對話、Tools、Embeddings、生圖）＋ Anthropic `/v1/messages` ＋ ComfyUI REST | 23 RBAC 工具、`uvx` 橋接、`gpucc` CLI 與 Agent Skill | PG 中央佇列、SLA、Fair-Share、EWMA/KV 親和、熔斷器、保護閘與 Dry-Run *（每主機 1 槽）* | TOU 電費、**雲端省錢 ROI**、`/metrics` 與 Grafana JSON |
-| **llama-swap** | 輕量按需切換進程代理 | llama.cpp、Ollama、ComfyUI、CLI 服務 | OpenAI 代理 | — | 模型輪替 / TTL / 群組 | — |
-| **LiteLLM** | 多雲 LLM API 閘道與帳單代理 | 雲端 API ＋ 本機 OpenAI 端點 | 完整 LLM 閘道（非實體 GPU／ComfyUI 主機管理） | MCP 閘道 | 限流與 Fallback（無顯卡溫度／租約） | Token 花費與 Prometheus |
-| **GPUStack** | 完整 GPU 叢集與模型部署平台 | 受管 vLLM、llama-box、VoxBox | OpenAI 相容 API | — | 多節點配置與自動擴縮（叢集較重） | 叢集 GPU 監控 |
-| **gpuq** | Linux 多卡 VRAM 租約與 HTTP Gate | Ollama、vLLM、ComfyUI（透過 HTTP Gate） | 透傳至原服務 | — | 逐卡 VRAM 記帳與協作讓出 | — |
+| 功能項目 | **GPU Control Center** | llama-swap | LiteLLM | GPUStack | gpuq |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| 直連既有 Ollama / LM Studio / ComfyUI / vLLM（免搬模型） | ✅ | ✅ | ⚠️ *(僅代理)* | ❌ *(集中託管)* | ✅ |
+| 多主機跨平台（Linux ＋ macOS ＋ Windows） | ✅ | ❌ | ❌ | ✅ | ❌ *(僅 Linux)* |
+| OpenAI `/v1` ＋ Anthropic `/v1/messages` ＋ ComfyUI API | ✅ | ⚠️ *(OpenAI)* | ⚠️ *(僅 LLM)* | ⚠️ *(OpenAI)* | ❌ *(透傳原服務)* |
+| 動態 Fair-Share 排程、SLA、KV-Cache 與跨機自動溢流 | ✅ *(每機 1 槽)* | ❌ | ⚠️ *(限流轉發)* | ✅ | ⚠️ *(逐卡租約)* |
+| 內建 RBAC MCP Server（23 工具）＋ `gpucc` CLI ＋ Skill | ✅ | ❌ | ⚠️ *(MCP 閘道)* | ❌ | ❌ |
+| 可解釋派工（`/explain` 與 Dry-Run 模擬器） | ✅ | ❌ | ❌ | ❌ | ❌ |
+| 真實時間電價帳單、雲端省錢 ROI 與 Grafana 儀表板 | ✅ | ❌ | ⚠️ *(API 花費)* | ⚠️ *(GPU 監控)* | ❌ |
+| 單機多槽硬性 VRAM 預留 / 併發塞卡 | ❌ *(每機 1 槽)* | ❌ | ❌ | ✅ | ✅ |
+
+> **圖示說明**：✅ 原生支援 · ⚠️ 部分支援或定位不同層 · ❌ 非主打項目。  
+> **最適合情境**：你已經在 1–3+ 台機器上跑著 Ollama / LM Studio / ComfyUI / vLLM / llama.cpp，想保留既有模型與執行器，直接加上統一 AI 閘道、動態排程與電費成本可視化，而不想搬家到重型叢集平台。
 
 ---
 
