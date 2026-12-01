@@ -1,4 +1,4 @@
-import { type ComfyLoadOptions } from '../api';
+import type { ComfyLoadOptions } from '../api';
 
 type ReasoningEffort = '' | 'off' | 'low' | 'medium' | 'high';
 
