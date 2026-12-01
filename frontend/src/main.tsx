@@ -585,7 +585,7 @@ function App() {
                 ]}
               />
             </div>
-            {jobsTab === 'queue' ? <JobsPanel {...jobProps} /> : <SchedulerPanel nodes={data.nodes} models={data.models} onOpenJob={openJob} />}
+            {jobsTab === 'queue' ? <JobsPanel {...jobProps} /> : <SchedulerPanel models={data.models} onOpenJob={openJob} />}
           </>}
           {page==='monitor' && <>
             <div className="gcc-section-tabs">
