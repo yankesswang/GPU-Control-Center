@@ -180,12 +180,12 @@ cd GPU-Control-Center
 ```bash
 git clone https://github.com/yankesswang/GPU-Control-Center.git
 cd GPU-Control-Center
-# 先建立 .env（權限 600）或由 .env.example 調整金鑰
+python3 scripts/ensure_env.py
 docker compose -f compose.ghcr.yaml pull
 docker compose -f compose.ghcr.yaml up -d
 ```
 
-首次啟動會自動建立權限 `600` 的 `.env`、產生隨機資料庫密碼與 `AGENT_TOKEN`、套用全部 Alembic migrations，並驗證所有容器健康檢查。
+`scripts/ensure_env.py` 會建立權限為 `600` 的 `.env` 並產生隨機密鑰，也會為既有檔案補齊缺少的驗證密鑰。API 啟動時會套用 Alembic 遷移。
 
 | 服務 | 預設位址 | 說明 |
 | --- | --- | --- |

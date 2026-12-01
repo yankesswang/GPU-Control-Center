@@ -5,7 +5,7 @@ import { useI18n } from '../i18n';
 import { Skeleton } from './ui';
 import { buildPolicyPayload } from './schedulerPayload';
 import { DecisionLog } from './DecisionLog';
-import { DispatchSimulator } from './DispatchSimulator';
+import { DispatchSimulator, useSimulationModel } from './DispatchSimulator';
 import { SchedulerHealthSection } from './SchedulerHealthSection';
 import { SchedulerPolicyCard } from './SchedulerPolicyCard';
 import { SchedulerSummary } from './SchedulerSummary';
@@ -25,6 +25,7 @@ export function SchedulerPanel({
   const [saving, setSaving] = useState(false);
   const [savedToast, setSavedToast] = useState('');
   const [error, setError] = useState('');
+  const simulationModel = useSimulationModel(models);
 
   // Decision log filter
   const [actionFilter, setActionFilter] = useState<string>('all');
@@ -123,7 +124,7 @@ export function SchedulerPanel({
 
       <SchedulerHealthSection state={state} fairnessWindowS={draft.fairness_window_s} onOpenJob={onOpenJob} />
 
-      <DispatchSimulator models={models} onError={setError} />
+      <DispatchSimulator {...simulationModel} onError={setError} />
 
       <DecisionLog decisions={decisions} actionFilter={actionFilter} onFilter={setActionFilter} onOpenJob={onOpenJob} />
     </section>

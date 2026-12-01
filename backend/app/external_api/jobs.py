@@ -5,12 +5,14 @@ import asyncio
 import base64
 import json
 import time
+from collections.abc import Callable
 from typing import Any
 
 from fastapi import HTTPException
 from fastapi.encoders import jsonable_encoder
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
 
 from .. import db as database
 from ..artifacts import load_artifact_bytes
@@ -32,6 +34,7 @@ def _enqueue_external_job(
     idempotency_key: str | None = None,
     webhook_url: str | None = None,
     webhook_secret: str | None = None,
+    validate_new_job: Callable[[Session], None] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     key: str | None = None
     if idempotency_key is not None:
@@ -58,6 +61,9 @@ def _enqueue_external_job(
                 )
                 if existing is not None:
                     return public_job_dict(existing), True
+
+            if validate_new_job is not None:
+                validate_new_job(db)
 
             allowed, reason = check_admission(
                 db,

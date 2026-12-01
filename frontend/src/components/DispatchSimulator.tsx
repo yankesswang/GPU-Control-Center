@@ -5,11 +5,26 @@ import { useI18n } from '../i18n';
 import { actionBadgeClass, actionLabel, breakdownKeyLabel, cacheHitLabel, modelFitLabel, SLA_OPTIONS } from './schedulerLabels';
 import { buildSimulationBody } from './schedulerPayload';
 
-/** What-if dispatch simulator; owns its form state and reports failures through onError. */
-export function DispatchSimulator({ models, onError }: { models: Model[]; onError: (message: string) => void }) {
-  const { isZh, t, blockerLabel, apiErrorText } = useI18n();
+/** Track the simulator's model from the time the scheduler workspace opens. */
+export function useSimulationModel(models: Model[]) {
   const llmModels = models.filter(m => !m.hidden && (!m.model_type || m.model_type === 'llm'));
   const [simModel, setSimModel] = useState(() => llmModels.find(m => m.available)?.id || llmModels[0]?.id || 'demo.progress');
+
+  useEffect(() => {
+    if (simModel === 'auto') return;
+    if ((!simModel || !llmModels.some(m => m.id === simModel)) && llmModels.length > 0) {
+      setSimModel(llmModels.find(m => m.available)?.id || llmModels[0].id);
+    }
+  }, [llmModels, simModel]);
+
+  return { llmModels, simModel, setSimModel };
+}
+
+/** What-if dispatch simulator; reports failures through onError. */
+export function DispatchSimulator({ llmModels, simModel, setSimModel, onError }: ReturnType<typeof useSimulationModel> & {
+  onError: (message: string) => void;
+}) {
+  const { isZh, t, blockerLabel, apiErrorText } = useI18n();
   const [simSource, setSimSource] = useState('chat-api');
   const [simSla, setSimSla] = useState<SlaClass>('interactive');
   const [simPriority, setSimPriority] = useState('2');
@@ -19,13 +34,6 @@ export function DispatchSimulator({ models, onError }: { models: Model[]; onErro
   const [simSessionId, setSimSessionId] = useState('');
   const [simBusy, setSimBusy] = useState(false);
   const [simResult, setSimResult] = useState<SchedulerSimulationResult | null>(null);
-
-  useEffect(() => {
-    if (simModel === 'auto') return;
-    if ((!simModel || !llmModels.some(m => m.id === simModel)) && llmModels.length > 0) {
-      setSimModel(llmModels.find(m => m.available)?.id || llmModels[0].id);
-    }
-  }, [llmModels, simModel]);
 
   async function runSimulation(e: React.FormEvent) {
     e.preventDefault();

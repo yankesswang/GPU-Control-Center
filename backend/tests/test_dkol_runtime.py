@@ -48,6 +48,19 @@ def test_real_queue_respects_lora_capabilities_idempotency_and_one_host_slot(cli
     assert client.get(f'/api/v1/jobs/{job_id}').json()['status'] == 'cancelled'
 
 
+def test_idempotent_replay_reuses_job_after_host_capability_disappears(client):
+    register(client, 'matching-host', ['dkol:minimax', 'dkol.lora:character'])
+    created = submit(client, lora_id='character')
+    assert created.status_code == 202, created.text
+
+    register(client, 'matching-host', ['dkol:minimax'])
+    replay = submit(client, lora_id='character')
+    assert replay.status_code == 202, replay.text
+    assert replay.json()['reused'] is True
+    assert replay.json()['job_id'] == created.json()['job_id']
+    assert len(client.get('/api/jobs').json()) == 1
+
+
 def test_missing_runner_is_explicit_and_does_not_create_an_unexecutable_job(client):
     response = submit(client)
     assert response.status_code == 503

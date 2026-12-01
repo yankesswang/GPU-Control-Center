@@ -183,12 +183,12 @@ cd GPU-Control-Center
 ```bash
 git clone https://github.com/yankesswang/GPU-Control-Center.git
 cd GPU-Control-Center
-# First initialize .env secrets (chmod 600) or copy .env.example -> .env
+python3 scripts/ensure_env.py
 docker compose -f compose.ghcr.yaml pull
 docker compose -f compose.ghcr.yaml up -d
 ```
 
-First startup automatically creates a `chmod 600` `.env` with random database and `AGENT_TOKEN` secrets, runs all Alembic migrations, and verifies container health.
+`scripts/ensure_env.py` creates a new `.env` with permissions `600` and random secrets, or adds missing authentication secrets to an existing file. The API applies Alembic migrations on startup.
 
 | Service | Default URL | Notes |
 | --- | --- | --- |

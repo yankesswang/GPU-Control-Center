@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy import func, select
+from sqlalchemy.orm import Session
 
 from .. import cluster_service, job_service
 from .. import db as database
@@ -78,18 +79,23 @@ def enqueue_dkol_image(
     params = {'task_type': 'dkol_image', 'dkol_params': body.params,
               'required_capabilities': sorted(set(required)), 'sla_class': 'interactive',
               'prompt': str(body.params.get('prompt') or '')[:4000]}
-    with database.Session() as db:
-        hosts = db.scalars(select(Node)).all()
-        if not any({body.model, *required}.issubset(set(n.capabilities or [])) for n in hosts):
-            raise ApiError(503, 'dkol_capability_unavailable', 'No host reports the Digital KOL runner, model, LoRA or pose capability this request needs.')
     if body.reference_image:
         try:
             base64.b64decode(body.reference_image, validate=True)
         except (ValueError, TypeError) as exc:
             raise HTTPException(422, 'Invalid base64 reference image') from exc
         params['reference_image'] = body.reference_image
-    job, reused = _enqueue_external_job(name=body.name, source=_resolve_source(caller, body.source),
-        model=body.model, priority=0, parameters=params, sla_class='interactive', idempotency_key=idempotency_key)
+
+    def validate_host_capabilities(db: Session) -> None:
+        required_capabilities = {body.model, *required}
+        if not any(required_capabilities.issubset(capabilities or []) for capabilities in db.scalars(select(Node.capabilities))):
+            raise ApiError(503, 'dkol_capability_unavailable', 'No host reports the Digital KOL runner, model, LoRA or pose capability this request needs.')
+
+    job, reused = _enqueue_external_job(
+        name=body.name, source=_resolve_source(caller, body.source), model=body.model,
+        priority=0, parameters=params, sla_class='interactive', idempotency_key=idempotency_key,
+        validate_new_job=validate_host_capabilities,
+    )
     return {'job_id': job['id'], 'job': job, 'reused': reused}
 
 
