@@ -21,6 +21,9 @@ class ChatMessage(BaseModel):
     role: str = Field(min_length=1, max_length=32)
     content: str | list[Any] | None = ''
     images: list[str] | None = None
+    name: str | None = Field(default=None, max_length=128)
+    tool_calls: list[dict[str, Any]] | None = None
+    tool_call_id: str | None = Field(default=None, max_length=128)
 
 
 class OpenAIChatRequest(BaseModel):
@@ -38,6 +41,9 @@ class OpenAIChatRequest(BaseModel):
     stop: str | list[str] | None = None
     stream: bool = False
     response_format: dict[str, Any] | None = None
+    tools: list[dict[str, Any]] | None = Field(default=None, max_length=128)
+    tool_choice: str | dict[str, Any] | None = None
+    parallel_tool_calls: bool | None = None
     reasoning_effort: str | None = Field(default=None, max_length=32)
     think: bool | None = None
     num_ctx: int | None = Field(default=None, ge=256, le=262144)
@@ -54,6 +60,57 @@ class OpenAIChatRequest(BaseModel):
     timeout_seconds: float | None = Field(default=None, ge=5.0, le=600.0)
     webhook_url: str | None = Field(default=None, max_length=1000)
     webhook_secret: str | None = Field(default=None, max_length=256)
+
+
+class OpenAIEmbeddingRequest(BaseModel):
+    model: str = Field(default='auto', max_length=120)
+    input: str | list[str]
+    encoding_format: Literal['float', 'base64'] = 'float'
+    dimensions: int | None = Field(default=None, ge=1, le=16384)
+    user: str | None = Field(default=None, max_length=128)
+    # Optional GCC scheduling extensions
+    name: str | None = Field(default=None, max_length=120)
+    source: str | None = Field(default=None, max_length=80)
+    priority: int | None = Field(default=None, ge=0, le=10)
+    sla_class: SlaClass | None = None
+    deadline_seconds: int | None = Field(default=None, ge=5, le=86400)
+    preferred_node_id: str | None = Field(default=None, max_length=100)
+    allow_defer: bool | None = None
+    timeout_seconds: float | None = Field(default=None, ge=5.0, le=600.0)
+
+
+class AnthropicMessageRequest(BaseModel):
+    model: str = Field(default='auto', max_length=120)
+    max_tokens: int = Field(default=1024, ge=1, le=32768)
+    messages: list[dict[str, Any]] = Field(min_length=1, max_length=200)
+    system: str | list[dict[str, Any]] | None = None
+    temperature: float | None = Field(default=None, ge=0.0, le=2.0)
+    top_p: float | None = Field(default=None, ge=0.0, le=1.0)
+    top_k: int | None = Field(default=None, ge=0, le=500)
+    stop_sequences: list[str] | None = None
+    stream: bool = False
+    tools: list[dict[str, Any]] | None = Field(default=None, max_length=128)
+    tool_choice: dict[str, Any] | None = None
+    thinking: dict[str, Any] | None = None
+    metadata: dict[str, Any] | None = None
+    # Optional GCC scheduling extensions
+    name: str | None = Field(default=None, max_length=120)
+    source: str | None = Field(default=None, max_length=80)
+    priority: int | None = Field(default=None, ge=0, le=10)
+    sla_class: SlaClass | None = None
+    deadline_seconds: int | None = Field(default=None, ge=5, le=86400)
+    preferred_node_id: str | None = Field(default=None, max_length=100)
+    fallback_models: list[str] | None = Field(default=None, max_length=5)
+    allow_defer: bool | None = None
+    session_id: str | None = Field(default=None, max_length=128)
+    timeout_seconds: float | None = Field(default=None, ge=5.0, le=600.0)
+
+
+class AnthropicCountTokensRequest(BaseModel):
+    model: str = Field(default='auto', max_length=120)
+    messages: list[dict[str, Any]] = Field(default_factory=list, max_length=200)
+    system: str | list[dict[str, Any]] | None = None
+    tools: list[dict[str, Any]] | None = None
 
 
 class OpenAIImageRequest(BaseModel):

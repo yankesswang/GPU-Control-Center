@@ -4,6 +4,7 @@ from datetime import timedelta
 from fastapi import Request
 
 from . import ssh_telemetry as ssh_mod
+from .runtime_autostart import remote_status
 from .host_auth import (
     get_node_unlock_expiry,
 )
@@ -35,6 +36,10 @@ def node_dict(node, request: Request | None = None):
     data['auth_required'] = bool(node.auth_password_hash)
     data['auth_unlocked'] = expires_at is not None
     data['auth_unlock_expires_at'] = expires_at
+    data['runtime_autostart'] = bool(node.runtime_autostart) if node.runtime_autostart is not None else True
+    data['runtime_autostart_state'] = (
+        remote_status(node.id) if node.connection_host else (node.metrics or {}).get('runtime_autostart')
+    )
     data['status'] = 'offline' if node.last_seen < now() - timedelta(seconds=20) else ('maintenance' if node.maintenance else 'online')
     if node.connection_host and not any(node.metrics.get(p, {}).get('status') == 'online' for p in ('lmstudio', 'ollama', 'comfyui', 'vllm', 'llamacpp')):
         data['status'] = 'offline'

@@ -38,7 +38,7 @@ export interface ComfyLoadOptions {
   clip_device?: 'default' | 'cpu';
 }
 export interface LoadedModel { instance_id?: string; name: string; size_bytes: number | null; vram_bytes: number | null; configured_placement?: ConfiguredPlacement | null; load_config?: LmStudioLoadConfig | null; observed_gpus?: ObservedGpu[]; observed_status?: 'observed' | 'cpu_only' | 'unmatched' | 'ambiguous' | 'unavailable' }
-export interface Node { ssh_telemetry?: {connected:boolean;sampled_at:string|null;platform:'linux'|'darwin'|'windows'|null;auth_mode?:'key'|'password'|null;auto_connect?:boolean;username?:string|null;port?:number;last_error?:string|null}; connection_host?:string|null; connection_services?:Record<string,string>; auth_required?:boolean; auth_unlocked?:boolean; auth_unlock_expires_at?:string|null; id: string; name: string; mode: 'demo' | 'host'; default_runtime: LlmRuntime; model_aliases?: Record<string, string>; model_notes?: Record<string, {summary?: string; tags?: string[]}>; hidden_models?: string[]; status: string; maintenance: boolean; last_seen: string; capabilities: string[]; model_catalog?: Model[]; metrics: {simulated?: boolean; cpu_percent?: number; ram_percent?: number; ram_total_gb?: number; disk_percent?: number | null; disk_total_bytes?:number|null; disk_used_bytes?:number|null; disk_free_bytes?:number|null; gpus?: GPU[]; ollama?: RuntimeStatus; lmstudio?: RuntimeStatus; vllm?: RuntimeStatus; llamacpp?: RuntimeStatus; comfyui?: ComfyStatus} }
+export interface Node { ssh_telemetry?: {connected:boolean;sampled_at:string|null;platform:'linux'|'darwin'|'windows'|null;auth_mode?:'key'|'password'|null;auto_connect?:boolean;username?:string|null;port?:number;last_error?:string|null}; connection_host?:string|null; connection_services?:Record<string,string>; auth_required?:boolean; auth_unlocked?:boolean; auth_unlock_expires_at?:string|null; id: string; name: string; mode: 'demo' | 'host'; default_runtime: LlmRuntime; runtime_autostart?: boolean; runtime_autostart_state?: {runtime: string; result: 'starting'|'started'|'not_installed'|'failed'|'skipped'|string; detail?: string|null; attempted_at: string} | null; model_aliases?: Record<string, string>; model_notes?: Record<string, {summary?: string; tags?: string[]}>; hidden_models?: string[]; status: string; maintenance: boolean; last_seen: string; capabilities: string[]; model_catalog?: Model[]; metrics: {simulated?: boolean; cpu_percent?: number; ram_percent?: number; ram_total_gb?: number; disk_percent?: number | null; disk_total_bytes?:number|null; disk_used_bytes?:number|null; disk_free_bytes?:number|null; gpus?: GPU[]; ollama?: RuntimeStatus; lmstudio?: RuntimeStatus; vllm?: RuntimeStatus; llamacpp?: RuntimeStatus; comfyui?: ComfyStatus} }
 export type SlaClass = 'realtime' | 'interactive' | 'standard' | 'batch' | 'background';
 export interface GeneratedImageArtifact {
   artifact_id?: string;
@@ -946,6 +946,38 @@ export interface EnergyAnalytics {
       budget_utilization_pct: number | null;
       projected_days_to_budget: number | null;
     };
+  };
+  cloud_savings?: {
+    currency: string;
+    fx_rate_per_usd: number;
+    total_workloads: number;
+    llm_jobs: number;
+    embedding_jobs: number;
+    image_jobs: number;
+    prompt_tokens: number;
+    completion_tokens: number;
+    total_tokens: number;
+    embedding_tokens: number;
+    images_generated: number;
+    cloud_equivalent_usd: number;
+    cloud_equivalent_cost: number;
+    electricity_cost: number;
+    net_savings: number;
+    savings_pct: number | null;
+    roi_multiple: number | null;
+    breakdown: {
+      llm_input_cost: number;
+      llm_output_cost: number;
+      embedding_cost: number;
+      image_cost: number;
+    };
+    reference_rates_usd: {
+      llm_input_per_1m: number;
+      llm_output_per_1m: number;
+      embedding_per_1m: number;
+      image_each: number;
+    };
+    estimated: boolean;
   };
   timeseries: EnergyTimeseriesPoint[];
   heatmap: { max_w: number; days: { day: number; hours: EnergyHeatmapCell[] }[] };

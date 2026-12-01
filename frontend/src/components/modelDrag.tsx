@@ -285,10 +285,14 @@ export function evaluateGpuDrop(
       insufficientVram: false,
     };
   }
+  const observedGpus = Object.keys(payload.observedMbByGpu).map(Number);
+  const onlyOnTarget = payload.provider === 'lmstudio'
+    && !payload.pinnedGpuIndices?.length
+    && observedGpus.length === 1
+    && observedGpus[0] === targetGpuIndex;
   if (
     payload.isLoaded &&
-    payload.pinnedGpuIndices?.length === 1 &&
-    payload.pinnedGpuIndices[0] === targetGpuIndex
+    ((payload.pinnedGpuIndices?.length === 1 && payload.pinnedGpuIndices[0] === targetGpuIndex) || onlyOnTarget)
   ) {
     return {
       allowed: false,

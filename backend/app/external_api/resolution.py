@@ -34,6 +34,37 @@ RUNTIME_SORT_ORDER: dict[str, int] = {
 
 _SIZE_RE = re.compile(r'^\s*(\d{2,4})\s*[xX]\s*(\d{2,4})\s*$')
 
+_CAPABILITY_ALIASES: dict[str, str] = {
+    'auto:fast': 'fast',
+    'fast': 'fast',
+    'auto:coding': 'coding',
+    'coding': 'coding',
+    'code': 'coding',
+    'auto:reasoning': 'reasoning',
+    'reasoning': 'reasoning',
+    'auto:vision': 'vision',
+    'vision': 'vision',
+}
+
+_CAPABILITY_HINTS: dict[str, tuple[str, ...]] = {
+    'coding': ('coder', 'codellama', 'starcoder', 'codestral', 'devstral', 'deepseek-coder', 'qwen2.5-coder', 'qwen3-coder'),
+    'vision': ('-vl', '_vl', 'vl:', 'vision', 'llava', 'pixtral', 'minicpm-v', 'internvl', 'moondream', 'gemma3', 'qwen2.5vl', 'qwen3vl'),
+    'reasoning': ('-r1', 'r1:', 'qwq', 'reason', 'think', 'gpt-oss', 'deepseek-r1'),
+    'fast': ('mini', 'nano', 'flash', 'tiny', 'small', 'haiku'),
+}
+_FAST_SMALL_SIZE_RE = re.compile(r'(?:^|[^0-9])(?:[0-9]\.[0-9]|[1-9])b(?:[^0-9a-z]|$)')
+
+
+def _matches_capability_alias(spec: dict[str, Any], capability: str) -> bool:
+    haystack = ' '.join(
+        str(spec.get(k) or '')
+        for k in ('id', 'name', 'display_name', 'runtime_model', 'description')
+    ).lower()
+    if capability == 'fast' and _FAST_SMALL_SIZE_RE.search(haystack):
+        return True
+    hints = _CAPABILITY_HINTS.get(capability, ())
+    return any(h in haystack for h in hints)
+
 
 SlaClass = Literal['realtime', 'interactive', 'standard', 'batch', 'background']
 
@@ -150,7 +181,8 @@ def _resolve_llm_candidates(
         )
 
     req = (requested or '').strip()
-    if not req or req.lower() == 'auto':
+    cap_alias = _CAPABILITY_ALIASES.get(req.lower())
+    if not req or req.lower() == 'auto' or (cap_alias is not None and req not in {m['id'] for m in catalog}):
         candidates = [
             m for m in catalog
             if m.get('available')
@@ -161,6 +193,10 @@ def _resolve_llm_candidates(
         ]
         if not candidates:
             raise HTTPException(503, 'No available LLM model on online hosts')
+        if cap_alias is not None:
+            specialized = [m for m in candidates if _matches_capability_alias(m, cap_alias)]
+            if specialized:
+                candidates = specialized
         candidates.sort(key=sort_key)
         candidate_ids = [m['id'] for m in candidates]
         with database.Session() as db:
@@ -215,6 +251,80 @@ def _resolve_llm_candidates(
 def _resolve_llm_model(requested: str | None) -> str:
     primary, _ = _resolve_llm_candidates(requested)
     return primary
+
+
+def _resolve_embedding_candidates(
+    requested: str | None,
+    *,
+    source: str = 'api',
+    preferred_node_id: str | None = None,
+) -> tuple[str, list[str]]:
+    """Resolve an embedding request into (primary_model_id, candidate_model_ids)."""
+    catalog = cluster_service.list_models()
+    _, preferred_runtimes = _online_nodes_snapshot()
+
+    def sort_key(m: dict[str, Any]) -> tuple[int, int, int, str]:
+        matches_pref = any(preferred_runtimes.get(nid) == m.get('runtime') for nid in (m.get('nodes') or []))
+        return (
+            0 if m.get('available') else 1,
+            0 if matches_pref else 1,
+            RUNTIME_SORT_ORDER.get(str(m.get('runtime') or ''), 99),
+            m['id'],
+        )
+
+    req = (requested or '').strip()
+    if not req or req.lower() == 'auto':
+        candidates = [
+            m for m in catalog
+            if m.get('available')
+            and not m.get('hidden')
+            and m.get('runtime') in TEXT_RUNTIMES
+            and m.get('model_type') == 'embedding'
+        ]
+        if not candidates:
+            raise HTTPException(503, 'No available embedding model on online hosts')
+        candidates.sort(key=sort_key)
+        candidate_ids = [m['id'] for m in candidates]
+        with database.Session() as db:
+            primary = pick_best_candidate_model(
+                db, candidate_ids, source=source, preferred_node_id=preferred_node_id
+            )
+        ordered = [primary] + [mid for mid in candidate_ids if mid != primary]
+        return primary, ordered
+
+    by_id = {m['id']: m for m in catalog}
+    if req in by_id:
+        spec = by_id[req]
+        if spec.get('runtime') not in TEXT_RUNTIMES or spec.get('model_type') not in ('embedding', 'llm'):
+            raise HTTPException(422, f"Model '{req}' does not support embeddings")
+        return spec['id'], [spec['id']]
+
+    req_norm = normalize_model_key(req)
+    embed_matches = [
+        m for m in catalog
+        if m.get('runtime') in TEXT_RUNTIMES
+        and m.get('model_type') == 'embedding'
+        and (
+            req in {m.get('name'), m.get('display_name'), m.get('runtime_model')}
+            or (req_norm and normalize_model_key(m.get('id')) == req_norm)
+        )
+    ]
+    if embed_matches:
+        embed_matches.sort(key=sort_key)
+        candidate_ids = [m['id'] for m in embed_matches]
+        if len(candidate_ids) > 1:
+            with database.Session() as db:
+                primary = pick_best_candidate_model(
+                    db, candidate_ids, source=source, preferred_node_id=preferred_node_id
+                )
+            ordered = [primary] + [mid for mid in candidate_ids if mid != primary]
+            return primary, ordered
+        return candidate_ids[0], candidate_ids
+
+    raise HTTPException(
+        422,
+        f"Unknown embedding model: '{req}'. Query GET /v1/models or GET /api/v1/models for available models.",
+    )
 
 
 def _resolve_image_model(requested: str | None, *, is_workflow: bool = False) -> str:

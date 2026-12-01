@@ -210,6 +210,24 @@ async def _stream_openai_chat(job_id: str, model_label: str, timeout_seconds: fl
         status = snap.get('status')
         if status == 'completed':
             result = _as_dict(snap.get('result'))
+            raw_tool_calls = result.get('tool_calls')
+            tool_calls = raw_tool_calls if isinstance(raw_tool_calls, list) and raw_tool_calls else []
+            if tool_calls:
+                streamed_calls = [
+                    {
+                        'index': idx,
+                        'id': str(tc.get('id') or f'call_{idx}'),
+                        'type': str(tc.get('type') or 'function'),
+                        'function': {
+                            'name': str((tc.get('function') or {}).get('name') or ''),
+                            'arguments': str((tc.get('function') or {}).get('arguments') or '{}'),
+                        },
+                    }
+                    for idx, tc in enumerate(tool_calls)
+                    if isinstance(tc, dict)
+                ]
+                if streamed_calls:
+                    yield _chunk({'tool_calls': streamed_calls})
             prompt_tokens = int(result.get('prompt_tokens') or 0)
             completion_tokens = int(result.get('completion_tokens') or result.get('tokens_generated') or 0)
             usage = {
@@ -217,7 +235,8 @@ async def _stream_openai_chat(job_id: str, model_label: str, timeout_seconds: fl
                 'completion_tokens': completion_tokens,
                 'total_tokens': prompt_tokens + completion_tokens,
             }
-            yield _chunk({}, finish_reason='stop', usage=usage)
+            finish_reason = str(result.get('finish_reason') or ('tool_calls' if tool_calls else 'stop'))
+            yield _chunk({}, finish_reason=finish_reason, usage=usage)
             yield 'data: [DONE]\n\n'
             return
         if status in ('failed', 'cancelled', 'unknown'):

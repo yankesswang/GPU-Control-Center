@@ -504,10 +504,8 @@ function App() {
               const defaultRt = (['ollama', 'lmstudio', 'vllm', 'llamacpp'].includes(node.default_runtime) ? node.default_runtime : 'lmstudio') as 'lmstudio' | 'ollama' | 'vllm' | 'llamacpp';
               const activeRuntimeTab = modelTabByNode[node.id] || defaultRt;
               const handleRuntimeTab = (next: 'lmstudio' | 'ollama' | 'comfyui' | 'vllm' | 'llamacpp') => {
+                // Browsing a runtime tab must not change the host's default; that is an explicit setting.
                 setModelTabByNode(prev => ({ ...prev, [node.id]: next }));
-                if (next !== 'comfyui' && node.default_runtime !== next) {
-                  void action(`/nodes/${node.id}/default-runtime`, 'PATCH', { runtime: next });
-                }
               };
               const runtimePanel = activeRuntimeTab === 'comfyui' && node.mode !== 'demo' ? (
                 <ComfyPanel node={node} jobs={data.jobs} busy={busy} onAction={triggerModelAction} onRename={renameModel} onHiddenChange={updateHiddenModels} onNoteChange={updateModelNote}/>

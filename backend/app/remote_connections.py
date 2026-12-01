@@ -51,6 +51,7 @@ async def supervise_remote_connections():
     if os.getenv('ENABLE_REMOTE_WORKERS', 'true').lower() != 'true':
         return
     workers = {}
+    signatures: dict[str, str] = {}
     while True:
         try:
             # A session advisory lock allows only one API process to supervise.
@@ -68,15 +69,22 @@ async def supervise_remote_connections():
                         for node_id in list(workers):
                             if node_id not in ids:
                                 await stop_worker(workers.pop(node_id))
+                                signatures.pop(node_id, None)
                         for node in nodes:
+                            signature = json.dumps(node.connection_services or {}, sort_keys=True)
+                            if node.id in workers and workers[node.id].returncode is None and signatures.get(node.id) != signature:
+                                # A newly registered runtime (e.g. by autostart) needs a worker with its URL.
+                                await stop_worker(workers.pop(node.id))
                             if node.id not in workers or workers[node.id].returncode is not None:
                                 workers[node.id] = await asyncio.create_subprocess_exec(
                                     sys.executable, '-m', 'app.agent', '--mode', 'host', env=worker_environment(node))
+                                signatures[node.id] = signature
                         await asyncio.sleep(2)
                 finally:
                     for process in workers.values():
                         await stop_worker(process)
                     workers.clear()
+                    signatures.clear()
                     lease.execute(text('SELECT pg_advisory_unlock(714289900)'))
                     lease.commit()
         except asyncio.CancelledError:

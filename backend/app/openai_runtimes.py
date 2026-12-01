@@ -283,6 +283,54 @@ def _extract_usage(usage: Any, prompt_tokens: int | None, completion_tokens: int
     return prompt_tokens, completion_tokens
 
 
+def _merge_stream_tool_calls(acc: dict[int, dict[str, Any]], raw_calls: Any) -> None:
+    if not isinstance(raw_calls, list):
+        return
+    for pos, tc in enumerate(raw_calls):
+        if not isinstance(tc, dict):
+            continue
+        raw_idx = tc.get('index')
+        idx = raw_idx if isinstance(raw_idx, int) and not isinstance(raw_idx, bool) else pos
+        entry = acc.setdefault(
+            idx,
+            {'id': '', 'type': 'function', 'function': {'name': '', 'arguments': ''}},
+        )
+        if isinstance(tc.get('id'), str) and tc['id']:
+            entry['id'] = tc['id']
+        if isinstance(tc.get('type'), str) and tc['type']:
+            entry['type'] = tc['type']
+        fn = tc.get('function')
+        if isinstance(fn, dict):
+            if isinstance(fn.get('name'), str) and fn['name']:
+                entry['function']['name'] += fn['name']
+            if isinstance(fn.get('arguments'), str) and fn['arguments']:
+                entry['function']['arguments'] += fn['arguments']
+
+
+def _finalize_tool_calls(acc: dict[int, dict[str, Any]]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for pos, idx in enumerate(sorted(acc.keys())):
+        item = acc[idx]
+        fn = item.get('function') or {}
+        name = str(fn.get('name') or '').strip()
+        if not name:
+            continue
+        call_id = str(item.get('id') or '').strip() or f'call_{pos}'
+        raw_args = fn.get('arguments')
+        if isinstance(raw_args, dict):
+            args_str = json.dumps(raw_args, ensure_ascii=False)
+        elif isinstance(raw_args, str):
+            args_str = raw_args
+        else:
+            args_str = '{}'
+        out.append({
+            'id': call_id,
+            'type': str(item.get('type') or 'function'),
+            'function': {'name': name, 'arguments': args_str},
+        })
+    return out
+
+
 def generate_openai_compat(
     client: httpx.Client,
     job: dict[str, Any],
@@ -322,6 +370,13 @@ def generate_openai_compat(
     response_format = params.get('response_format')
     if isinstance(response_format, dict) and response_format:
         payload['response_format'] = response_format
+    raw_tools = params.get('tools')
+    if isinstance(raw_tools, list) and raw_tools:
+        payload['tools'] = raw_tools
+        if params.get('tool_choice') is not None:
+            payload['tool_choice'] = params['tool_choice']
+        if isinstance(params.get('parallel_tool_calls'), bool):
+            payload['parallel_tool_calls'] = params['parallel_tool_calls']
     apply_openai_reasoning_controls(payload, params)
 
     raw_timeout = params.get('timeout_seconds', 180)
@@ -342,6 +397,8 @@ def generate_openai_compat(
 
     text = ''
     thinking = ''
+    tool_calls_acc: dict[int, dict[str, Any]] = {}
+    finish_reason: str | None = None
     chunks = 0
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
@@ -351,7 +408,7 @@ def generate_openai_compat(
     cancel = False
 
     def _consume_response(req_payload: dict[str, Any]) -> bool:
-        nonlocal text, thinking, chunks, prompt_tokens, completion_tokens, last, first_token_at, done, cancel
+        nonlocal text, thinking, finish_reason, chunks, prompt_tokens, completion_tokens, last, first_token_at, done, cancel
         with client.stream(
             'POST',
             '/v1/chat/completions',
@@ -374,10 +431,14 @@ def generate_openai_compat(
                 for choice in part.get('choices') or []:
                     if not isinstance(choice, dict):
                         continue
+                    if isinstance(choice.get('finish_reason'), str):
+                        finish_reason = choice['finish_reason']
                     msg = choice.get('message') or choice.get('delta') or {}
                     if isinstance(msg, dict):
                         text += msg.get('content') or ''
                         thinking += msg.get('reasoning_content') or msg.get('reasoning') or ''
+                        if msg.get('tool_calls'):
+                            _merge_stream_tool_calls(tool_calls_acc, msg['tool_calls'])
                 prompt_tokens, completion_tokens = _extract_usage(
                     part.get('usage'), prompt_tokens, completion_tokens
                 )
@@ -403,13 +464,18 @@ def generate_openai_compat(
                 for choice in part.get('choices') or []:
                     if not isinstance(choice, dict):
                         continue
+                    if isinstance(choice.get('finish_reason'), str):
+                        finish_reason = choice['finish_reason']
                     delta = choice.get('delta') or {}
                     if isinstance(delta, dict):
                         content_piece = delta.get('content') or ''
                         reasoning_piece = delta.get('reasoning_content') or delta.get('reasoning') or ''
+                        tc_piece = delta.get('tool_calls')
                         text += content_piece
                         thinking += reasoning_piece
-                        if content_piece or reasoning_piece:
+                        if tc_piece:
+                            _merge_stream_tool_calls(tool_calls_acc, tc_piece)
+                        if content_piece or reasoning_piece or tc_piece:
                             if first_token_at is None:
                                 first_token_at = time.monotonic()
                             chunks += 1
@@ -442,11 +508,15 @@ def generate_openai_compat(
         raise ExecutionUncertain(f'{label} 未回報串流完成，保留工作槽。')
 
     elapsed_s = max(0.001, time.monotonic() - started)
+    final_tool_calls = _finalize_tool_calls(tool_calls_acc)
+    effective_finish_reason = finish_reason or ('tool_calls' if final_tool_calls else 'stop')
     state: dict[str, Any] = {
         'phase': 'cancelled' if cancel else 'completed',
         'text': text,
         'thinking': thinking,
     }
+    if final_tool_calls:
+        state['tool_calls'] = final_tool_calls
     if completion_tokens is not None:
         state['tokens_generated'] = completion_tokens
 
@@ -461,6 +531,7 @@ def generate_openai_compat(
         'model': raw_model,
         'text': text,
         'thinking': thinking,
+        'finish_reason': effective_finish_reason,
         'prompt_tokens': prompt_tokens,
         'completion_tokens': completion_tokens,
         'tokens_generated': completion_tokens,
@@ -469,10 +540,112 @@ def generate_openai_compat(
         'tokens_per_second': tokens_per_second,
         'residency_policy': f'managed_by_{runtime_name}',
     }
+    if final_tool_calls:
+        result['tool_calls'] = final_tool_calls
     report(
         status='cancelled' if cancel else 'completed',
         progress=100,
         runtime_state=state,
         message=f'{label} 已確認本次生成結束。',
         result=result,
+    )
+
+
+def embed_openai_compat(
+    client: httpx.Client,
+    job: dict[str, Any],
+    report: Callable,
+    *,
+    runtime_name: str,
+) -> None:
+    """Execute an OpenAI-compatible embedding request against LM Studio, vLLM, or llama.cpp."""
+    model_full = job['model']
+    raw_model = model_full.split(':', 1)[1] if ':' in model_full else model_full
+    params = job.get('parameters') if isinstance(job.get('parameters'), dict) else {}
+    label = {
+        'lmstudio': 'LM Studio',
+        'vllm': 'vLLM',
+        'llamacpp': 'llama.cpp',
+    }.get(runtime_name, runtime_name)
+
+    raw_input = params.get('input')
+    if isinstance(raw_input, str):
+        inputs = [raw_input]
+    elif isinstance(raw_input, list) and raw_input:
+        inputs = [str(item) for item in raw_input]
+    else:
+        raise ValueError('Embedding input must be a non-empty string or list of strings')
+
+    payload: dict[str, Any] = {
+        'model': raw_model,
+        'input': inputs if len(inputs) > 1 else inputs[0],
+    }
+    dimensions = params.get('dimensions')
+    if isinstance(dimensions, int) and not isinstance(dimensions, bool) and dimensions > 0:
+        payload['dimensions'] = dimensions
+
+    raw_timeout = params.get('timeout_seconds', 120)
+    timeout_s = max(10.0, min(600.0, float(raw_timeout))) if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool) and raw_timeout > 0 else 120.0
+
+    ack = report(
+        status='running',
+        progress=10,
+        runtime_state={'phase': 'embedding'},
+        message=f'正在透過 {label} 計算向量嵌入。',
+    )
+    if ack.get('status') == 'cancelling':
+        report(status='cancelled', progress=0, message=f'尚未送出 {label} 嵌入請求，已取消。')
+        return
+
+    started = time.monotonic()
+    try:
+        response = client.post(
+            '/v1/embeddings',
+            json=payload,
+            timeout=httpx.Timeout(timeout_s, connect=5),
+        )
+        if response.is_error:
+            response.read()
+        response.raise_for_status()
+        body = response.json()
+    except httpx.HTTPStatusError:
+        raise
+    except (httpx.RequestError, ValueError, TypeError) as exc:
+        raise ExecutionUncertain(f'{label} 嵌入請求連線中斷，無法確認執行狀態。') from exc
+
+    if not isinstance(body, dict) or not isinstance(body.get('data'), list):
+        raise ValueError(f'{label} 回傳無效的 embeddings 格式')
+
+    embeddings: list[list[float]] = []
+    for item in sorted(
+        (entry for entry in body['data'] if isinstance(entry, dict)),
+        key=lambda e: int(e.get('index', 0)),
+    ):
+        vec = item.get('embedding')
+        if not isinstance(vec, list):
+            raise ValueError(f'{label} 回傳無效的向量內容')
+        embeddings.append([float(v) for v in vec])
+
+    usage = body.get('usage') if isinstance(body.get('usage'), dict) else {}
+    prompt_tokens = usage.get('prompt_tokens')
+    if not isinstance(prompt_tokens, int) or isinstance(prompt_tokens, bool):
+        prompt_tokens = sum(max(1, len(text) // 4) for text in inputs)
+    elapsed_ms = round(max(0.001, time.monotonic() - started) * 1000)
+
+    report(
+        status='completed',
+        progress=100,
+        runtime_state={'phase': 'completed'},
+        message=f'{label} 向量嵌入完成（{len(embeddings)} 筆）。',
+        result={
+            'simulated': False,
+            'runtime': runtime_name,
+            'model': raw_model,
+            'task_type': 'embedding',
+            'embeddings': embeddings,
+            'dimensions': len(embeddings[0]) if embeddings else 0,
+            'prompt_tokens': prompt_tokens,
+            'total_tokens': prompt_tokens,
+            'total_duration_ms': elapsed_ms,
+        },
     )

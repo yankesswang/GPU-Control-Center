@@ -24,13 +24,14 @@ from .local_runtime import (
     generate_direct_llama,
 )
 from .openai_runtimes import (
+    embed_openai_compat,
     generate_openai_compat,
     llamacpp_inventory,
     vllm_inventory,
 )
 from .placement import attach_gpu_other_processes, collect_gpu_processes, merge_comfyui_active_models
 from .platform_telemetry import collect_host_metrics
-from .runtimes import discover_ollama, resident_ollama, control_ollama, generate_ollama, ExecutionUncertain
+from .runtimes import discover_ollama, resident_ollama, control_ollama, generate_ollama, embed_ollama, ExecutionUncertain
 from .services import (
     lmstudio_inventory,
     control_lmstudio,
@@ -46,6 +47,7 @@ from .vram_handoff import maybe_handoff_vram
 from .model_storage import inventory as storage_inventory, delete_file, require_idle
 from .resource_recovery import execute_resource_recovery, is_local_runtime_url
 from . import dkol_runtime
+from .runtime_autostart import LocalAutostart
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
 log = logging.getLogger('agent')
@@ -121,6 +123,9 @@ def main():
     llamacpp_headers = {'Authorization': 'Bearer ' + os.environ['LLAMACPP_API_KEY']} if os.getenv('LLAMACPP_API_KEY') else {}
     llama_manager = LocalLlamaManager()
     atexit.register(llama_manager.shutdown_all)
+    # Remote workers never start runtimes; the central API does that over SSH.
+    autostart = None if remote else LocalAutostart({'lmstudio': lmstudio_url, 'ollama': ollama_url})
+    node_settings = [None]
 
     def _handle_signal(_signum, _frame):
         stop.set()
@@ -340,11 +345,21 @@ def main():
                                 (d.get('torch_vram_total') or 0) > 0 for d in comfy_metrics.get('devices') or [])),
                         }
                         capabilities.append('resource.recovery')
+                        if autostart is not None:
+                            autostart.maybe_start(node_settings[0], metrics)
+                            metrics['runtime_autostart'] = autostart.status()
                     with heartbeat_epoch_lock:
                         stale_snapshot = heartbeat_epoch[0] != sample_epoch
                     if stale_snapshot:
                         continue
-                    central.put(f'/api/agent/nodes/{node_id}', json={'name': node_name, 'mode': args.mode, 'capabilities': capabilities, 'model_catalog': catalog, 'metrics': metrics}).raise_for_status()
+                    reply = central.put(f'/api/agent/nodes/{node_id}', json={'name': node_name, 'mode': args.mode, 'capabilities': capabilities, 'model_catalog': catalog, 'metrics': metrics})
+                    reply.raise_for_status()
+                    try:
+                        settings = reply.json().get('settings')
+                        if isinstance(settings, dict):
+                            node_settings[0] = settings
+                    except ValueError:
+                        pass
                 except Exception as exc:
                     log.warning('Heartbeat failed: %s', type(exc).__name__)
                 if not stop.is_set():
@@ -477,6 +492,9 @@ def main():
                             with httpx.Client(base_url=ollama_url, timeout=httpx.Timeout(30, connect=5), trust_env=not remote) as runtime:
                                 if job.get('parameters', {}).get('model_action'):
                                     control_ollama(runtime, job, report)
+                                elif job.get('parameters', {}).get('task_type') == 'embedding':
+                                    maybe_handoff_vram('ollama', ollama_url=ollama_url, comfyui_url=comfyui_url, remote=remote, report=report)
+                                    embed_ollama(runtime, job, report)
                                 else:
                                     maybe_handoff_vram('ollama', ollama_url=ollama_url, comfyui_url=comfyui_url, remote=remote, report=report)
                                     generate_ollama(runtime, job, report)
@@ -500,6 +518,9 @@ def main():
                                     else:
                                         _, disk_index, _ = discover_disk_lmstudio_models()
                                         control_direct_llama(llama_manager, disk_index, job, report, available_gpu_indices=gpu_indices)
+                                elif job.get('parameters', {}).get('task_type') == 'embedding':
+                                    maybe_handoff_vram('lmstudio', ollama_url=ollama_url, comfyui_url=comfyui_url, remote=remote, report=report)
+                                    embed_openai_compat(studio, job, report, runtime_name='lmstudio')
                                 else:
                                     maybe_handoff_vram('lmstudio', ollama_url=ollama_url, comfyui_url=comfyui_url, remote=remote, report=report)
                                     if remote:
@@ -514,11 +535,17 @@ def main():
                         elif args.mode == 'host' and job['model'].startswith('vllm:'):
                             maybe_handoff_vram('vllm', ollama_url=ollama_url, comfyui_url=comfyui_url, remote=remote, report=report)
                             with httpx.Client(base_url=vllm_url, headers=vllm_headers, timeout=httpx.Timeout(180, connect=5), trust_env=not remote) as vllm_runtime:
-                                generate_openai_compat(vllm_runtime, job, report, runtime_name='vllm')
+                                if job.get('parameters', {}).get('task_type') == 'embedding':
+                                    embed_openai_compat(vllm_runtime, job, report, runtime_name='vllm')
+                                else:
+                                    generate_openai_compat(vllm_runtime, job, report, runtime_name='vllm')
                         elif args.mode == 'host' and job['model'].startswith('llamacpp:'):
                             maybe_handoff_vram('llamacpp', ollama_url=ollama_url, comfyui_url=comfyui_url, remote=remote, report=report)
                             with httpx.Client(base_url=llamacpp_url, headers=llamacpp_headers, timeout=httpx.Timeout(180, connect=5), trust_env=not remote) as llamacpp_runtime:
-                                generate_openai_compat(llamacpp_runtime, job, report, runtime_name='llamacpp')
+                                if job.get('parameters', {}).get('task_type') == 'embedding':
+                                    embed_openai_compat(llamacpp_runtime, job, report, runtime_name='llamacpp')
+                                else:
+                                    generate_openai_compat(llamacpp_runtime, job, report, runtime_name='llamacpp')
                         elif args.mode == 'host' and job['model'].startswith('comfyui:'):
                             with httpx.Client(base_url=comfyui_url, timeout=httpx.Timeout(180, connect=5), trust_env=not remote) as comfy:
                                 if job.get('parameters', {}).get('model_action'):

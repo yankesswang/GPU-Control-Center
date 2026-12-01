@@ -39,8 +39,10 @@ from ..schemas import (
     ModelNoteUpdate,
     NodeNameUpdate,
     RuntimePreference,
+    RuntimeSettings,
     StorageDelete,
 )
+from ..runtime_autostart import remote_throttle
 from ..ssh_telemetry import SSHLogin, SSHOverviewLogin, TelemetryError, public_key_info
 
 router = APIRouter()
@@ -299,6 +301,23 @@ def default_runtime(node_id: str, body: RuntimePreference, request: Request):
         if not node:
             raise HTTPException(404, 'Node not found')
         node.default_runtime = body.runtime
+        return node_dict(node, request)
+
+
+@router.patch('/api/nodes/{node_id}/runtime-settings')
+def runtime_settings(node_id: str, body: RuntimeSettings, request: Request):
+    with database.Session.begin() as db:
+        node = db.get(Node, node_id, with_for_update=True)
+        if not node:
+            raise HTTPException(404, 'Node not found')
+        if node.mode == 'demo':
+            raise ApiError(422, 'demo_host', 'Simulated hosts have no runtimes to start.')
+        if body.default_runtime is not None:
+            node.default_runtime = body.default_runtime
+        if body.runtime_autostart is not None:
+            node.runtime_autostart = body.runtime_autostart
+        # A changed preference deserves an immediate attempt, not the previous cooldown.
+        remote_throttle.reset(node.id)
         return node_dict(node, request)
 
 

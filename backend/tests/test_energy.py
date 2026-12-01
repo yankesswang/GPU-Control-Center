@@ -11,7 +11,7 @@ from app import db as app_db
 from app import main
 from app.db import Base, engine
 from app.energy import rate_at_timestamp, tiered_incremental_cost
-from app.models import PowerSample, TariffSetting
+from app.models import Job, PowerSample, TariffSetting
 
 AUTH = {'X-Agent-Token': 'integration-test-token'}
 
@@ -415,3 +415,81 @@ def test_fixed_charge_tax_custom_currency_presets_and_env_defaults(client, monke
     assert seeded['flat_rate'] == pytest.approx(0.28)
     assert seeded['tax_rate_pct'] == pytest.approx(8.1)
     assert seeded['fixed_monthly_charge'] == pytest.approx(12.5)  # inherited from eu_flat preset
+
+
+def test_cloud_savings_roi_analytics(client):
+    assert client.put('/api/agent/nodes/roi-node', headers=AUTH, json={
+        'name': 'ROI Rig',
+        'mode': 'host',
+        'capabilities': ['ollama:qwen3:14b', 'comfyui:flux'],
+        'metrics': {'simulated': False, 'gpus': []},
+    }).status_code == 200
+    client.put('/api/energy/tariff', json={
+        'currency': 'USD',
+        'tariff_mode': 'flat',
+        'flat_rate': 0.20,
+        'fixed_monthly_charge': 0.0,
+        'tax_rate_pct': 0.0,
+        'pue_factor': 1.0,
+        'base_host_watts': 0.0,
+    })
+
+    # 1 hour @ 500W = 0.5 kWh -> $0.10 electricity
+    ts = datetime.now(timezone.utc) - timedelta(minutes=10)
+    with app_db.Session.begin() as db:
+        db.add(PowerSample(
+            node_id='roi-node',
+            node_name='ROI Rig',
+            recorded_at=ts,
+            interval_s=3600.0,
+            gpu_power_w=500.0,
+            gpu_count=1,
+            per_gpu=[{'index': 0, 'name': 'RTX 4090', 'power_w': 500.0}],
+            simulated=False,
+        ))
+        # Completed LLM job: 200k input ($0.50) + 100k output ($1.00) = $1.50
+        db.add(Job(
+            name='LLM run',
+            source='api',
+            model='ollama:qwen3:14b',
+            status='completed',
+            node_id='roi-node',
+            parameters={'task_type': 'text_generate', 'prompt': 'hi'},
+            result={'text': 'ok', 'prompt_tokens': 200_000, 'completion_tokens': 100_000, 'simulated': False},
+            finished_at=ts,
+        ))
+        # Completed ComfyUI job: 5 images * $0.04 = $0.20
+        db.add(Job(
+            name='Image run',
+            source='api',
+            model='comfyui:flux',
+            status='completed',
+            node_id='roi-node',
+            parameters={'task_type': 'image_generate'},
+            result={'images': [{'filename': f'{i}.png'} for i in range(5)], 'simulated': False},
+            finished_at=ts,
+        ))
+        # Maintenance model_action job must be excluded
+        db.add(Job(
+            name='Load model',
+            source='ui',
+            model='ollama:qwen3:14b',
+            status='completed',
+            node_id='roi-node',
+            parameters={'model_action': 'load'},
+            result={'loaded': True},
+            finished_at=ts,
+        ))
+
+    analytics = client.get('/api/energy/analytics?range=24h').json()
+    cs = analytics['cloud_savings']
+    assert cs['currency'] == 'USD'
+    assert cs['total_workloads'] == 2
+    assert cs['llm_jobs'] == 1
+    assert cs['image_jobs'] == 1
+    assert cs['images_generated'] == 5
+    assert cs['cloud_equivalent_usd'] == pytest.approx(1.70, abs=0.001)
+    assert cs['electricity_cost'] == pytest.approx(0.10, abs=0.005)
+    assert cs['net_savings'] == pytest.approx(1.60, abs=0.01)
+    assert cs['roi_multiple'] == pytest.approx(17.0, abs=0.2)
+    assert cs['estimated'] is True

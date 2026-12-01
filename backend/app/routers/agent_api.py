@@ -114,7 +114,12 @@ def heartbeat(node_id: str, body: Heartbeat):
         db.execute(insert(Node).values(**values).on_conflict_do_update(index_elements=['id'], set_=update))
         record_power_sample(db, node_id=node_id, node_name=values['name'], mode=body.mode, metrics=values['metrics'], recorded_at=ts)
         record_hardware_sample(db, node_id=node_id, node_name=values['name'], mode=body.mode, metrics=values['metrics'], recorded_at=ts)
-    return {'ok': True}
+        saved = db.get(Node, node_id)
+        settings = {
+            'default_runtime': saved.default_runtime if saved is not None else None,
+            'runtime_autostart': bool(saved.runtime_autostart) if saved is not None else False,
+        }
+    return {'ok': True, 'settings': settings}
 
 
 @router.post('/api/agent/nodes/{node_id}/claim', dependencies=[Depends(agent_auth)])

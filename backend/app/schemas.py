@@ -196,6 +196,11 @@ class RuntimePreference(BaseModel):
     runtime: Literal['lmstudio', 'ollama', 'vllm', 'llamacpp']
 
 
+class RuntimeSettings(BaseModel):
+    default_runtime: Literal['lmstudio', 'ollama', 'vllm', 'llamacpp'] | None = None
+    runtime_autostart: bool | None = None
+
+
 class ModelAliasUpdate(BaseModel):
     model: str = Field(min_length=1, max_length=100)
     alias: str = Field(default='', max_length=100)

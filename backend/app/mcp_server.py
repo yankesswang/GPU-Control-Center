@@ -467,6 +467,7 @@ async def get_energy_analytics(
         'tariff_mode': (data.get('tariff') or {}).get('tariff_mode'),
         'live': data.get('live'),
         'summary': data.get('summary'),
+        'cloud_savings': data.get('cloud_savings'),
         'node_breakdown': data.get('node_breakdown'),
         'gpu_breakdown': data.get('gpu_breakdown'),
         'model_breakdown': data.get('model_breakdown'),

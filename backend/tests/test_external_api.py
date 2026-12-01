@@ -1208,3 +1208,288 @@ def test_unit_generate_ollama_multimodal_vision_and_json_format(monkeypatch):
     assert final['result']['tokens_generated'] == 6
     assert final['result']['gpu_memory_bytes'] == 6_000_000_000
     assert final['result']['model_released'] is True
+
+
+# ---------------------------------------------------------------------------
+# 6. OpenAI Tool Calling, /v1/embeddings, and Anthropic /v1/messages
+# ---------------------------------------------------------------------------
+
+
+def test_openai_tool_calling_sync_and_stream(env):
+    client, _ = env
+    _register_llm_host(client)
+
+    tools = [{
+        'type': 'function',
+        'function': {
+            'name': 'get_weather',
+            'description': 'Fetch weather for a city',
+            'parameters': {'type': 'object', 'properties': {'city': {'type': 'string'}}, 'required': ['city']},
+        },
+    }]
+    returned_calls = [{
+        'id': 'call_weather_1',
+        'type': 'function',
+        'function': {'name': 'get_weather', 'arguments': '{"city": "Taipei"}'},
+    }]
+
+    def worker(expected_runs: int):
+        for _ in range(expected_runs):
+            claimed = _claim_until_found(client, 'gpu-node-01')
+            assert claimed['parameters']['tools'] == tools
+            assert claimed['parameters']['tool_choice'] == 'auto'
+            client.post(
+                f"/api/agent/jobs/{claimed['id']}/report",
+                headers=AGENT_HEADERS,
+                json={
+                    'node_id': 'gpu-node-01',
+                    'attempt_id': claimed['attempt_id'],
+                    'progress': 100,
+                    'status': 'completed',
+                    'runtime_state': {'phase': 'completed', 'text': '', 'tool_calls': returned_calls},
+                    'result': {
+                        'text': '',
+                        'tool_calls': returned_calls,
+                        'finish_reason': 'tool_calls',
+                        'prompt_tokens': 24,
+                        'completion_tokens': 14,
+                        'simulated': False,
+                    },
+                },
+            )
+
+    t = threading.Thread(target=worker, args=(2,), daemon=True)
+    t.start()
+
+    res = client.post('/v1/chat/completions', json={
+        'model': 'auto',
+        'messages': [{'role': 'user', 'content': 'What is the weather in Taipei?'}],
+        'tools': tools,
+        'tool_choice': 'auto',
+    })
+    assert res.status_code == 200, res.text
+    body = res.json()
+    choice = body['choices'][0]
+    assert choice['finish_reason'] == 'tool_calls'
+    assert choice['message']['content'] is None
+    assert choice['message']['tool_calls'] == returned_calls
+
+    chunks: list[dict] = []
+    with client.stream('POST', '/v1/chat/completions', json={
+        'model': 'auto',
+        'stream': True,
+        'messages': [{'role': 'user', 'content': 'Weather in Taipei?'}],
+        'tools': tools,
+        'tool_choice': 'auto',
+    }) as stream_res:
+        assert stream_res.status_code == 200
+        for line in stream_res.iter_lines():
+            if line.startswith('data:') and line[5:].strip() != '[DONE]':
+                chunks.append(json.loads(line[5:].strip()))
+    t.join(timeout=5)
+
+    tool_deltas = [c['choices'][0]['delta']['tool_calls'] for c in chunks if c['choices'][0]['delta'].get('tool_calls')]
+    assert len(tool_deltas) == 1
+    assert tool_deltas[0][0]['function']['name'] == 'get_weather'
+    assert chunks[-1]['choices'][0]['finish_reason'] == 'tool_calls'
+
+
+def test_openai_embeddings_float_and_base64(env):
+    client, _ = env
+    embed_spec = {
+        'id': 'ollama:nomic-embed-text',
+        'runtime': 'ollama',
+        'name': 'nomic-embed-text',
+        'display_name': 'nomic-embed-text',
+        'runtime_model': 'nomic-embed-text',
+        'capability': 'ollama:nomic-embed-text',
+        'model_type': 'embedding',
+        'description': 'Ollama embedding model',
+    }
+    res_node = client.put(
+        '/api/agent/nodes/embed-node-01',
+        headers=AGENT_HEADERS,
+        json={
+            'name': 'Embed Host',
+            'mode': 'host',
+            'capabilities': ['ollama:nomic-embed-text'],
+            'model_catalog': [embed_spec],
+            'metrics': {'simulated': False, 'gpus': [{'index': 0, 'name': 'RTX 4090', 'utilization': 5, 'memory_used_mb': 1024, 'memory_total_mb': 24576, 'temperature_c': 40, 'power_w': 30}]},
+        },
+    )
+    assert res_node.status_code == 200
+
+    def worker(runs: int):
+        for _ in range(runs):
+            claimed = _claim_until_found(client, 'embed-node-01')
+            assert claimed['parameters']['task_type'] == 'embedding'
+            inputs = claimed['parameters']['input']
+            vectors = [[0.25, -0.5, 1.0] for _ in inputs]
+            client.post(
+                f"/api/agent/jobs/{claimed['id']}/report",
+                headers=AGENT_HEADERS,
+                json={
+                    'node_id': 'embed-node-01',
+                    'attempt_id': claimed['attempt_id'],
+                    'progress': 100,
+                    'status': 'completed',
+                    'result': {
+                        'task_type': 'embedding',
+                        'embeddings': vectors,
+                        'dimensions': 3,
+                        'prompt_tokens': 12,
+                        'total_tokens': 12,
+                        'simulated': False,
+                    },
+                },
+            )
+
+    t = threading.Thread(target=worker, args=(2,), daemon=True)
+    t.start()
+
+    res_f = client.post('/v1/embeddings', json={'model': 'auto', 'input': ['hello', 'world']})
+    assert res_f.status_code == 200, res_f.text
+    bf = res_f.json()
+    assert bf['object'] == 'list'
+    assert len(bf['data']) == 2
+    assert bf['data'][0]['embedding'] == [0.25, -0.5, 1.0]
+    assert bf['usage']['total_tokens'] == 12
+
+    res_b = client.post('/v1/embeddings', json={'model': 'nomic-embed-text', 'input': 'hello', 'encoding_format': 'base64'})
+    assert res_b.status_code == 200, res_b.text
+    bb = res_b.json()
+    decoded = struct.unpack('<3f', base64.b64decode(bb['data'][0]['embedding']))
+    assert decoded == pytest.approx((0.25, -0.5, 1.0))
+    t.join(timeout=5)
+
+
+def test_anthropic_messages_sync_stream_and_claude_alias(env):
+    client, _ = env
+    _register_llm_host(client)
+
+    def worker():
+        # Run 1: non-streaming tool_use with claude-sonnet alias fallback to local auto
+        claimed1 = _claim_until_found(client, 'gpu-node-01')
+        assert claimed1['parameters']['api_protocol'] == 'anthropic'
+        assert claimed1['parameters']['messages'][0] == {'role': 'system', 'content': 'Be terse.'}
+        assert claimed1['parameters']['tools'][0]['function']['name'] == 'read_file'
+        client.post(
+            f"/api/agent/jobs/{claimed1['id']}/report",
+            headers=AGENT_HEADERS,
+            json={
+                'node_id': 'gpu-node-01',
+                'attempt_id': claimed1['attempt_id'],
+                'progress': 100,
+                'status': 'completed',
+                'result': {
+                    'text': 'Reading README now.',
+                    'thinking': 'Need to inspect README.',
+                    'tool_calls': [{
+                        'id': 'toolu_01',
+                        'type': 'function',
+                        'function': {'name': 'read_file', 'arguments': '{"path":"README.md"}'},
+                    }],
+                    'finish_reason': 'tool_calls',
+                    'prompt_tokens': 30,
+                    'completion_tokens': 18,
+                    'simulated': False,
+                },
+            },
+        )
+        # Run 2: streaming text response
+        claimed2 = _claim_until_found(client, 'gpu-node-01')
+        client.post(
+            f"/api/agent/jobs/{claimed2['id']}/report",
+            headers=AGENT_HEADERS,
+            json={
+                'node_id': 'gpu-node-01',
+                'attempt_id': claimed2['attempt_id'],
+                'progress': 100,
+                'status': 'completed',
+                'runtime_state': {'phase': 'completed', 'text': 'All green.'},
+                'result': {
+                    'text': 'All green.',
+                    'prompt_tokens': 10,
+                    'completion_tokens': 4,
+                    'simulated': False,
+                },
+            },
+        )
+
+    t = threading.Thread(target=worker, daemon=True)
+    t.start()
+
+    res = client.post('/v1/messages', json={
+        'model': 'claude-sonnet-4-5-20250929',
+        'max_tokens': 256,
+        'system': 'Be terse.',
+        'messages': [{'role': 'user', 'content': 'Check README.md'}],
+        'tools': [{
+            'name': 'read_file',
+            'description': 'Read a file',
+            'input_schema': {'type': 'object', 'properties': {'path': {'type': 'string'}}, 'required': ['path']},
+        }],
+    })
+    assert res.status_code == 200, res.text
+    msg = res.json()
+    assert msg['type'] == 'message'
+    assert msg['stop_reason'] == 'tool_use'
+    assert [b['type'] for b in msg['content']] == ['thinking', 'text', 'tool_use']
+    assert msg['content'][2]['name'] == 'read_file'
+    assert msg['content'][2]['input'] == {'path': 'README.md'}
+    assert msg['usage'] == {'input_tokens': 30, 'output_tokens': 18}
+
+    sse_events: list[tuple[str, dict]] = []
+    cur_ev = ''
+    with client.stream('POST', '/v1/messages', json={
+        'model': 'claude-haiku-4-5',
+        'max_tokens': 128,
+        'stream': True,
+        'messages': [{'role': 'user', 'content': 'Status?'}],
+    }) as sresp:
+        assert sresp.status_code == 200
+        for line in sresp.iter_lines():
+            if line.startswith('event:'):
+                cur_ev = line[6:].strip()
+            elif line.startswith('data:'):
+                sse_events.append((cur_ev, json.loads(line[5:].strip())))
+    t.join(timeout=5)
+
+    ev_names = [e for e, _ in sse_events]
+    assert ev_names[0] == 'message_start'
+    assert 'content_block_delta' in ev_names
+    assert 'message_delta' in ev_names
+    assert ev_names[-1] == 'message_stop'
+
+    cnt = client.post('/v1/messages/count_tokens', json={
+        'model': 'claude-sonnet-4-5',
+        'messages': [{'role': 'user', 'content': 'Hello local GPU cluster!'}],
+    })
+    assert cnt.status_code == 200
+    assert cnt.json()['input_tokens'] >= 1
+
+
+def test_capability_alias_routing(env):
+    client, _ = env
+    models = [
+        {'id': 'ollama:qwen2.5-coder:32b', 'runtime': 'ollama', 'name': 'qwen2.5-coder:32b', 'display_name': 'qwen2.5-coder:32b', 'runtime_model': 'qwen2.5-coder:32b', 'capability': 'ollama:qwen2.5-coder:32b', 'model_type': 'llm', 'description': 'Coding LLM'},
+        {'id': 'ollama:qwen3-vl:8b', 'runtime': 'ollama', 'name': 'qwen3-vl:8b', 'display_name': 'qwen3-vl:8b', 'runtime_model': 'qwen3-vl:8b', 'capability': 'ollama:qwen3-vl:8b', 'model_type': 'llm', 'description': 'Vision LLM'},
+        {'id': 'ollama:deepseek-r1:14b', 'runtime': 'ollama', 'name': 'deepseek-r1:14b', 'display_name': 'deepseek-r1:14b', 'runtime_model': 'deepseek-r1:14b', 'capability': 'ollama:deepseek-r1:14b', 'model_type': 'llm', 'description': 'Reasoning LLM'},
+    ]
+    assert client.put('/api/agent/nodes/cap-node', headers=AGENT_HEADERS, json={
+        'name': 'Cap Host',
+        'mode': 'host',
+        'capabilities': [m['id'] for m in models],
+        'model_catalog': models,
+        'metrics': {'simulated': False, 'gpus': [{'index': 0, 'name': 'RTX 4090', 'utilization': 5, 'memory_used_mb': 1024, 'memory_total_mb': 24576, 'temperature_c': 40, 'power_w': 30}]},
+    }).status_code == 200
+
+    from app.external_api.resolution import _resolve_llm_candidates
+    coding_primary, _ = _resolve_llm_candidates('auto:coding')
+    assert coding_primary == 'ollama:qwen2.5-coder:32b'
+    vision_primary, _ = _resolve_llm_candidates('auto:vision')
+    assert vision_primary == 'ollama:qwen3-vl:8b'
+    reasoning_primary, _ = _resolve_llm_candidates('auto:reasoning')
+    assert reasoning_primary == 'ollama:deepseek-r1:14b'
+    fast_primary, _ = _resolve_llm_candidates('auto:fast')
+    assert fast_primary == 'ollama:qwen3-vl:8b'

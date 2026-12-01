@@ -640,6 +640,20 @@ class SSHTelemetry:
             raise TelemetryError('ssh_storage_invalid', 'Invalid storage response.')
         return data
 
+    def run_command(self, node_id: str, build_command: Callable[[str], str], timeout: int) -> bytes:
+        """Run a fixed, server-built command on a connected host (the builder receives its platform)."""
+        with self.lock:
+            session = self.sessions.get(node_id)
+            if not session or time.monotonic() >= session.expires or time.monotonic() - session.sampled >= SAMPLE_MAX_AGE:
+                raise TelemetryError('ssh_session_unavailable', 'SSH monitoring is not connected for this host.')
+        command = build_command(session.platform)
+        if not session.lock.acquire(timeout=timeout):
+            raise TelemetryError('ssh_session_busy', 'SSH session is busy.')
+        try:
+            return read_command(session.client, command, timeout)
+        finally:
+            session.lock.release()
+
     def status(
         self,
         node_id: str,

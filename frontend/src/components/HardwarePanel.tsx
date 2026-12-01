@@ -8,6 +8,7 @@ import { type ModelActionHandler, type ModelHiddenHandler, type ModelRenameHandl
 import { HostAuthControl } from './HostAuthDialogs';
 import { HostResources } from './HostResources';
 import { SSHTelemetryControl } from './SSHTelemetryControl';
+import { RuntimeSettingsControl } from './RuntimeSettingsControl';
 import { GpuDevice } from './GpuDevice';
 import { UnmappedRemoteModels } from './gpuDeviceParts';
 import { residentsOnGpu } from './gpuDeviceState';
@@ -216,6 +217,7 @@ export function HardwarePanel({nodes,jobs,busy,onMaintenance,onModelAction,onRen
             <div className="gcc-host-head-actions">
               {node.mode!=='demo' && <HostModelHeaderPill node={node} jobs={jobs}/>}
               {orderControls}
+              <RuntimeSettingsControl node={node} busy={busy} onNodeChange={onNodeChange}/>
               {!sshDisconnected && <SSHTelemetryControl compact node={node} busy={busy} onNodeChange={onNodeChange}/>}
               <Badge value={hostBadgeValue} title={hostBadgeTitle}/>
               {node.maintenance && <button type="button" className="gcc-button gcc-btn-sm" disabled={busy} onClick={() => onMaintenance(node)}><Play size={14}/>{t('恢復接單', 'Resume')}</button>}

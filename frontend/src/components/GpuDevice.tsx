@@ -83,7 +83,7 @@ export function GpuDevice({node,gpu,index,simulated,offline,residents,jobs,busy,
             </button>}
           </div>
         ) : (
-          <GpuWorkloadList node={node} gpuIndex={gpuIndex} residents={residents} otherProcesses={otherProcesses} activeJob={activeJob}
+          <GpuWorkloadList node={node} gpuIndex={gpuIndex} residents={residents} otherProcesses={otherProcesses} jobs={jobs} activeJob={activeJob}
             incomingLabel={isIncoming ? incomingLabel : null} isProviderControlDisabled={isProviderControlDisabled} onModelAction={onModelAction}/>
         )}
         {/* Unmapped models stay host-scoped: show once, without guessing GPU usage. */}

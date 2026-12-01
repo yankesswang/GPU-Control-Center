@@ -29,8 +29,8 @@ import { useI18n } from '../i18n';
 import { Empty, Skeleton } from './ui';
 
 type ProtocolTab = 'api' | 'mcp';
-type ApiPreset = 'openai-python' | 'openai-node' | 'rest-text' | 'rest-image' | 'rest-stream';
-type ClientPreset = 'claude-code' | 'codex' | 'cursor' | 'claude-desktop' | 'python' | 'curl';
+type ApiPreset = 'claude-code-anthropic' | 'openai-python' | 'openai-node' | 'open-webui' | 'rest-text' | 'rest-image' | 'rest-stream';
+type ClientPreset = 'claude-code' | 'codex' | 'cursor' | 'claude-desktop' | 'gpucc-cli' | 'python' | 'curl';
 type ScopePreset = 'both' | 'api' | 'mcp';
 
 function CopySnippetButton({ text, label }: { text: string; label?: string }) {
@@ -156,6 +156,33 @@ export function McpPanel() {
   const apiSnippet = useMemo(() => {
     const authCurlFlag = apiSnippetToken ? ` \\\n  -H "Authorization: Bearer ${apiSnippetToken}"` : '';
     switch (apiPreset) {
+      case 'claude-code-anthropic':
+        return (
+          `${isZh ? '# 1. 讓 Claude Code 直接路由至本機 GPU 機隊（自動對應最佳可用本機模型）' : '# 1. Point Claude Code directly at your local GPU fleet (auto-resolves claude-* aliases)'}\n` +
+          `ANTHROPIC_BASE_URL="${cleanApiBase}" \\\n` +
+          `ANTHROPIC_API_KEY="${sdkKeyValue}" \\\n` +
+          `claude\n\n` +
+          `${isZh ? '# 2. Anthropic Python SDK（支援串流、thinking 與 tool_use）' : '# 2. Anthropic Python SDK (supports streaming, thinking & tool_use)'}\n` +
+          `import anthropic\n\n` +
+          `client = anthropic.Anthropic(\n` +
+          `    base_url="${cleanApiBase}",\n` +
+          `    api_key="${sdkKeyValue}",\n` +
+          `)\n` +
+          `msg = client.messages.create(\n` +
+          `    model="auto:coding",\n` +
+          `    max_tokens=512,\n` +
+          `    messages=[{"role": "user", "content": "${isZh ? '寫一個極簡 FastAPI 健康檢查端點。' : 'Write a minimal FastAPI healthcheck endpoint.'}"}],\n` +
+          `)\n` +
+          `print(msg.content[0].text)`
+        );
+      case 'open-webui':
+        return (
+          `${isZh ? '# Open WebUI / Cline / Continue.dev — 直接填入以下 OpenAI 相容端點' : '# Open WebUI / Cline / Continue.dev — drop in these OpenAI-compatible settings'}\n` +
+          `OPENAI_API_BASE_URL=${cleanApiBase}${openaiPath}\n` +
+          `OPENAI_API_KEY=${sdkKeyValue}\n\n` +
+          `${isZh ? '# 支援功能：/v1/models · /v1/chat/completions（含 Tool Calling）· /v1/embeddings · /v1/images/generations' : '# Supported: /v1/models · /v1/chat/completions (with Tool Calling) · /v1/embeddings · /v1/images/generations'}\n` +
+          `${isZh ? '# 智慧別名：model 可填 "auto"、"auto:coding"、"auto:reasoning"、"auto:vision"、"auto:fast"' : '# Smart model aliases: "auto", "auto:coding", "auto:reasoning", "auto:vision", "auto:fast"'}`
+        );
       case 'openai-python':
         return (
           `from openai import OpenAI\n\n` +
@@ -271,6 +298,8 @@ export function McpPanel() {
 
   const apiSnippetLabel = useMemo(() => {
     switch (apiPreset) {
+      case 'claude-code-anthropic': return `Claude Code / Anthropic SDK · /v1/messages`;
+      case 'open-webui': return `Open WebUI / Cline / Continue · ${openaiPath}`;
       case 'openai-python': return `OpenAI Python SDK · ${openaiPath}`;
       case 'openai-node': return `OpenAI Node.js / TS · ${openaiPath}`;
       case 'rest-text': return `REST · POST ${restPath}/text/generate`;
@@ -316,6 +345,19 @@ export function McpPanel() {
           },
           null,
           2,
+        );
+      }
+      case 'gpucc-cli': {
+        const tokLine = snippetToken ? `export GPU_CONTROL_CENTER_MCP_TOKEN="${snippetToken}"\n` : '';
+        return (
+          `${isZh ? '# 免安裝（uvx）或 pip 安裝 gpucc 終端機工具' : '# Run gpucc from your terminal via uvx (zero install)'}\n` +
+          `export GPU_CONTROL_CENTER_MCP_URL="${cleanUrl}"\n` +
+          tokLine +
+          `alias gpucc='uvx --from "git+https://github.com/yankesswang/GPU-Control-Center.git#subdirectory=mcp-package" gpucc'\n\n` +
+          `gpucc nodes\n` +
+          `cat error.log | gpucc ask "${isZh ? '用 3 點總結錯誤原因' : 'Summarize the root cause in 3 bullets'}" --no-think\n` +
+          `gpucc image "isometric homelab server rack, glowing emerald LEDs" -o rack.png\n` +
+          `gpucc energy --range 7d`
         );
       }
       case 'python': {
@@ -494,6 +536,8 @@ export function McpPanel() {
                     <span>{t('串接範例', 'Integration Preset')}</span>
                     <select value={apiPreset} onChange={e => setApiPreset(e.target.value as ApiPreset)}>
                       <option value="openai-python">{t('OpenAI Python SDK（文＋圖）', 'OpenAI Python SDK (Text + Image)')}</option>
+                      <option value="claude-code-anthropic">{t('Claude Code / Anthropic (/v1/messages)', 'Claude Code / Anthropic')}</option>
+                      <option value="open-webui">{t('Open WebUI / Cline / Continue.dev', 'Open WebUI / Cline / Continue.dev')}</option>
                       <option value="openai-node">{t('OpenAI Node.js / TS SDK（文＋圖）', 'OpenAI Node.js / TS SDK (Text + Image)')}</option>
                       <option value="rest-text">{t('REST API cURL — 文字 / 多輪 / 視覺', 'REST API cURL — Text / Multi-turn / Vision')}</option>
                       <option value="rest-image">{t('REST API cURL — 生圖 / ComfyUI Workflow', 'REST API cURL — Image / ComfyUI Workflow')}</option>
@@ -541,6 +585,7 @@ export function McpPanel() {
                       <option value="codex">Codex CLI</option>
                       <option value="cursor">Cursor / Windsurf</option>
                       <option value="claude-desktop">Claude Desktop (uvx)</option>
+                      <option value="gpucc-cli">{t('gpucc 終端機 CLI (uvx)', 'gpucc Terminal CLI (uvx)')}</option>
                       <option value="python">Python SDK</option>
                       <option value="curl">cURL</option>
                     </select>
@@ -551,7 +596,14 @@ export function McpPanel() {
 
               <div className="gcc-mcp-snippet-wrap">
                 <div className="gcc-mcp-snippet-bar">
-                  <span>{preset === 'claude-desktop' ? 'stdio bridge (uvx)' : 'Streamable HTTP'}{mismatchNote('mcp')}</span>
+                  <span>
+                    {preset === 'claude-desktop'
+                      ? 'stdio bridge (uvx)'
+                      : preset === 'gpucc-cli'
+                        ? 'Terminal CLI (uvx)'
+                        : 'Streamable HTTP'}
+                    {mismatchNote('mcp')}
+                  </span>
                   <CopySnippetButton text={snippet} label={t('複製設定', 'Copy Config')} />
                 </div>
                 <pre className="gcc-mcp-code"><code>{snippet}</code></pre>

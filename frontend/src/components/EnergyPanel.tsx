@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { CaretDown, ChartBar, ChartLineUp, Cpu, DownloadSimple, Gauge, GearSix, Info, Lightning, SlidersHorizontal, WarningCircle } from '@phosphor-icons/react';
+import { CaretDown, ChartBar, ChartLineUp, Coins, Cpu, DownloadSimple, Gauge, GearSix, Info, Lightning, SlidersHorizontal, WarningCircle } from '@phosphor-icons/react';
 import { api, type EnergyAnalytics, type EnergyRange, type Node } from '../api';
 import { useI18n } from '../i18n';
 import { PowerCostTrendChart, ProportionalBar, formatKwh, formatMoney } from './EnergyCharts';
@@ -76,6 +76,9 @@ export function EnergyPanel({ nodes }: { nodes: Node[] }) {
   const sum = analytics?.summary;
   const live = analytics?.live;
   const tariff = analytics?.tariff;
+  const savings = analytics?.cloud_savings;
+  const formatCompactTokens = (n: number) =>
+    n >= 1_000_000 ? `${(n / 1_000_000).toFixed(2)}M` : n >= 1_000 ? `${(n / 1_000).toFixed(1)}k` : `${n}`;
 
   const availableNodes = analytics?.available_nodes || [];
   const showHostPicker = availableNodes.length > 1;
@@ -247,6 +250,68 @@ export function EnergyPanel({ nodes }: { nodes: Node[] }) {
               </p>
             </article>
           </div>
+
+          {/* 2b. Self-Hosted ROI: Cloud API Equivalent vs. Electricity */}
+          {savings && (
+            <section className="gcc-panel gcc-roi-card" aria-label={t('自架省錢試算', 'Cloud API Savings vs Electricity')}>
+              <div className="gcc-roi-head">
+                <div className="gcc-roi-title">
+                  <Coins size={17} />
+                  <div>
+                    <h2>{t('自架 GPU vs. 雲端 API 成本估算', 'Local Electricity vs. Cloud API Equivalent')}</h2>
+                    <p>
+                      {savings.total_workloads > 0 ? (
+                        <>
+                          {savings.total_workloads} {t('次完成任務', 'completed jobs')}
+                          {savings.total_tokens > 0 && ` · ${formatCompactTokens(savings.total_tokens)} ${t('LLM tokens', 'LLM tokens')}`}
+                          {savings.embedding_tokens > 0 && ` · ${formatCompactTokens(savings.embedding_tokens)} ${t('embed tokens', 'embed tokens')}`}
+                          {savings.images_generated > 0 && ` · ${savings.images_generated} ${t('張生圖', 'images')}`}
+                        </>
+                      ) : (
+                        t('完成本機 LLM、Embedding 或 ComfyUI 任務後，會自動對比等效雲端 API 費用。', 'Automatically compares completed local LLM, embedding, and ComfyUI runs against reference cloud API rates.')
+                      )}
+                    </p>
+                  </div>
+                </div>
+                {savings.total_workloads > 0 && savings.roi_multiple !== null && savings.roi_multiple >= 1.1 && (
+                  <span className="gcc-roi-badge">
+                    {savings.roi_multiple.toFixed(1)}× {t('更省', 'cheaper')}
+                  </span>
+                )}
+              </div>
+
+              {savings.total_workloads > 0 && (
+                <div className="gcc-roi-grid">
+                  <div className="gcc-roi-metric">
+                    <span>{t('等效雲端 API 費用（估）', 'Est. Cloud API Equivalent')}</span>
+                    <strong>{formatMoney(savings.cloud_equivalent_cost, cur, 2)}</strong>
+                    <small>
+                      Ref: ${savings.reference_rates_usd.llm_input_per_1m.toFixed(2)}/${savings.reference_rates_usd.llm_output_per_1m.toFixed(0)} per 1M tok · ${savings.reference_rates_usd.image_each.toFixed(2)}/img
+                    </small>
+                  </div>
+                  <div className="gcc-roi-metric">
+                    <span>{t('區間實測電費', 'Measured Electricity')}</span>
+                    <strong>{formatMoney(savings.electricity_cost, cur, 2)}</strong>
+                    <small>{formatKwh(sum.total_kwh, isZh)} · {t('含主機待機與 PUE', 'incl. host idle & PUE')}</small>
+                  </div>
+                  <div className={`gcc-roi-metric ${savings.net_savings >= 0 ? 'is-positive' : 'is-negative'}`}>
+                    <span>{savings.net_savings >= 0 ? t('預估淨省下', 'Est. Net Savings') : t('待機電費高於用量', 'Idle Power Exceeds API Equiv.')}</span>
+                    <strong>
+                      {savings.net_savings >= 0 ? '+' : ''}
+                      {formatMoney(savings.net_savings, cur, 2)}
+                    </strong>
+                    <small>
+                      {savings.savings_pct !== null
+                        ? (savings.net_savings >= 0
+                            ? t(`相較雲端節省 ${savings.savings_pct.toFixed(1)}%`, `${savings.savings_pct.toFixed(1)}% below reference cloud rates`)
+                            : t('增加推論量或降低待機功耗即可回本', 'Higher utilization or lower idle power flips net positive'))
+                        : t('以參考費率估算', 'Estimated at reference rates')}
+                    </small>
+                  </div>
+                </div>
+              )}
+            </section>
+          )}
 
           {/* 3. Main Cost / Watts Chart */}
           <section className="gcc-panel gcc-energy-card">

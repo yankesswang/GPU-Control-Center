@@ -19,6 +19,7 @@ from .models import (
     now,
 )
 from .remote_connections import supervise_remote_connections
+from .runtime_autostart import run_remote_autostart
 from .retention import run_retention
 from .routers import agent_api, energy, hardware, jobs, mcp_tokens, nodes, scheduling, system
 
@@ -74,7 +75,11 @@ async def lifespan(app):
         ssh_mod.ssh_telemetry.run(fetch_ssh_autoconnect_targets, persist_ssh_autoconnect_metrics)
     )
     retention_task = asyncio.create_task(run_retention(lambda: database.Session))
+    autostart_task = asyncio.create_task(run_remote_autostart())
     yield
+    autostart_task.cancel()
+    with suppress(asyncio.CancelledError):
+        await autostart_task
     retention_task.cancel()
     with suppress(asyncio.CancelledError):
         await retention_task

@@ -23,6 +23,7 @@ class Node(Base):
     auth_password_hash: Mapped[str | None] = mapped_column(String(256), nullable=True)
     auth_version: Mapped[int] = mapped_column(Integer, default=0, server_default='0')
     default_runtime: Mapped[str] = mapped_column(String(20), default='lmstudio', server_default='lmstudio')
+    runtime_autostart: Mapped[bool] = mapped_column(Boolean, default=True, server_default='true')
     model_aliases: Mapped[dict] = mapped_column(JSON, default=dict, server_default='{}')
     model_notes: Mapped[dict] = mapped_column(JSON, default=dict, server_default='{}')
     hidden_models: Mapped[list] = mapped_column(JSON, default=list, server_default='[]')

@@ -982,6 +982,26 @@ html, body { overflow-x: clip; }
 .gcc-kpi-card.is-hero { background: color-mix(in oklch, var(--color-accent-soft) 36%, var(--color-paper-2)); border-color: color-mix(in oklch, var(--color-accent) 42%, var(--color-rule)); }
 .gcc-kpi-card.is-hero .gcc-kpi-val strong { color: var(--color-accent); font-size: 1.9rem; }
 
+/* Cloud API Savings vs. Electricity ROI Card */
+.gcc-roi-card { padding: 15px 18px; display: flex; flex-direction: column; gap: 14px; background: color-mix(in oklch, var(--color-accent-soft) 18%, var(--color-paper-2)); border-color: color-mix(in oklch, var(--color-accent) 32%, var(--color-rule)); }
+.gcc-roi-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.gcc-roi-title { display: flex; align-items: flex-start; gap: 10px; min-width: 0; }
+.gcc-roi-title > svg { color: var(--color-accent); flex-shrink: 0; margin-block-start: 2px; }
+.gcc-roi-title h2 { margin: 0; font-size: var(--text-sm); font-weight: 600; color: var(--color-ink); }
+.gcc-roi-title p { margin: 2px 0 0; font-size: var(--text-xs); color: var(--color-muted); }
+.gcc-roi-badge { padding: 3px 10px; border-radius: var(--radius-pill); background: var(--color-accent-soft); border: var(--rule-fine) solid color-mix(in oklch, var(--color-accent) 45%, transparent); color: var(--color-accent); font: 600 12px/1.4 var(--font-mono); white-space: nowrap; }
+.gcc-roi-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-sm); }
+@media (min-width: 46rem) {
+  .gcc-roi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+.gcc-roi-metric { display: flex; flex-direction: column; gap: 4px; padding: 11px 13px; border-radius: var(--radius-input); background: var(--color-paper); border: var(--rule-fine) solid var(--color-rule); min-width: 0; }
+.gcc-roi-metric span { font-size: var(--text-xs); color: var(--color-muted); font-weight: 500; }
+.gcc-roi-metric strong { font: 700 1.25rem/1.2 var(--font-display); letter-spacing: -.03em; color: var(--color-ink); font-variant-numeric: tabular-nums; }
+.gcc-roi-metric small { font: 400 11px/1.4 var(--font-mono); color: var(--color-muted); }
+.gcc-roi-metric.is-positive { border-color: color-mix(in oklch, var(--color-accent) 42%, var(--color-rule)); background: color-mix(in oklch, var(--color-accent-soft) 22%, var(--color-paper)); }
+.gcc-roi-metric.is-positive strong { color: var(--color-accent); }
+.gcc-roi-metric.is-negative strong { color: var(--color-warning); }
+
 /* Simple Calculation Breakdown Card & Quiet Advanced Disclosure */
 .gcc-calc-list { display: flex; flex-direction: column; gap: 8px; }
 .gcc-calc-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; border-radius: var(--radius-input); background: var(--color-paper); border: var(--rule-fine) solid var(--color-rule); }
@@ -1667,6 +1687,13 @@ html, body { overflow-x: clip; }
 .gcc-vram-size { font-family: var(--font-mono); font-size: 12px; font-weight: 600; color: var(--color-ink-2); font-variant-numeric: tabular-nums; }
 .gcc-vram-bundle { display: flex; flex-direction: column; gap: 3px; padding-inline-start: 16px; }
 .gcc-vram-bundle-row { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.gcc-vram-item.is-draggable-row,
+.gcc-vram-bundle-row.is-draggable-row { cursor: grab; border-radius: var(--radius-input); transition: background-color var(--dur-micro) var(--ease-out), opacity var(--dur-micro) var(--ease-out); }
+.gcc-vram-item.is-draggable-row:hover,
+.gcc-vram-bundle-row.is-draggable-row:hover { background: color-mix(in oklch, var(--color-paper-3) 60%, transparent); }
+.gcc-vram-item.is-draggable-row:hover .gcc-drag-handle,
+.gcc-vram-bundle-row.is-draggable-row:hover .gcc-drag-handle { opacity: 1; color: var(--color-accent); }
+.gcc-vram-bundle-row.is-draggable-row { align-items: center; }
 .gcc-vram-bundle-name { font-family: var(--font-mono); font-size: 12px; color: var(--color-ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
 .gcc-vram-bundle-extras { font-size: 11px; color: var(--color-muted); white-space: nowrap; }
 

@@ -1,7 +1,8 @@
-import { CircleNotch, Database, Eject, Lightning, Thermometer } from '@phosphor-icons/react';
+import { CircleNotch, Database, DotsSixVertical, Eject, Lightning, Thermometer } from '@phosphor-icons/react';
 import { formatBytes, modelDisplayName, type GPU, type GpuProcess, type Job, type LlmRuntime, type Node } from '../api';
 import { useI18n } from '../i18n';
 import { type ModelActionHandler } from './ModelControls';
+import { buildComfyDragPayload, buildLmStudioDragPayload, useModelDrag } from './modelDrag';
 import { formatMb, memory, providerControlState, runtimeProviderLabel, valid, type GpuResidentItem } from './gpuDeviceState';
 
 export function UnmappedRemoteModels({node,busy,jobs,onModelAction}:{node:Node;busy:boolean;jobs:Job[];onModelAction?:ModelActionHandler}) {
@@ -155,15 +156,30 @@ export function GpuTelemetry({gpu,gpuIndex,offline}:{gpu:GPU;gpuIndex:number;off
   </div>;
 }
 
-/** One inference model resident on this GPU, with its unload control. */
-function GpuResidentRow({node,item,activeJob,disabled,onModelAction}:{node:Node;item:GpuResidentItem;activeJob:Job|undefined;disabled:boolean;onModelAction:ModelActionHandler}) {
+/** One inference model resident on this GPU, with its unload control. LM Studio rows can be dragged onto another GPU card to move them. */
+function GpuResidentRow({node,gpuIndex,item,activeJob,disabled,onModelAction}:{node:Node;gpuIndex:number;item:GpuResidentItem;activeJob:Job|undefined;disabled:boolean;onModelAction:ModelActionHandler}) {
   const { t } = useI18n();
+  const { dragItem, startDrag, endDrag } = useModelDrag();
   const isServerManaged = item.provider === 'vllm' || item.provider === 'llamacpp';
   const unloading = activeJob?.model === item.id && activeJob.parameters.model_action === 'unload';
   const unloadDisabled = isServerManaged || disabled;
-  return <div className="gcc-vram-item">
+  const canDrag = item.provider === 'lmstudio' && !disabled
+    && (node.metrics.gpus?.length || 0) > 1
+    && node.metrics.lmstudio?.gpu_placement_supported !== false;
+  const isSelfDragging = dragItem?.nodeId === node.id && dragItem.modelId === item.id;
+  return <div
+    className={`gcc-vram-item${canDrag ? ' is-draggable-row' : ''}${isSelfDragging ? ' is-dragging' : ''}`}
+    draggable={canDrag}
+    title={canDrag ? t(`拖曳 ${item.name} 至其他 GPU 卡片即可搬移`, `Drag ${item.name} onto another GPU card to move it`) : undefined}
+    onDragStart={e => {
+      if (!canDrag) return;
+      startDrag(e, buildLmStudioDragPayload(node, item.rawName, item.loadedModel, gpuIndex));
+    }}
+    onDragEnd={endDrag}
+  >
     <div className="gcc-vram-item-head">
       <div className="gcc-vram-item-title">
+        {canDrag && <span className="gcc-drag-handle" aria-hidden="true"><DotsSixVertical size={14}/></span>}
         <span className="gcc-vram-dot is-resident" aria-hidden="true"/>
         <div className="gcc-vram-item-copy">
           <strong title={item.name}>{item.name}</strong>
@@ -186,8 +202,9 @@ function GpuResidentRow({node,item,activeJob,disabled,onModelAction}:{node:Node;
 }
 
 /** A process using this GPU that the platform does not manage; ComfyUI rows can free their VRAM cache. */
-function GpuProcessRow({node,proc,gpuIndex,activeJob,comfyControlDisabled,onModelAction}:{node:Node;proc:GpuProcess;gpuIndex:number;activeJob:Job|undefined;comfyControlDisabled:boolean;onModelAction:ModelActionHandler}) {
+function GpuProcessRow({node,proc,gpuIndex,jobs,activeJob,comfyControlDisabled,onModelAction}:{node:Node;proc:GpuProcess;gpuIndex:number;jobs:Job[];activeJob:Job|undefined;comfyControlDisabled:boolean;onModelAction:ModelActionHandler}) {
   const { t, comfyRoleLabel, processCategoryLabel, translateApiText } = useI18n();
+  const { dragItem, startDrag, endDrag } = useModelDrag();
   const isComfy = proc.category === 'comfyui';
   const freeingComfy = isComfy && activeJob?.model === 'comfyui:*' && activeJob.parameters.model_action === 'unload';
   const canFreeComfy = isComfy && !comfyControlDisabled;
@@ -205,6 +222,9 @@ function GpuProcessRow({node,proc,gpuIndex,activeJob,comfyControlDisabled,onMode
       ? ((comfy?.loaded_models?.length || 0) > 0 && comfyAllocBytes >= 64 * 1024 ** 2)
       : (comfyAllocBytes >= 64 * 1024 ** 2 || (proc.memory_used_mb ?? 0) >= 1024))
   );
+  const canDragComfy = isComfy && !comfyControlDisabled && !comfyRunning
+    && (node.metrics.gpus?.length || 0) > 1
+    && comfy?.gpu_placement_supported !== false;
   const showFreeComfyBtn = isComfy && node.capabilities.includes('comfyui.model_control') && (comfyRunning || comfyHasCacheOnGpu || freeingComfy);
   return <div className="gcc-vram-item">
     <div className="gcc-vram-item-head">
@@ -250,7 +270,21 @@ function GpuProcessRow({node,proc,gpuIndex,activeJob,comfyControlDisabled,onMode
       return <div className="gcc-vram-bundle" title={fullTooltip}>
         {leadModels.map((m, mi) => {
           const display = isComfy ? modelDisplayName(node, `comfyui:${m.name}`, m.name) : m.name;
-          return <div className="gcc-vram-bundle-row" key={`${m.name}-${mi}`}>
+          const draggableLead = canDragComfy && m.role !== 'text_encoder';
+          const selfDragging = dragItem?.nodeId === node.id && dragItem.modelId === `comfyui:${m.name}`;
+          return <div
+            className={`gcc-vram-bundle-row${draggableLead ? ' is-draggable-row' : ''}${selfDragging ? ' is-dragging' : ''}`}
+            key={`${m.name}-${mi}`}
+            draggable={draggableLead}
+            title={draggableLead ? t(`拖曳 ${display} 至其他 GPU 卡片即可搬移`, `Drag ${display} onto another GPU card to move it`) : undefined}
+            onDragStart={e => {
+              if (!draggableLead) return;
+              e.stopPropagation();
+              startDrag(e, buildComfyDragPayload(node, m.name, jobs, gpuIndex));
+            }}
+            onDragEnd={endDrag}
+          >
+            {draggableLead && <span className="gcc-drag-handle" aria-hidden="true"><DotsSixVertical size={13}/></span>}
             <span className="gcc-vram-bundle-name">{display}</span>
             {mi === 0 && companionRoles.length > 0 && (
               <span className="gcc-vram-bundle-extras">
@@ -265,9 +299,10 @@ function GpuProcessRow({node,proc,gpuIndex,activeJob,comfyControlDisabled,onMode
 }
 
 /** Everything using this GPU: resident models, an in-flight load, and unmanaged processes. */
-export function GpuWorkloadList({node,gpuIndex,residents,otherProcesses,activeJob,incomingLabel,isProviderControlDisabled,onModelAction}:{
+export function GpuWorkloadList({node,gpuIndex,residents,otherProcesses,jobs,activeJob,incomingLabel,isProviderControlDisabled,onModelAction}:{
   node:Node;
   gpuIndex:number;
+  jobs:Job[];
   residents:GpuResidentItem[];
   otherProcesses:GpuProcess[];
   activeJob:Job|undefined;
@@ -277,7 +312,7 @@ export function GpuWorkloadList({node,gpuIndex,residents,otherProcesses,activeJo
 }) {
   const { t } = useI18n();
   return <div className="gcc-vram-list">
-    {residents.map((item, i) => <GpuResidentRow key={`${item.id}-${i}`} node={node} item={item} activeJob={activeJob} disabled={isProviderControlDisabled(item.provider)} onModelAction={onModelAction}/>)}
+    {residents.map((item, i) => <GpuResidentRow key={`${item.id}-${i}`} node={node} gpuIndex={gpuIndex} item={item} activeJob={activeJob} disabled={isProviderControlDisabled(item.provider)} onModelAction={onModelAction}/>)}
     {incomingLabel && <div className="gcc-vram-item">
       <div className="gcc-vram-item-head">
         <div className="gcc-vram-item-title">
@@ -289,6 +324,6 @@ export function GpuWorkloadList({node,gpuIndex,residents,otherProcesses,activeJo
         </div>
       </div>
     </div>}
-    {otherProcesses.map((proc, i) => <GpuProcessRow key={`${proc.pid ?? proc.label}-${i}`} node={node} proc={proc} gpuIndex={gpuIndex} activeJob={activeJob} comfyControlDisabled={isProviderControlDisabled('comfyui')} onModelAction={onModelAction}/>)}
+    {otherProcesses.map((proc, i) => <GpuProcessRow key={`${proc.pid ?? proc.label}-${i}`} node={node} proc={proc} gpuIndex={gpuIndex} jobs={jobs} activeJob={activeJob} comfyControlDisabled={isProviderControlDisabled('comfyui')} onModelAction={onModelAction}/>)}
   </div>;
 }

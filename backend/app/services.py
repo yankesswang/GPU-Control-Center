@@ -418,6 +418,13 @@ def generate_lmstudio(client, job, report):
     response_format = params.get('response_format')
     if isinstance(response_format, dict) and response_format:
         payload['response_format'] = response_format
+    raw_tools = params.get('tools')
+    if isinstance(raw_tools, list) and raw_tools:
+        payload['tools'] = raw_tools
+        if params.get('tool_choice') is not None:
+            payload['tool_choice'] = params['tool_choice']
+        if isinstance(params.get('parallel_tool_calls'), bool):
+            payload['parallel_tool_calls'] = params['parallel_tool_calls']
     apply_openai_reasoning_controls(payload, params)
 
     raw_timeout = params.get('timeout_seconds', 180)
@@ -430,7 +437,11 @@ def generate_lmstudio(client, job, report):
     if ack.get('status') == 'cancelling':
         report(status='cancelled', message='尚未送出 LM Studio 推論，已取消。')
         return
+    from .openai_runtimes import _finalize_tool_calls, _merge_stream_tool_calls
     text, thinking, chunks, tokens = '', '', 0, None
+    prompt_tokens = None
+    tool_calls_acc: dict[int, dict] = {}
+    finish_reason = None
     started = last = time.monotonic()
     first_token_at: float | None = None
     done, cancel = False, False
@@ -452,15 +463,22 @@ def generate_lmstudio(client, job, report):
                 if part.get('error'):
                     raise RuntimeError(str(part['error']))
                 for choice in part.get('choices', []):
+                    if isinstance(choice.get('finish_reason'), str):
+                        finish_reason = choice['finish_reason']
                     delta = choice.get('delta', {})
                     text += delta.get('content') or ''
                     thinking += delta.get('reasoning_content') or ''
-                    if delta.get('content') or delta.get('reasoning_content'):
+                    tc_piece = delta.get('tool_calls')
+                    if tc_piece:
+                        _merge_stream_tool_calls(tool_calls_acc, tc_piece)
+                    if delta.get('content') or delta.get('reasoning_content') or tc_piece:
                         if first_token_at is None:
                             first_token_at = time.monotonic()
                         chunks += 1
                 if part.get('usage'):
                     tokens = part['usage'].get('completion_tokens')
+                    if isinstance(part['usage'].get('prompt_tokens'), int):
+                        prompt_tokens = part['usage'].get('prompt_tokens')
                 if time.monotonic() - last > .5:
                     ack = report(status='running', runtime_state={'phase': 'generating', 'text': text, 'thinking': thinking, 'chunks_received': chunks})
                     cancel = cancel or ack.get('status') == 'cancelling'
@@ -470,7 +488,11 @@ def generate_lmstudio(client, job, report):
     if not done:
         raise ExecutionUncertain('LM Studio 未回報串流完成，保留工作槽。')
     elapsed_s = max(0.001, time.monotonic() - started)
+    final_tool_calls = _finalize_tool_calls(tool_calls_acc)
+    effective_finish_reason = finish_reason or ('tool_calls' if final_tool_calls else 'stop')
     state = {'phase': 'cancelled' if cancel else 'completed', 'text': text, 'thinking': thinking}
+    if final_tool_calls:
+        state['tool_calls'] = final_tool_calls
     if tokens is not None:
         state['tokens_generated'] = tokens
     result = {
@@ -479,11 +501,16 @@ def generate_lmstudio(client, job, report):
         'model': model,
         'text': text,
         'thinking': thinking,
+        'finish_reason': effective_finish_reason,
+        'prompt_tokens': prompt_tokens,
+        'completion_tokens': tokens,
         'tokens_generated': tokens,
         'total_duration_ms': round(elapsed_s * 1000),
         'ttft_ms': round((first_token_at - started) * 1000, 1) if first_token_at is not None else None,
         'residency_policy': 'managed_by_lmstudio',
     }
+    if final_tool_calls:
+        result['tool_calls'] = final_tool_calls
     if isinstance(tokens, int) and tokens > 0:
         result['tokens_per_second'] = round(tokens / elapsed_s, 2)
     report(status='cancelled' if cancel else 'completed', progress=100, runtime_state=state,
