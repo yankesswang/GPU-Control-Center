@@ -8,7 +8,9 @@ import { type ModelActionHandler, type ModelHiddenHandler, type ModelRenameHandl
 import { HostAuthControl } from './HostAuthDialogs';
 import { HostResources } from './HostResources';
 import { SSHTelemetryControl } from './SSHTelemetryControl';
-import { residentsOnGpu, UnmappedRemoteModels, GpuDevice } from './GpuDevice';
+import { GpuDevice } from './GpuDevice';
+import { UnmappedRemoteModels } from './gpuDeviceParts';
+import { residentsOnGpu } from './gpuDeviceState';
 
 interface HostRuntimeChip {
   id: 'lmstudio' | 'ollama' | 'comfyui' | 'vllm' | 'llamacpp';
@@ -228,7 +230,7 @@ export function HardwarePanel({nodes,jobs,busy,onMaintenance,onModelAction,onRen
             <SSHTelemetryControl node={node} busy={busy} onNodeChange={onNodeChange}/>
           </div>}
           {(!sshDisconnected || gpus.length > 0) && <div className="gcc-device-grid">
-            {gpus.length ? gpus.map((gpu,i)=><GpuDevice node={node} gpu={gpu} index={i} simple simulated={node.mode==='demo'} offline={node.status==='offline'} residents={node.mode==='demo' ? [] : residentsOnGpu(node, gpu.index ?? i)} jobs={jobs} busy={busy} onModelAction={onModelAction} onManageModels={onManageModels ? tab=>onManageModels(tab,node) : undefined} key={gpu.uuid || i}/>) : <p className="gcc-muted gcc-no-gpu">{noGpuMessage}</p>}
+            {gpus.length ? gpus.map((gpu,i)=><GpuDevice node={node} gpu={gpu} index={i} simulated={node.mode==='demo'} offline={node.status==='offline'} residents={node.mode==='demo' ? [] : residentsOnGpu(node, gpu.index ?? i)} jobs={jobs} busy={busy} onModelAction={onModelAction} onManageModels={onManageModels ? tab=>onManageModels(tab,node) : undefined} key={gpu.uuid || i}/>) : <p className="gcc-muted gcc-no-gpu">{noGpuMessage}</p>}
           </div>}
           {!sshDisconnected && <HostResources node={node} jobs={jobs} onUnlockHost={onUnlockHost}/>}
           <div className="gcc-host-services">

@@ -49,7 +49,7 @@ const LOW_FREE_VRAM_THRESHOLD_MB = 1024;
 
 export const gpuCode = (idx: number) => `GPU ${String(idx).padStart(2, '0')}`;
 
-export function formatDragMb(mb?: number | null): string {
+function formatDragMb(mb?: number | null): string {
   if (mb == null || !Number.isFinite(mb)) return '—';
   return mb >= 1024 ? `${(mb / 1024).toFixed(1)} GiB` : `${Math.round(mb)} MiB`;
 }
