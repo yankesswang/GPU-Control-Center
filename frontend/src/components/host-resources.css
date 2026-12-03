@@ -1,0 +1,118 @@
+/* Flat resource columns, followed by a separate service status row. */
+.gcc-host-resources {
+  display: grid;
+  grid-template-columns: minmax(0, .8fr) minmax(0, 1fr) minmax(0, 1.45fr);
+  gap: 24px;
+  padding-block: 18px;
+  border-block-start: var(--rule-fine) solid var(--color-rule);
+}
+.gcc-host-resource {
+  --resource-color: var(--color-accent);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+  color: var(--color-ink);
+}
+.gcc-host-resource + .gcc-host-resource {
+  border-inline-start: var(--rule-fine) solid var(--color-rule);
+  padding-inline-start: 24px;
+}
+.gcc-host-resource.is-high { --resource-color: var(--color-warning); }
+.gcc-resource-heading, .gcc-resource-heading > span {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.gcc-resource-heading {
+  justify-content: space-between;
+  color: var(--color-muted);
+  font-size: var(--text-xs);
+  font-weight: 500;
+}
+.gcc-resource-heading svg { flex-shrink: 0; }
+.gcc-resource-reading {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  min-height: 30px;
+}
+.gcc-resource-reading > strong {
+  color: var(--color-ink);
+  font: 500 23px/1.25 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -.04em;
+}
+.gcc-host-resource.is-high .gcc-resource-reading > strong { color: var(--resource-color); }
+.gcc-resource-reading > span {
+  color: var(--color-muted);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+}
+.gcc-resource-track {
+  display: block;
+  height: 3px;
+  background: var(--color-rule);
+  border-radius: var(--radius-pill);
+  overflow: hidden;
+}
+.gcc-resource-track > span {
+  display: block;
+  height: 100%;
+  background: var(--resource-color);
+  transform-origin: left;
+}
+.gcc-host-resources > .gcc-storage-summary {
+  appearance: none;
+  width: 100%;
+  padding-block: 0;
+  padding-inline-end: 0;
+  background: transparent;
+  border-block: 0;
+  border-inline-end: 0;
+  border-radius: 0;
+  text-align: start;
+  cursor: pointer;
+  transition: color 160ms ease;
+}
+.gcc-storage-summary .gcc-resource-link { justify-content: center; width: 28px; height: 28px; margin-block: -6px; color: var(--color-muted); border-radius: 50%; transition: color 160ms ease, background 160ms ease; }
+.gcc-storage-summary:hover .gcc-resource-link { background: var(--color-paper-3); }
+.gcc-storage-summary:hover .gcc-resource-link,
+.gcc-storage-summary:focus-visible .gcc-resource-link { color: var(--color-accent); }
+.gcc-host-services {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 24px;
+  padding-block-start: 12px;
+  border-block-start: var(--rule-fine) solid var(--color-rule);
+  color: var(--color-muted);
+  font-size: var(--text-xs);
+}
+.gcc-host-service-list { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 22px; }
+.gcc-host-service-label { font-size: 11px; color: var(--color-muted); }
+.gcc-host-service { display: inline-flex; align-items: center; gap: 7px; }
+.gcc-host-service strong { color: var(--color-ink); font: 500 var(--text-xs)/1 var(--font-mono); }
+.gcc-host-services > .gcc-button { margin-inline-start: auto; }
+.gcc-host-manage { display: flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; gap: 6px 8px; margin-inline-start: auto; }
+.gcc-host-manage .gcc-heartbeat { margin: 0; color: var(--color-muted); font-size: 11px; }
+.gcc-host-manage .gcc-heartbeat time { font-family: var(--font-mono); }
+@media (max-width: 800px) {
+  .gcc-host-resources { grid-template-columns: repeat(2, minmax(0,1fr)); gap: 18px; }
+  .gcc-host-resources > .gcc-storage-summary { grid-column: 1/-1; border-inline-start: 0; border-block-start: var(--rule-fine) solid var(--color-rule); padding-inline-start: 0; padding-block-start: 16px; }
+}
+@media (max-width: 480px) {
+  .gcc-host-resources { gap: 16px; }
+  .gcc-host-resource + .gcc-host-resource { padding-inline-start: 16px; }
+  .gcc-resource-reading { align-items: flex-start; flex-direction: column; }
+  .gcc-storage-summary .gcc-resource-reading { flex-direction: row; align-items: baseline; }
+  .gcc-host-service-list { column-gap: 14px; }
+  .gcc-host-services { gap: 10px; }
+  .gcc-host-service-label { flex-basis: 100%; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .gcc-host-resources > .gcc-storage-summary { transition: none; }
+}

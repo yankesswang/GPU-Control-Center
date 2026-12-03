@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import platform
 import re
 import subprocess
 import sys
+from pathlib import Path
 from typing import Any
 
 import psutil
@@ -39,7 +41,7 @@ def collect_nvidia_gpus() -> list[dict[str, Any]]:
     gpus: list[dict[str, Any]] = []
     query = (
         'index,uuid,name,utilization.gpu,memory.used,memory.total,temperature.gpu,'
-        'power.draw,power.limit,fan.speed,clocks.current.graphics,clocks.current.memory,pstate'
+        'power.draw,power.limit,fan.speed,clocks.current.graphics,clocks.current.memory,pstate,display_active'
     )
     try:
         result = subprocess.run(
@@ -81,6 +83,9 @@ def collect_nvidia_gpus() -> list[dict[str, Any]]:
                 clock_mem_mhz=_float_or_none(parts[11]),
                 pstate=parts[12] if parts[12] and not parts[12].startswith('[') else None,
             )
+        gpu_entry['display_active'] = (
+            parts[13].lower() == 'enabled' if len(parts) >= 14 and parts[13].lower() in ('enabled', 'disabled') else None
+        )
         gpus.append(gpu_entry)
     return gpus
 
@@ -154,9 +159,27 @@ def collect_apple_silicon_gpus(memory: Any) -> list[dict[str, Any]]:
     return parse_apple_displays_json(result.stdout, memory_total_mb, memory_used_mb)
 
 
+def collect_memory_psi() -> float | None:
+    """Linux memory-stall percentage over 10s; unsupported/unreadable is unknown."""
+    if not sys.platform.startswith('linux'):
+        return None
+    try:
+        for line in Path('/proc/pressure/memory').read_text().splitlines():
+            if line.startswith('some '):
+                value = float(dict(item.split('=', 1) for item in line.split()[1:])['avg10'])
+                return value if math.isfinite(value) and 0 <= value <= 100 else None
+    except (OSError, ValueError, KeyError):
+        pass
+    return None
+
+
 def collect_host_metrics() -> dict[str, Any]:
     """Collect host CPU, memory, disk, and GPU telemetry across Linux, macOS, and Windows."""
     memory = psutil.virtual_memory()
+    try:
+        swap = psutil.swap_memory()
+    except (OSError, NotImplementedError):
+        swap = None
     gpus = collect_nvidia_gpus()
     if not gpus and sys.platform == 'darwin':
         gpus = collect_apple_silicon_gpus(memory)
@@ -182,8 +205,10 @@ def collect_host_metrics() -> dict[str, Any]:
         pass
 
     disk_percent = None
+    disk = None
     try:
-        disk_percent = round(psutil.disk_usage(os.path.abspath(os.sep)).percent, 1)
+        disk = psutil.disk_usage(os.path.abspath(os.sep))
+        disk_percent = round(disk.percent, 1)
     except OSError:
         pass
 
@@ -191,10 +216,17 @@ def collect_host_metrics() -> dict[str, Any]:
         cpu_percent=psutil.cpu_percent(),
         cpu_temp_c=cpu_temp_c,
         load_avg_1m=load_avg_1m,
+        ram_available_gb=round(memory.available / 1024**3, 3) if hasattr(memory, 'available') else None,
+        swap_used_gb=round(swap.used / 1024**3, 3) if swap else None,
+        swap_total_gb=round(swap.total / 1024**3, 3) if swap else None,
+        memory_psi_some_avg10=collect_memory_psi(),
         ram_percent=memory.percent,
         ram_used_gb=round(memory.used / 1024**3, 1),
         ram_total_gb=round(memory.total / 1024**3, 1),
         disk_percent=disk_percent,
+        disk_total_bytes=getattr(disk, 'total', None) if disk else None,
+        disk_used_bytes=getattr(disk, 'used', None) if disk else None,
+        disk_free_bytes=getattr(disk, 'free', None) if disk else None,
         gpus=gpus,
         platform_os=platform.system().lower(),
         platform_arch=platform.machine().lower(),

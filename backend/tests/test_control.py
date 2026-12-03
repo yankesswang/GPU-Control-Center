@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 
+from app import db as app_db
 from app import host_auth, main
 from app.db import Base, engine
 from app.models import Job, now
@@ -21,8 +22,8 @@ def client(monkeypatch):
         conn.execute(text(f'CREATE SCHEMA {schema}'))
     test_engine = create_engine(engine.url, connect_args={'options': f'-csearch_path={schema}'})
     Base.metadata.create_all(test_engine)
-    monkeypatch.setattr(main, 'Session', sessionmaker(test_engine, expire_on_commit=False))
-    monkeypatch.setattr(main, 'engine', test_engine)
+    monkeypatch.setattr(app_db, 'Session', sessionmaker(test_engine, expire_on_commit=False))
+    monkeypatch.setattr(app_db, 'engine', test_engine)
     monkeypatch.setenv('ENABLE_REMOTE_WORKERS', 'false')
     monkeypatch.setenv('AGENT_TOKEN', 'integration-test-token')
     monkeypatch.setenv('ENABLE_DEMO', 'true')
@@ -99,6 +100,38 @@ def test_maintenance_survives_heartbeat(client):
     assert claim(client)
 
 
+def test_host_rename_survives_heartbeat(client):
+    register(client)
+    response = client.patch('/api/nodes/test-node/name', json={'name': '  Emily 的電腦  '})
+    assert response.status_code == 200
+    assert response.json()['name'] == 'Emily 的電腦'
+    assert response.json()['id'] == 'test-node'
+    register(client)
+    node = client.get('/api/nodes').json()[0]
+    assert node['name'] == 'Emily 的電腦'
+    new_job(client)
+    assert claim(client)['node_id'] == 'test-node'
+
+
+@pytest.mark.parametrize('name', ['', '   ', 'x' * 101])
+def test_host_rename_rejects_invalid_names(client, name):
+    register(client)
+    assert client.patch('/api/nodes/test-node/name', json={'name': name}).status_code == 422
+    assert client.get('/api/nodes').json()[0]['name'] == 'test-node'
+
+
+def test_host_rename_missing_node(client):
+    assert client.patch('/api/nodes/missing/name', json={'name': 'New name'}).status_code == 404
+
+
+def test_unedited_host_name_still_follows_agent(client):
+    register(client)
+    response = client.put('/api/agent/nodes/test-node', headers=AUTH,
+                          json={'name': 'Updated agent name', 'mode': 'demo'})
+    assert response.status_code == 200
+    assert client.get('/api/nodes').json()[0]['name'] == 'Updated agent name'
+
+
 def test_cancel_requires_agent_ack_and_retry_creates_new_job(client):
     register(client)
     new_job(client)
@@ -117,7 +150,7 @@ def test_stale_attempt_and_lease_timeout_do_not_redispatch(client):
     new_job(client)
     job = claim(client)
     assert report(client, job, attempt_id='stale').status_code == 409
-    with main.Session.begin() as db:
+    with app_db.Session.begin() as db:
         db.get(Job, job['id']).lease_until = now() - timedelta(seconds=60)
     main.reconcile()
     assert client.get(f"/api/jobs/{job['id']}").json()['status'] == 'unknown'
@@ -157,7 +190,7 @@ def test_cancellation_intent_survives_lease_loss(client):
     new_job(client)
     job = claim(client)
     client.post(f"/api/jobs/{job['id']}/cancel")
-    with main.Session.begin() as db:
+    with app_db.Session.begin() as db:
         db.get(Job, job['id']).lease_until = now() - timedelta(seconds=60)
     main.reconcile()
     assert client.get(f"/api/jobs/{job['id']}").json()['status'] == 'unknown'
@@ -193,7 +226,7 @@ def test_explanation_without_workers_and_unknown_execution(client):
     assert client.get(f"/api/jobs/{job['id']}/explain").json()['reason'] == 'no_compatible_node'
     register(client)
     claim(client)
-    with main.Session.begin() as db:
+    with app_db.Session.begin() as db:
         db.get(Job, job['id']).lease_until = now() - timedelta(seconds=60)
     main.reconcile()
     assert client.get(f"/api/jobs/{job['id']}/explain").json()['reason'] == 'execution_unconfirmed'
@@ -445,6 +478,24 @@ def test_model_aliases_persist_across_heartbeat_and_clear(client):
     assert client.patch('/api/nodes/host/model-aliases', json={'model': 'invalid', 'alias': 'x'}).status_code == 422
 
 
+def test_model_notes_override_and_reset(client):
+    register_host(client)
+    res = client.patch('/api/nodes/host/model-notes', json={'model': 'comfyui:s3.safetensors', 'summary': ' 影片生成 ', 'tags': ['W4A8', ' ', 'W4A8', 'S3']})
+    assert res.status_code == 200
+    assert res.json()['model_notes'] == {'comfyui:s3.safetensors': {'summary': '影片生成', 'tags': ['W4A8', 'S3']}}
+    # Survives heartbeat updates
+    register_host(client)
+    assert client.get('/api/nodes').json()[0]['model_notes']['comfyui:s3.safetensors']['summary'] == '影片生成'
+    # Partial override keeps only provided fields
+    partial = client.patch('/api/nodes/host/model-notes', json={'model': 'comfyui:s3.safetensors', 'tags': []})
+    assert partial.json()['model_notes'] == {'comfyui:s3.safetensors': {'tags': []}}
+    # Reset restores auto-derived description
+    reset = client.patch('/api/nodes/host/model-notes', json={'model': 'comfyui:s3.safetensors', 'reset': True})
+    assert reset.json()['model_notes'] == {}
+    assert client.patch('/api/nodes/host/model-notes', json={'model': 'invalid', 'summary': 'x'}).status_code == 422
+    assert client.patch('/api/nodes/host/model-notes', json={'model': 'comfyui:a', 'tags': ['x' * 41]}).status_code == 422
+
+
 def test_hidden_models_batch_update_and_persistence(client):
     register_host(client)
     res = client.patch('/api/nodes/host/hidden-models', json={'hide': ['lmstudio:test', 'comfyui:s3.safetensors']})
@@ -555,7 +606,7 @@ def test_add_remote_connection_persists_and_uses_central_slot(client, remote_tra
     assert saved['status'] == 'offline'  # No invented successful heartbeat.
     assert client.post('/api/connections', json={'name': 'emily-pc', 'url': 'other-host'}).status_code == 409
     assert client.post('/api/connections', json={'name': 'another-name', 'url': 'http://10.8.22.92:1234'}).status_code == 409
-    with main.Session() as db:
+    with app_db.Session() as db:
         env = worker_environment(db.get(Node, 'emily-pc'))
     assert env['LMSTUDIO_URL'] == 'http://10.8.22.92:1234'
     assert 'LMSTUDIO_API_TOKEN' not in env
@@ -643,6 +694,31 @@ def test_add_remote_host_with_password_protects_model_actions(client, remote_tra
         json={'model': 'lmstudio:remote', 'action': 'load'},
     )
     assert header_job.status_code == 201, header_job.text
+
+
+def test_remember_browser_keeps_unlock_after_api_token_expires(client, remote_transport, monkeypatch):
+    from types import SimpleNamespace
+    import time
+
+    monkeypatch.setenv('HOST_AUTH_TTL_SECONDS', '60')
+    assert client.post('/api/connections', json={
+        'name': 'remember-host', 'url': 'host', 'password': 'host-pass',
+    }).status_code == 201
+    path = '/api/nodes/remember-host/auth'
+    response = client.post(path + '/unlock', json={'password': 'host-pass', 'remember_browser': True})
+    assert response.status_code == 200
+    assert response.json()['ttl_seconds'] == 60
+    assert 'HttpOnly' in response.headers['set-cookie']
+    assert 'Max-Age=3153' in response.headers['set-cookie']
+
+    monkeypatch.setattr(host_auth, 'time', SimpleNamespace(time=lambda: time.time() + 120, monotonic=time.monotonic))
+    assert client.get('/api/nodes').json()[0]['auth_unlocked']
+    assert client.post(path + '/lock').status_code == 200
+    assert not client.get('/api/nodes').json()[0]['auth_unlocked']
+
+    assert client.post(path + '/unlock', json={'password': 'host-pass', 'remember_browser': True}).status_code == 200
+    assert client.post('/api/auth/logout').status_code == 200
+    assert not client.get('/api/nodes').json()[0]['auth_unlocked']
 
 
 def test_local_host_password_lifecycle_heartbeat_and_rotation(client):
@@ -918,3 +994,70 @@ def test_comfyui_inference_job_and_load_options_via_central_api(client):
     assert load_res.status_code == 201, load_res.text
     assert load_res.json()['parameters']['weight_dtype'] == 'fp8_e4m3fn_fast'
     assert 'fp8_e4m3fn_fast' in load_res.json()['name']
+
+
+def test_cancel_unknown_job_immediately_releases_slot(client):
+    register(client)
+    new_job(client)
+    job = claim(client)
+    with app_db.Session.begin() as db:
+        db.get(Job, job['id']).lease_until = now() - timedelta(seconds=60)
+    main.reconcile()
+    assert client.get(f"/api/jobs/{job['id']}").json()['status'] == 'unknown'
+    next_job = new_job(client)
+    assert claim(client) is None
+
+    cancelled = client.post(f"/api/jobs/{job['id']}/cancel")
+    assert cancelled.status_code == 200
+    assert cancelled.json()['status'] == 'cancelled'
+    assert cancelled.json()['finished_at'] is not None
+
+    # A subsequent reconcile must not flip it back to unknown, and the slot is free.
+    main.reconcile()
+    assert client.get(f"/api/jobs/{job['id']}").json()['status'] == 'cancelled'
+    claimed = claim(client)
+    assert claimed is not None and claimed['id'] == next_job['id']
+
+
+def test_reconcile_auto_resolves_stale_unknown_job_and_frees_slot(client):
+    register(client)
+    new_job(client)
+    job = claim(client)
+    with app_db.Session.begin() as db:
+        db.get(Job, job['id']).lease_until = now() - timedelta(seconds=60)
+    main.reconcile()
+    assert client.get(f"/api/jobs/{job['id']}").json()['status'] == 'unknown'
+
+    # Once lease has been expired past GCC_UNKNOWN_STALE_SECONDS (default 300s) and node is online,
+    # reconcile automatically closes the dead unknown job so the node is not permanently deadlocked.
+    with app_db.Session.begin() as db:
+        db.get(Job, job['id']).lease_until = now() - timedelta(seconds=400)
+    register(client)  # keep node online
+    main.reconcile()
+    resolved = client.get(f"/api/jobs/{job['id']}").json()
+    assert resolved['status'] == 'failed'
+    assert resolved['finished_at'] is not None
+    next_job = new_job(client)
+    claimed = claim(client)
+    assert claimed is not None and claimed['id'] == next_job['id']
+
+
+def test_list_jobs_orders_running_before_queued_and_history(client):
+    register(client)
+    running_job = new_job(client, name='Running older')
+    claimed = claim(client)
+    assert claimed is not None and claimed['id'] == running_job['id']
+
+    queued_low = new_job(client, name='Queued low', priority=0)
+    queued_high = new_job(client, name='Queued high', priority=5)
+    cancelled_newest = new_job(client, name='Cancelled newest')
+    assert client.post(f"/api/jobs/{cancelled_newest['id']}/cancel").status_code == 200
+
+    rows = client.get('/api/jobs').json()
+    ids = [r['id'] for r in rows]
+    assert ids[:4] == [
+        running_job['id'],
+        queued_high['id'],
+        queued_low['id'],
+        cancelled_newest['id'],
+    ]

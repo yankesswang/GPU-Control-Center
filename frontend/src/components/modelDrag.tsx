@@ -49,7 +49,7 @@ const LOW_FREE_VRAM_THRESHOLD_MB = 1024;
 
 export const gpuCode = (idx: number) => `GPU ${String(idx).padStart(2, '0')}`;
 
-export function formatDragMb(mb?: number | null): string {
+function formatDragMb(mb?: number | null): string {
   if (mb == null || !Number.isFinite(mb)) return '—';
   return mb >= 1024 ? `${(mb / 1024).toFixed(1)} GiB` : `${Math.round(mb)} MiB`;
 }
@@ -285,10 +285,14 @@ export function evaluateGpuDrop(
       insufficientVram: false,
     };
   }
+  const observedGpus = Object.keys(payload.observedMbByGpu).map(Number);
+  const onlyOnTarget = payload.provider === 'lmstudio'
+    && !payload.pinnedGpuIndices?.length
+    && observedGpus.length === 1
+    && observedGpus[0] === targetGpuIndex;
   if (
     payload.isLoaded &&
-    payload.pinnedGpuIndices?.length === 1 &&
-    payload.pinnedGpuIndices[0] === targetGpuIndex
+    ((payload.pinnedGpuIndices?.length === 1 && payload.pinnedGpuIndices[0] === targetGpuIndex) || onlyOnTarget)
   ) {
     return {
       allowed: false,
@@ -642,7 +646,7 @@ export function HostVramDropCard({
           <p className="gcc-vram-drag-hint">
             {isDraggingThisHost
               ? t(`將「${dragItem.displayName}」放開於下方目標 GPU`, `Drop "${dragItem.displayName}" onto a target GPU below`)
-              : t('可拖曳左側模型或卡片標籤至此處指定 GPU', 'Drag any model row or badge here to pin to a GPU')}
+              : t('可拖曳模型或卡片標籤至此處指定 GPU', 'Drag any model row or badge here to pin to a GPU')}
           </p>
         </div>
         <span>{gpus.length} {t('張', gpus.length === 1 ? 'GPU' : 'GPUs')}</span>

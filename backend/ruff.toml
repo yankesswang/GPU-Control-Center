@@ -1,0 +1,15 @@
+# Backend lint: syntax errors, pyflakes (unused/undefined names) and bugbear.
+target-version = "py312"
+line-length = 160
+
+[lint]
+select = ["E9", "F", "B"]
+ignore = [
+    "B008",  # FastAPI dependency defaults (Depends/Header/Query) are calls by design
+]
+
+[lint.per-file-ignores]
+"tests/*" = ["F401", "F811"]  # pytest fixtures are shared by importing them
+# TODO: these files have in-flight changes on main; fix the findings and drop these entries after it lands.
+"app/runtimes.py" = ["B023"]
+"app/services.py" = ["B904"]

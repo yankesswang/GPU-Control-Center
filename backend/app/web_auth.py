@@ -5,15 +5,20 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import os
 import secrets
 import threading
 import time
 
-from fastapi import HTTPException, Request, Response
+from fastapi import Request, Response
 from fastapi.responses import JSONResponse
 
+from .errors import ApiError
 from .host_auth import verify_password
+from .net_trust import client_ip, is_secure_request
+
+logger = logging.getLogger(__name__)
 
 COOKIE_NAME = 'gcc_web_session'
 DEFAULT_USERNAME = 'admin'
@@ -54,8 +59,20 @@ def ttl_seconds() -> int:
         return DEFAULT_TTL_SECONDS
 
 
+_warned_ephemeral = False
+
+
 def _signing_key() -> bytes:
-    secret = os.getenv('WEB_AUTH_SECRET') or os.getenv('AGENT_TOKEN') or _EPHEMERAL_FALLBACK
+    # Deliberately independent of AGENT_TOKEN: that token is distributed to every
+    # GPU host, so it must never be able to mint console sessions.
+    global _warned_ephemeral
+    secret = os.getenv('WEB_AUTH_SECRET', '').strip()
+    if not secret:
+        if is_enabled() and not _warned_ephemeral:
+            logger.warning('WEB_AUTH_SECRET is not set; console sessions will not survive an API restart. '
+                           'Run scripts/start.sh to generate it.')
+            _warned_ephemeral = True
+        secret = _EPHEMERAL_FALLBACK
     return hmac.new(b'gcc-web-auth-v1', secret.encode('utf-8'), hashlib.sha256).digest()
 
 
@@ -94,8 +111,7 @@ def _verify_payload(token: str | None) -> dict | None:
 
 
 def _is_secure_request(request: Request) -> bool:
-    proto = request.headers.get('x-forwarded-proto', '').split(',')[0].strip().lower()
-    return proto == 'https' or request.url.scheme == 'https'
+    return is_secure_request(request)
 
 
 def verify_credentials(username: str, password: str) -> bool:
@@ -174,9 +190,13 @@ def get_authenticated_username(request: Request) -> str | None:
     return user
 
 
-def has_valid_agent_token(request: Request) -> bool:
-    expected = os.getenv('AGENT_TOKEN', '')
-    provided = request.headers.get('x-agent-token', '')
+INTERNAL_TOKEN_HEADER = 'X-Internal-Token'
+
+
+def has_valid_internal_token(request: Request) -> bool:
+    """Server-to-server credential (API <-> MCP container). Never shipped to GPU hosts."""
+    expected = os.getenv('INTERNAL_API_TOKEN', '').strip()
+    provided = request.headers.get(INTERNAL_TOKEN_HEADER.lower(), '')
     if not expected or not provided:
         return False
     return hmac.compare_digest(expected.encode('utf-8'), provided.encode('utf-8'))
@@ -196,8 +216,7 @@ def path_requires_web_auth(path: str) -> bool:
 
 
 def _client_ip(request: Request) -> str:
-    forwarded = request.headers.get('x-forwarded-for', '').split(',')[0].strip()
-    return forwarded or (request.client.host if request.client else 'unknown')
+    return client_ip(request)
 
 
 def check_rate_limit(request: Request) -> None:
@@ -210,7 +229,7 @@ def check_rate_limit(request: Request) -> None:
         else:
             _failed_attempts.pop(key, None)
         if len(recent) >= RATE_LIMIT_MAX_FAILURES:
-            raise HTTPException(429, 'Too many failed login attempts. Try again later.')
+            raise ApiError(429, 'login_rate_limited', 'Too many failed login attempts. Try again later.')
 
 
 def record_auth_failure(request: Request) -> None:
@@ -249,7 +268,7 @@ class WebAuthMiddleware:
             await self.app(scope, receive, send)
             return
         request = Request(scope)
-        if has_valid_agent_token(request) or get_authenticated_username(request) is not None:
+        if has_valid_internal_token(request) or get_authenticated_username(request) is not None:
             await self.app(scope, receive, send)
             return
         response = JSONResponse(

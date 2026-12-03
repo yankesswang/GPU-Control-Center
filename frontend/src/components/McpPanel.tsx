@@ -8,8 +8,6 @@ import {
   Copy,
   Globe,
   Key,
-  LockSimple,
-  LockSimpleOpen,
   PlugsConnected,
   Plus,
   Prohibit,
@@ -31,8 +29,8 @@ import { useI18n } from '../i18n';
 import { Empty, Skeleton } from './ui';
 
 type ProtocolTab = 'api' | 'mcp';
-type ApiPreset = 'openai-python' | 'openai-node' | 'rest-text' | 'rest-image' | 'rest-stream';
-type ClientPreset = 'claude-code' | 'codex' | 'cursor' | 'claude-desktop' | 'python' | 'curl';
+type ApiPreset = 'claude-code-anthropic' | 'openai-python' | 'openai-node' | 'open-webui' | 'rest-text' | 'rest-image' | 'rest-stream';
+type ClientPreset = 'claude-code' | 'codex' | 'cursor' | 'claude-desktop' | 'gpucc-cli' | 'python' | 'curl';
 type ScopePreset = 'both' | 'api' | 'mcp';
 
 function CopySnippetButton({ text, label }: { text: string; label?: string }) {
@@ -77,7 +75,7 @@ function scopeBadges(allowed?: AllowedApi[]): AllowedApi[] {
 }
 
 export function McpPanel() {
-  const { isZh, t, formatTime, translateApiText } = useI18n();
+  const { isZh, t, formatTime, translateApiText, apiErrorText } = useI18n();
   const [info, setInfo] = useState<McpInfo | null>(null);
   const [tokens, setTokens] = useState<McpToken[]>([]);
   const [loading, setLoading] = useState(true);
@@ -94,7 +92,8 @@ export function McpPanel() {
 
   const [preset, setPreset] = useState<ClientPreset>('claude-code');
   const [roleFilter, setRoleFilter] = useState<'all' | McpRole>('all');
-  const [apiRoleFilter, setApiRoleFilter] = useState<'all' | McpRole>('all');
+  const [catalogTab, setCatalogTab] = useState<ProtocolTab>('api');
+  const [confirming, setConfirming] = useState<{ id: string; action: 'revoke' | 'delete' } | null>(null);
   const [endpointUrl, setEndpointUrl] = useState('');
   const endpointEdited = useRef(false);
 
@@ -108,14 +107,13 @@ export function McpPanel() {
       setTokens(tokenList);
       setError('');
       if (!endpointEdited.current && typeof window !== 'undefined') {
-        const host = window.location.hostname || 'localhost';
-        setEndpointUrl(`http://${host}:${mcpInfo.default_port}${mcpInfo.path}`);
+        setEndpointUrl(`${window.location.origin}${mcpInfo.path}`);
       }
       if (!apiBaseEdited.current && typeof window !== 'undefined') {
         setApiBaseUrl(window.location.origin);
       }
     } catch (e) {
-      setError(e instanceof Error ? translateApiText(e.message) : t('無法載入 API 與 MCP 設定', 'Failed to load API & MCP settings'));
+      setError(apiErrorText(e, t('無法載入 API 與 MCP 設定', 'Failed to load API & MCP settings')));
     } finally {
       setLoading(false);
     }
@@ -128,30 +126,63 @@ export function McpPanel() {
   }, [load]);
 
   const host = typeof window !== 'undefined' ? (window.location.hostname || 'localhost') : 'localhost';
+  const scheme = typeof window !== 'undefined' ? window.location.protocol : 'http:';
   const originUrl = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:5180';
 
-  const directApiBase = `http://${host}:8088`;
+  const directApiBase = `${scheme}//${host}:${info?.api_port ?? 8088}`;
   const cleanApiBase = (apiBaseUrl || originUrl).trim().replace(/\/+$/, '');
   const openaiPath = info?.api_base_paths?.openai || '/v1';
   const restPath = info?.api_base_paths?.rest || '/api/v1';
 
   const directUrl = useMemo(() => {
     const port = info?.default_port ?? 8090;
-    return `http://${host}:${port}/mcp`;
-  }, [info, host]);
+    return `${scheme}//${host}:${port}${info?.path || '/mcp'}`;
+  }, [info, host, scheme]);
 
   const proxyUrl = useMemo(() => {
-    return `${originUrl}/mcp`;
-  }, [originUrl]);
+    return `${originUrl}${info?.path || '/mcp'}`;
+  }, [info, originUrl]);
 
-  const snippetToken = freshToken?.token || (info?.auth_enabled ? 'gcc_mcp_YOUR_TOKEN_HERE' : '');
-  const apiSnippetToken = freshToken?.token || (info?.auth_enabled ? 'gcc_api_YOUR_TOKEN_HERE' : '');
+  // Only pre-fill the fresh token into snippets for protocols it is actually allowed to call.
+  const freshScopes = freshToken ? scopeBadges(freshToken.allowed_apis) : [];
+  const freshForMcp = freshToken && freshScopes.includes('mcp') ? freshToken.token : null;
+  const freshForApi = freshToken && freshScopes.includes('api') ? freshToken.token : null;
+  const snippetToken = freshForMcp || (info?.auth_enabled ? 'gcc_mcp_YOUR_TOKEN_HERE' : '');
+  const apiSnippetToken = freshForApi || (info?.auth_enabled ? 'gcc_api_YOUR_TOKEN_HERE' : '');
+  const scopeMismatch = (proto: ProtocolTab) => Boolean(freshToken && !freshScopes.includes(proto));
   const sdkKeyValue = apiSnippetToken || 'gcc-local-dev';
   const cleanUrl = (endpointUrl || directUrl).trim();
 
   const apiSnippet = useMemo(() => {
     const authCurlFlag = apiSnippetToken ? ` \\\n  -H "Authorization: Bearer ${apiSnippetToken}"` : '';
     switch (apiPreset) {
+      case 'claude-code-anthropic':
+        return (
+          `${isZh ? '# 1. 讓 Claude Code 直接路由至本機 GPU 機隊（自動對應最佳可用本機模型）' : '# 1. Point Claude Code directly at your local GPU fleet (auto-resolves claude-* aliases)'}\n` +
+          `ANTHROPIC_BASE_URL="${cleanApiBase}" \\\n` +
+          `ANTHROPIC_API_KEY="${sdkKeyValue}" \\\n` +
+          `claude\n\n` +
+          `${isZh ? '# 2. Anthropic Python SDK（支援串流、thinking 與 tool_use）' : '# 2. Anthropic Python SDK (supports streaming, thinking & tool_use)'}\n` +
+          `import anthropic\n\n` +
+          `client = anthropic.Anthropic(\n` +
+          `    base_url="${cleanApiBase}",\n` +
+          `    api_key="${sdkKeyValue}",\n` +
+          `)\n` +
+          `msg = client.messages.create(\n` +
+          `    model="auto:coding",\n` +
+          `    max_tokens=512,\n` +
+          `    messages=[{"role": "user", "content": "${isZh ? '寫一個極簡 FastAPI 健康檢查端點。' : 'Write a minimal FastAPI healthcheck endpoint.'}"}],\n` +
+          `)\n` +
+          `print(msg.content[0].text)`
+        );
+      case 'open-webui':
+        return (
+          `${isZh ? '# Open WebUI / Cline / Continue.dev — 直接填入以下 OpenAI 相容端點' : '# Open WebUI / Cline / Continue.dev — drop in these OpenAI-compatible settings'}\n` +
+          `OPENAI_API_BASE_URL=${cleanApiBase}${openaiPath}\n` +
+          `OPENAI_API_KEY=${sdkKeyValue}\n\n` +
+          `${isZh ? '# 支援功能：/v1/models · /v1/chat/completions（含 Tool Calling）· /v1/embeddings · /v1/images/generations' : '# Supported: /v1/models · /v1/chat/completions (with Tool Calling) · /v1/embeddings · /v1/images/generations'}\n` +
+          `${isZh ? '# 智慧別名：model 可填 "auto"、"auto:coding"、"auto:reasoning"、"auto:vision"、"auto:fast"' : '# Smart model aliases: "auto", "auto:coding", "auto:reasoning", "auto:vision", "auto:fast"'}`
+        );
       case 'openai-python':
         return (
           `from openai import OpenAI\n\n` +
@@ -267,6 +298,8 @@ export function McpPanel() {
 
   const apiSnippetLabel = useMemo(() => {
     switch (apiPreset) {
+      case 'claude-code-anthropic': return `Claude Code / Anthropic SDK · /v1/messages`;
+      case 'open-webui': return `Open WebUI / Cline / Continue · ${openaiPath}`;
       case 'openai-python': return `OpenAI Python SDK · ${openaiPath}`;
       case 'openai-node': return `OpenAI Node.js / TS · ${openaiPath}`;
       case 'rest-text': return `REST · POST ${restPath}/text/generate`;
@@ -314,6 +347,19 @@ export function McpPanel() {
           2,
         );
       }
+      case 'gpucc-cli': {
+        const tokLine = snippetToken ? `export GPU_CONTROL_CENTER_MCP_TOKEN="${snippetToken}"\n` : '';
+        return (
+          `${isZh ? '# 免安裝（uvx）或 pip 安裝 gpucc 終端機工具' : '# Run gpucc from your terminal via uvx (zero install)'}\n` +
+          `export GPU_CONTROL_CENTER_MCP_URL="${cleanUrl}"\n` +
+          tokLine +
+          `alias gpucc='uvx --from "git+https://github.com/yankesswang/GPU-Control-Center.git#subdirectory=mcp-package" gpucc'\n\n` +
+          `gpucc nodes\n` +
+          `cat error.log | gpucc ask "${isZh ? '用 3 點總結錯誤原因' : 'Summarize the root cause in 3 bullets'}" --no-think\n` +
+          `gpucc image "isometric homelab server rack, glowing emerald LEDs" -o rack.png\n` +
+          `gpucc energy --range 7d`
+        );
+      }
       case 'python': {
         const headerLine = snippetToken
           ? `    headers = {"Authorization": "Bearer ${snippetToken}"}\n`
@@ -327,7 +373,7 @@ export function McpPanel() {
           `        async with ClientSession(read, write) as session:\n` +
           `            await session.initialize()\n` +
           `            res = await session.call_tool("run_inference", {\n` +
-          `                "prompt": "用三點說明集中式 GPU 排程的優勢。",\n` +
+          `                "prompt": "${isZh ? '用三點說明集中式 GPU 排程的優勢。' : 'Explain the benefits of centralized GPU scheduling in three bullet points.'}",\n` +
           `                "max_tokens": 256,\n` +
           `            })\n` +
           `            print(res.structuredContent["text"])\n\n` +
@@ -344,16 +390,17 @@ export function McpPanel() {
         );
       }
     }
-  }, [preset, cleanUrl, snippetToken]);
+  }, [preset, cleanUrl, snippetToken, isZh]);
 
   async function revokeToken(tok: McpToken) {
     setBusy(true);
     setError('');
     try {
       await api(`/mcp/tokens/${tok.id}/revoke`, 'POST');
+      setConfirming(null);
       await load();
     } catch (e) {
-      setError(e instanceof Error ? translateApiText(e.message) : t('撤銷失敗', 'Failed to revoke token'));
+      setError(apiErrorText(e, t('撤銷失敗', 'Failed to revoke token')));
     } finally {
       setBusy(false);
     }
@@ -365,9 +412,10 @@ export function McpPanel() {
     try {
       await api(`/mcp/tokens/${tok.id}`, 'DELETE');
       if (freshToken?.id === tok.id) setFreshToken(null);
+      setConfirming(null);
       await load();
     } catch (e) {
-      setError(e instanceof Error ? translateApiText(e.message) : t('刪除失敗', 'Failed to delete token'));
+      setError(apiErrorText(e, t('刪除失敗', 'Failed to delete token')));
     } finally {
       setBusy(false);
     }
@@ -376,7 +424,29 @@ export function McpPanel() {
   if (loading && !info) return <Skeleton rows={5} />;
 
   const apiEndpoints = info?.api_endpoints || [];
-  const filteredApiEndpoints = apiEndpoints.filter(ep => apiRoleFilter === 'all' || ep.role === apiRoleFilter);
+  const filteredApiEndpoints = apiEndpoints.filter(ep => roleFilter === 'all' || ep.role === roleFilter);
+  const openAdmin = Boolean(info && !info.auth_enabled && info.default_role === 'admin');
+  const routeIsProxy = protocolTab === 'api' ? cleanApiBase === originUrl : cleanUrl === proxyUrl;
+  const routeIsDirect = protocolTab === 'api' ? cleanApiBase === directApiBase : cleanUrl === directUrl;
+  const chooseRoute = (route: 'proxy' | 'direct') => {
+    apiBaseEdited.current = true;
+    endpointEdited.current = true;
+    setApiBaseUrl(route === 'proxy' ? originUrl : directApiBase);
+    setEndpointUrl(route === 'proxy' ? proxyUrl : directUrl);
+  };
+  const routePills = <div className="gcc-mcp-url-pills" role="group" aria-label={t('連線方式', 'Connection route')}>
+    <button type="button" className={`gcc-button gcc-button--quiet gcc-btn-sm${routeIsProxy ? ' is-selected' : ''}`} aria-pressed={routeIsProxy} onClick={() => chooseRoute('proxy')}
+      title={t('透過這個網頁的位址轉送，最容易從區網連線', 'Through this console origin; easiest for LAN access')}>
+      {t('同源代理', 'Same-origin proxy')}
+    </button>
+    <button type="button" className={`gcc-button gcc-button--quiet gcc-btn-sm${routeIsDirect ? ' is-selected' : ''}`} aria-pressed={routeIsDirect} onClick={() => chooseRoute('direct')}
+      title={t(`直接連到服務埠（API :${info?.api_port ?? 8088}、MCP :${info?.default_port ?? 8090}），預設只開放本機`, `Direct service ports (API :${info?.api_port ?? 8088}, MCP :${info?.default_port ?? 8090}); localhost-only by default`)}>
+      {t('直連服務埠', 'Direct port')}
+    </button>
+  </div>;
+  const mismatchNote = (proto: ProtocolTab) => scopeMismatch(proto) && <span className="gcc-mcp-scope-note">
+    <WarningCircle size={13} aria-hidden="true"/>{t(`新 Token 不含 ${proto.toUpperCase()} 權限，範例改用預留位置`, `New token lacks ${proto.toUpperCase()} scope; snippet uses a placeholder`)}
+  </span>;
   const filteredTools = (info?.tools || []).filter(tool => roleFilter === 'all' || tool.role === roleFilter);
 
   return (
@@ -388,56 +458,6 @@ export function McpPanel() {
           <button className="gcc-icon-button" aria-label={t('關閉錯誤', 'Dismiss')} onClick={() => setError('')}>
             <X size={18} />
           </button>
-        </div>
-      )}
-
-      {info && (
-        <div className="gcc-summary" aria-label={t('外部接入狀態摘要', 'External access status summary')}>
-          <div className={`gcc-stat gcc-stat--text ${info.auth_enabled ? 'gcc-stat--online is-highlighted' : 'gcc-stat--queued'}`}>
-            <span>
-              <span className="gcc-stat-icon" aria-hidden="true">
-                {info.auth_enabled ? <LockSimple size={15} /> : <LockSimpleOpen size={15} />}
-              </span>
-              {t('認證模式', 'Auth Mode')}
-            </span>
-            <div>
-              <strong>{info.auth_enabled ? t('Token 保護', 'Protected') : t('本機開放', 'Open Local')}</strong>
-            </div>
-            <span className="gcc-stat-caption">{info.auth_enabled ? 'Bearer / X-API-Key' : t('建立 Token 即自動啟用', 'Auto-enforced on first token')}</span>
-          </div>
-          <div className={`gcc-stat gcc-stat--running${info.active_tokens > 0 ? ' is-highlighted' : ''}`}>
-            <span>
-              <span className="gcc-stat-icon" aria-hidden="true"><Key size={15} /></span>
-              {t('有效 Token', 'Active Tokens')}
-            </span>
-            <div>
-              <strong>{info.active_tokens}</strong>
-              <span>/ {info.total_tokens} {t('組', 'total')}</span>
-            </div>
-          </div>
-          <div className="gcc-stat gcc-stat--completed">
-            <span>
-              <span className="gcc-stat-icon" aria-hidden="true"><PlugsConnected size={15} /></span>
-              {t('累計驗證請求', 'Authenticated Calls')}
-            </span>
-            <div>
-              <strong>{info.total_requests}</strong>
-              <span>{t('次', 'calls')}</span>
-            </div>
-          </div>
-          <div className="gcc-stat gcc-stat--online">
-            <span>
-              <span className="gcc-stat-icon" aria-hidden="true"><Terminal size={15} /></span>
-              {t('開放介面數', 'Exposed Endpoints')}
-            </span>
-            <div>
-              <strong>{apiEndpoints.length + info.tools.length}</strong>
-              <span>{apiEndpoints.length} API · {info.tools.length} MCP</span>
-            </div>
-            <span className="gcc-stat-caption">
-              {t(`含 OpenAI 相容端點與 ${info.resources.length} 項 MCP 資源`, `OpenAI-compatible API + ${info.resources.length} MCP resources`)}
-            </span>
-          </div>
         </div>
       )}
 
@@ -472,7 +492,7 @@ export function McpPanel() {
       <div className="gcc-mcp-grid">
         <article className="gcc-panel gcc-mcp-card">
           <header className="gcc-panel-head">
-            <h2><Code size={18} /> {t('快速接入外部系統與 Agent', 'Connect External Apps & Agents')}</h2>
+            <h2><Code size={18} /> {t('連線設定', 'Connection Setup')}</h2>
             <div className="gcc-hub-proto-switch" role="tablist" aria-label={t('切換接入協定', 'Switch integration protocol')}>
               <button
                 type="button"
@@ -482,7 +502,7 @@ export function McpPanel() {
                 onClick={() => setProtocolTab('api')}
               >
                 <Globe size={14} />
-                {t('REST / OpenAI API（應用程式與服務串接）', 'REST / OpenAI API (Apps & Services)')}
+                {t('REST／OpenAI', 'REST / OpenAI')}
               </button>
               <button
                 type="button"
@@ -516,6 +536,8 @@ export function McpPanel() {
                     <span>{t('串接範例', 'Integration Preset')}</span>
                     <select value={apiPreset} onChange={e => setApiPreset(e.target.value as ApiPreset)}>
                       <option value="openai-python">{t('OpenAI Python SDK（文＋圖）', 'OpenAI Python SDK (Text + Image)')}</option>
+                      <option value="claude-code-anthropic">{t('Claude Code / Anthropic (/v1/messages)', 'Claude Code / Anthropic')}</option>
+                      <option value="open-webui">{t('Open WebUI / Cline / Continue.dev', 'Open WebUI / Cline / Continue.dev')}</option>
                       <option value="openai-node">{t('OpenAI Node.js / TS SDK（文＋圖）', 'OpenAI Node.js / TS SDK (Text + Image)')}</option>
                       <option value="rest-text">{t('REST API cURL — 文字 / 多輪 / 視覺', 'REST API cURL — Text / Multi-turn / Vision')}</option>
                       <option value="rest-image">{t('REST API cURL — 生圖 / ComfyUI Workflow', 'REST API cURL — Image / ComfyUI Workflow')}</option>
@@ -523,41 +545,12 @@ export function McpPanel() {
                     </select>
                   </label>
                 </div>
-                <div className="gcc-mcp-url-pills">
-                  <button
-                    type="button"
-                    className={`gcc-button gcc-button--quiet gcc-btn-sm${cleanApiBase === originUrl ? ' is-selected' : ''}`}
-                    onClick={() => {
-                      apiBaseEdited.current = true;
-                      setApiBaseUrl(originUrl);
-                    }}
-                  >
-                    {t(`同源代理 (${originUrl})`, `Same-Origin Proxy (${originUrl})`)}
-                  </button>
-                  <button
-                    type="button"
-                    className={`gcc-button gcc-button--quiet gcc-btn-sm${cleanApiBase === directApiBase ? ' is-selected' : ''}`}
-                    onClick={() => {
-                      apiBaseEdited.current = true;
-                      setApiBaseUrl(directApiBase);
-                    }}
-                  >
-                    {t(`直連 API 埠 (${directApiBase})`, `Direct API Port (${directApiBase})`)}
-                  </button>
-                  <a
-                    className="gcc-button gcc-button--quiet gcc-btn-sm"
-                    href={`${cleanApiBase}/docs`}
-                    target="_blank"
-                    rel="noreferrer"
-                  >
-                    <BookOpen size={14} /> {t('Swagger API 文件', 'Swagger UI (/docs)')}
-                  </a>
-                </div>
+                {routePills}
               </div>
 
               <div className="gcc-mcp-snippet-wrap">
                 <div className="gcc-mcp-snippet-bar">
-                  <span>{apiSnippetLabel}</span>
+                  <span>{apiSnippetLabel}{mismatchNote('api')}</span>
                   <CopySnippetButton text={apiSnippet} label={t('複製程式碼', 'Copy Snippet')} />
                 </div>
                 <pre className="gcc-mcp-code"><code>{apiSnippet}</code></pre>
@@ -592,38 +585,25 @@ export function McpPanel() {
                       <option value="codex">Codex CLI</option>
                       <option value="cursor">Cursor / Windsurf</option>
                       <option value="claude-desktop">Claude Desktop (uvx)</option>
+                      <option value="gpucc-cli">{t('gpucc 終端機 CLI (uvx)', 'gpucc Terminal CLI (uvx)')}</option>
                       <option value="python">Python SDK</option>
                       <option value="curl">cURL</option>
                     </select>
                   </label>
                 </div>
-                <div className="gcc-mcp-url-pills">
-                  <button
-                    type="button"
-                    className={`gcc-button gcc-button--quiet gcc-btn-sm${cleanUrl === directUrl ? ' is-selected' : ''}`}
-                    onClick={() => {
-                      endpointEdited.current = true;
-                      setEndpointUrl(directUrl);
-                    }}
-                  >
-                    {t('直連 MCP 埠', 'Direct MCP Port')}
-                  </button>
-                  <button
-                    type="button"
-                    className={`gcc-button gcc-button--quiet gcc-btn-sm${cleanUrl === proxyUrl ? ' is-selected' : ''}`}
-                    onClick={() => {
-                      endpointEdited.current = true;
-                      setEndpointUrl(proxyUrl);
-                    }}
-                  >
-                    {t('同源 /mcp 代理', 'Same-Origin /mcp Proxy')}
-                  </button>
-                </div>
+                {routePills}
               </div>
 
               <div className="gcc-mcp-snippet-wrap">
                 <div className="gcc-mcp-snippet-bar">
-                  <span>{preset === 'claude-desktop' ? 'stdio bridge (uvx)' : 'Streamable HTTP'}</span>
+                  <span>
+                    {preset === 'claude-desktop'
+                      ? 'stdio bridge (uvx)'
+                      : preset === 'gpucc-cli'
+                        ? 'Terminal CLI (uvx)'
+                        : 'Streamable HTTP'}
+                    {mismatchNote('mcp')}
+                  </span>
                   <CopySnippetButton text={snippet} label={t('複製設定', 'Copy Config')} />
                 </div>
                 <pre className="gcc-mcp-code"><code>{snippet}</code></pre>
@@ -641,11 +621,21 @@ export function McpPanel() {
 
         <article className="gcc-panel gcc-mcp-card">
           <header className="gcc-panel-head">
-            <h2><Key size={18} /> {t('API Token 管理', 'API Tokens')}</h2>
+            <h2><Key size={18} /> {t('API Token 管理', 'API Tokens')}
+              {info && <span className={`gcc-mcp-auth-chip${info.auth_enabled ? ' is-protected' : ' is-open'}`}>
+                {info.auth_enabled ? <ShieldCheck size={13} aria-hidden="true"/> : <WarningCircle size={13} aria-hidden="true"/>}
+                {info.auth_enabled ? t('Token 保護中', 'Token protected') : t('未驗證・開放存取', 'Open · no auth')}
+              </span>}
+            </h2>
             <button type="button" className="gcc-button gcc-button--primary gcc-btn-sm" onClick={() => setCreating(true)}>
               <Plus size={15} /> {t('發行 Token', 'Issue Token')}
             </button>
           </header>
+
+          {openAdmin && <p className="gcc-mcp-open-warning" role="note">
+            <WarningCircle size={16} aria-hidden="true"/>
+            {t('目前沒有任何 Token，任何連得到這台主機的人都能以 admin 權限操作（含載入／卸載模型）。開放到區網前請先發行 Token。', 'No tokens yet: anyone who can reach this host gets admin access (including model load/unload). Issue a token before exposing it to your LAN.')}
+          </p>}
 
           {tokens.length === 0 ? (
             <Empty icon={<Key size={26} />} title={t('尚未發行 Token', 'No Tokens Issued')}>
@@ -697,28 +687,41 @@ export function McpPanel() {
                           </span>
                         </td>
                         <td className="gcc-bill-actions">
-                          {tok.active && (
+                          {confirming?.id === tok.id ? (
+                            <span className="gcc-mcp-confirm" role="group" aria-label={t('確認操作', 'Confirm action')}>
+                              <span>{confirming.action === 'revoke'
+                                ? t('撤銷後無法恢復？', 'Revoke permanently?')
+                                : tok.active ? t('仍在使用中，確定刪除？', 'Still active — delete?') : t('刪除紀錄？', 'Delete record?')}</span>
+                              <button type="button" className="gcc-button gcc-btn-sm gcc-button--danger" disabled={busy}
+                                onClick={() => void (confirming.action === 'revoke' ? revokeToken(tok) : deleteToken(tok))}>
+                                {confirming.action === 'revoke' ? t('撤銷', 'Revoke') : t('刪除', 'Delete')}
+                              </button>
+                              <button type="button" className="gcc-button gcc-button--quiet gcc-btn-sm" disabled={busy} onClick={() => setConfirming(null)}>{t('取消', 'Cancel')}</button>
+                            </span>
+                          ) : <>
+                            {tok.active && (
+                              <button
+                                type="button"
+                                className="gcc-icon-button"
+                                disabled={busy}
+                                title={t('撤銷此 Token（保留使用紀錄）', 'Revoke token (keeps usage record)')}
+                                aria-label={t(`撤銷 ${tok.name}`, `Revoke ${tok.name}`)}
+                                onClick={() => setConfirming({ id: tok.id, action: 'revoke' })}
+                              >
+                                <Prohibit size={16} />
+                              </button>
+                            )}
                             <button
                               type="button"
-                              className="gcc-icon-button"
+                              className="gcc-icon-button gcc-icon-danger"
                               disabled={busy}
-                              title={t('撤銷此 Token', 'Revoke token')}
-                              aria-label={t(`撤銷 ${tok.name}`, `Revoke ${tok.name}`)}
-                              onClick={() => void revokeToken(tok)}
+                              title={tok.active ? t('永久刪除（建議先撤銷）', 'Delete permanently (revoke first recommended)') : t('永久刪除紀錄', 'Delete token record')}
+                              aria-label={t(`刪除 ${tok.name}`, `Delete ${tok.name}`)}
+                              onClick={() => setConfirming({ id: tok.id, action: 'delete' })}
                             >
-                              <Prohibit size={16} />
+                              <Trash size={16} />
                             </button>
-                          )}
-                          <button
-                            type="button"
-                            className="gcc-icon-button gcc-icon-danger"
-                            disabled={busy}
-                            title={t('永久刪除紀錄', 'Delete token record')}
-                            aria-label={t(`刪除 ${tok.name}`, `Delete ${tok.name}`)}
-                            onClick={() => void deleteToken(tok)}
-                          >
-                            <Trash size={16} />
-                          </button>
+                          </>}
                         </td>
                       </tr>
                     );
@@ -730,78 +733,46 @@ export function McpPanel() {
         </article>
       </div>
 
-      {info && apiEndpoints.length > 0 && (
-        <details className="gcc-accordion">
-          <summary>
-            <span className="gcc-accordion-title"><Globe size={16} />{t('External API 端點目錄 (REST & OpenAI)', 'External API Endpoint Catalog (REST & OpenAI)')}</span>
-            <span className="gcc-accordion-meta">{apiEndpoints.length} {t('端點', 'endpoints')} · {openaiPath} &amp; {restPath}<CaretDown size={15} className="gcc-accordion-chevron" /></span>
-          </summary>
-          <div className="gcc-accordion-body">
-            <article className="gcc-panel gcc-mcp-card">
-              <header className="gcc-panel-head">
-                <h2><Globe size={18} /> {t('REST 與 OpenAI 相容端點', 'REST & OpenAI-Compatible Endpoints')}</h2>
-                <div className="gcc-mcp-role-filter" role="group" aria-label={t('依角色篩選 API 端點', 'Filter API endpoints by role')}>
-                  {(['all', 'read', 'infer', 'admin'] as const).map(r => (
-                    <button
-                      key={r}
-                      type="button"
-                      className={`gcc-range-btn${apiRoleFilter === r ? ' is-active' : ''}`}
-                      onClick={() => setApiRoleFilter(r)}
-                    >
-                      {r === 'all' ? t('全部', 'All') : r}
-                    </button>
-                  ))}
-                </div>
-              </header>
-
-              <div className="gcc-mcp-tool-grid">
-                {filteredApiEndpoints.map(ep => {
-                  const methodLower = ep.method.toLowerCase();
-                  return (
-                    <div className="gcc-mcp-tool-item" key={`${ep.method}:${ep.path}`}>
-                      <div className="gcc-mcp-tool-top">
-                        <span className="gcc-api-ep-path">
-                          <span className={`gcc-http-method gcc-http-method--${methodLower === 'get' ? 'get' : 'post'}`}>
-                            {ep.method}
-                          </span>
-                          <code>{ep.path}</code>
-                        </span>
-                        <span className={`gcc-mcp-role gcc-mcp-role--${ep.role}`}>{ep.role}</span>
-                      </div>
-                      <p>{isZh ? ep.summary_zh : ep.summary_en}</p>
-                    </div>
-                  );
-                })}
-              </div>
-            </article>
-          </div>
-        </details>
-      )}
-
       {info && (
         <details className="gcc-accordion">
           <summary>
-            <span className="gcc-accordion-title"><Terminal size={16} />{t('MCP 工具與資源目錄', 'MCP Tools & Resources')}</span>
-            <span className="gcc-accordion-meta">{info.tools.length} {t('工具', 'tools')} · {info.resources.length} {t('資源', 'resources')}<CaretDown size={15} className="gcc-accordion-chevron" /></span>
+            <span className="gcc-accordion-title"><BookOpen size={16} />{t('介面目錄', 'Interface Catalog')}</span>
+            <span className="gcc-accordion-meta">{apiEndpoints.length} API · {info.tools.length} MCP {t('工具', 'tools')}<CaretDown size={15} className="gcc-accordion-chevron" /></span>
           </summary>
           <div className="gcc-accordion-body">
-            <article className="gcc-panel gcc-mcp-card">
-              <header className="gcc-panel-head">
-                <h2><Terminal size={18} /> {t('工具與資源目錄', 'Tools & Resources')}</h2>
-                <div className="gcc-mcp-role-filter" role="group" aria-label={t('依角色篩選工具', 'Filter tools by role')}>
+            <div className="gcc-mcp-catalog-bar">
+              <div className="gcc-hub-proto-switch" role="tablist" aria-label={t('切換目錄', 'Switch catalog')}>
+                <button type="button" role="tab" aria-selected={catalogTab === 'api'} className={catalogTab === 'api' ? 'is-active' : ''} onClick={() => setCatalogTab('api')}>
+                  <Globe size={14} />REST／OpenAI <span>{apiEndpoints.length}</span>
+                </button>
+                <button type="button" role="tab" aria-selected={catalogTab === 'mcp'} className={catalogTab === 'mcp' ? 'is-active' : ''} onClick={() => setCatalogTab('mcp')}>
+                  <Terminal size={14} />MCP <span>{info.tools.length}</span>
+                </button>
+              </div>
+                <div className="gcc-mcp-role-filter" role="group" aria-label={t('依角色篩選', 'Filter by role')}>
                   {(['all', 'read', 'infer', 'admin'] as const).map(r => (
-                    <button
-                      key={r}
-                      type="button"
-                      className={`gcc-range-btn${roleFilter === r ? ' is-active' : ''}`}
-                      onClick={() => setRoleFilter(r)}
-                    >
+                    <button key={r} type="button" aria-pressed={roleFilter === r} className={`gcc-range-btn${roleFilter === r ? ' is-active' : ''}`} onClick={() => setRoleFilter(r)}>
                       {r === 'all' ? t('全部', 'All') : r}
                     </button>
                   ))}
                 </div>
-              </header>
-
+            </div>
+            {catalogTab === 'api' ? (
+              <div className="gcc-mcp-tool-grid">
+                {filteredApiEndpoints.map(ep => (
+                  <div className="gcc-mcp-tool-item" key={`${ep.method}:${ep.path}`}>
+                    <div className="gcc-mcp-tool-top">
+                      <span className="gcc-api-ep-path">
+                        <span className={`gcc-http-method gcc-http-method--${ep.method.toLowerCase() === 'get' ? 'get' : 'post'}`}>{ep.method}</span>
+                        <code>{ep.path}</code>
+                      </span>
+                      <span className={`gcc-mcp-role gcc-mcp-role--${ep.role}`}>{ep.role}</span>
+                    </div>
+                    <p>{isZh ? ep.summary_zh : ep.summary_en}</p>
+                  </div>
+                ))}
+              </div>
+            ) : <>
               <div className="gcc-mcp-tool-grid">
                 {filteredTools.map(tool => (
                   <div className="gcc-mcp-tool-item" key={tool.name}>
@@ -813,32 +784,25 @@ export function McpPanel() {
                   </div>
                 ))}
               </div>
-
               <div className="gcc-mcp-extras">
                 <div>
-                  <h3>{t('MCP Resources（唯讀資料端點）', 'MCP Resources (Read-Only URIs)')}</h3>
+                  <h3>{t('Resources（唯讀資料）', 'Resources (read-only)')}</h3>
                   <ul>
                     {info.resources.map(res => (
-                      <li key={res.uri}>
-                        <code>{res.uri}</code>
-                        <span>{isZh ? res.summary_zh : res.summary_en}</span>
-                      </li>
+                      <li key={res.uri}><code>{res.uri}</code><span>{isZh ? res.summary_zh : res.summary_en}</span></li>
                     ))}
                   </ul>
                 </div>
                 <div>
-                  <h3>{t('MCP Prompts（內建引導範本）', 'MCP Prompts (Built-In Templates)')}</h3>
+                  <h3>{t('Prompts（內建範本）', 'Prompts (built-in)')}</h3>
                   <ul>
                     {info.prompts.map(pr => (
-                      <li key={pr.name}>
-                        <code>{pr.name}</code>
-                        <span>{isZh ? pr.summary_zh : pr.summary_en}</span>
-                      </li>
+                      <li key={pr.name}><code>{pr.name}</code><span>{isZh ? pr.summary_zh : pr.summary_en}</span></li>
                     ))}
                   </ul>
                 </div>
               </div>
-            </article>
+            </>}
           </div>
         </details>
       )}
@@ -868,7 +832,7 @@ function IssueTokenDialog({
   onClose: () => void;
   onCreated: (token: McpCreatedToken) => Promise<void>;
 }) {
-  const { t, translateApiText } = useI18n();
+  const { t, translateApiText, apiErrorText } = useI18n();
   const ref = useRef<HTMLDialogElement>(null);
   const [name, setName] = useState('');
   const [sourceTag, setSourceTag] = useState('');
@@ -900,7 +864,7 @@ function IssueTokenDialog({
       });
       await onCreated(created);
     } catch (err) {
-      setError(err instanceof Error ? translateApiText(err.message) : t('發行失敗', 'Failed to issue token'));
+      setError(apiErrorText(err, t('發行失敗', 'Failed to issue token')));
       setSubmitting(false);
     }
   }

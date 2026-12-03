@@ -11,6 +11,44 @@ class ExecutionUncertain(Exception):
 
 _UNSET = object()
 
+_EFFORT_LEVELS = ('low', 'medium', 'high')
+
+
+def resolve_thinking(parameters: dict) -> tuple[bool | None, str | None]:
+    """Return (enable_thinking, effort_level) from the job's `think` / `reasoning_effort` parameters.
+
+    `think` (bool) wins over `reasoning_effort`; 'off'/'on' are toggles, 'low'/'medium'/'high' are levels.
+    """
+    raw_effort = parameters.get('reasoning_effort')
+    effort = raw_effort.strip().lower() if isinstance(raw_effort, str) else ''
+    think = parameters.get('think')
+    if isinstance(think, bool):
+        enable: bool | None = think
+    elif effort == 'off':
+        enable = False
+    elif effort in ('on', *_EFFORT_LEVELS):
+        enable = True
+    else:
+        enable = None
+    level = effort if effort in _EFFORT_LEVELS and enable is not False else None
+    return enable, level
+
+
+def apply_openai_reasoning_controls(payload: dict, parameters: dict) -> None:
+    """Translate think/reasoning_effort into OpenAI-compatible request fields.
+
+    llama-server and vLLM render `chat_template_kwargs` into the Jinja chat template, which is how
+    Qwen3/Qwen3.5-style models switch reasoning off (`enable_thinking`). Other templates read `thinking`.
+    """
+    enable, level = resolve_thinking(parameters)
+    if level:
+        payload['reasoning_effort'] = level
+    if enable is not None:
+        kwargs = dict(payload.get('chat_template_kwargs') or {})
+        kwargs['enable_thinking'] = enable
+        kwargs['thinking'] = enable
+        payload['chat_template_kwargs'] = kwargs
+
 
 def discover_ollama(client):
     response = client.get('/api/tags')
@@ -157,6 +195,30 @@ def _to_ollama_messages(parameters: dict) -> list[dict]:
                 entry = {'role': role, 'content': '' if content is None else str(content)}
             if images:
                 entry['images'] = images
+            if isinstance(msg.get('tool_calls'), list) and msg['tool_calls']:
+                ollama_calls = []
+                for tc in msg['tool_calls']:
+                    if not isinstance(tc, dict):
+                        continue
+                    fn = tc.get('function') if isinstance(tc.get('function'), dict) else {}
+                    fn_name = str(fn.get('name') or '').strip()
+                    if not fn_name:
+                        continue
+                    raw_args = fn.get('arguments')
+                    if isinstance(raw_args, str):
+                        try:
+                            parsed_args = json.loads(raw_args) if raw_args.strip() else {}
+                        except ValueError:
+                            parsed_args = {'raw': raw_args}
+                    elif isinstance(raw_args, dict):
+                        parsed_args = raw_args
+                    else:
+                        parsed_args = {}
+                    ollama_calls.append({'function': {'name': fn_name, 'arguments': parsed_args}})
+                if ollama_calls:
+                    entry['tool_calls'] = ollama_calls
+            if isinstance(msg.get('name'), str) and msg['name'].strip() and role == 'tool':
+                entry['tool_name'] = msg['name'].strip()
             converted.append(entry)
         if converted:
             system_prompt = parameters.get('system_prompt')
@@ -208,6 +270,9 @@ def generate_ollama(client, job, report):
         'keep_alive': -1 if keep_loaded else 0,
         'options': options,
     }
+    raw_tools = parameters.get('tools')
+    if isinstance(raw_tools, list) and raw_tools:
+        payload['tools'] = raw_tools
     response_format = parameters.get('response_format')
     if isinstance(response_format, dict):
         rf_type = response_format.get('type')
@@ -217,8 +282,11 @@ def generate_ollama(client, job, report):
             js = response_format.get('json_schema')
             if isinstance(js, dict) and isinstance(js.get('schema'), dict):
                 payload['format'] = js['schema']
-    if isinstance(parameters.get('think'), bool):
-        payload['think'] = parameters['think']
+    enable_thinking, effort_level = resolve_thinking(parameters)
+    if effort_level and enable_thinking is not False:
+        payload['think'] = effort_level
+    elif enable_thinking is not None:
+        payload['think'] = enable_thinking
 
     raw_timeout = parameters.get('timeout_seconds', 180)
     if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool) and raw_timeout > 0:
@@ -232,8 +300,10 @@ def generate_ollama(client, job, report):
         report(status='cancelled', message='已取消，尚未向 Ollama 提交推論。', runtime_state={**state, 'phase': 'cancelled'})
         return
     text, thinking, chunks = '', '', 0
+    tool_calls: list[dict] = []
     last_report = time.monotonic()
     started = time.monotonic()
+    first_token_at: float | None = None
     cancel_requested = False
     final = None
     gpu_memory_bytes = None
@@ -242,6 +312,8 @@ def generate_ollama(client, job, report):
         if 'timeout_seconds' in parameters:
             stream_kwargs['timeout'] = httpx.Timeout(timeout_s, connect=5)
         with client.stream('POST', '/api/chat', **stream_kwargs) as stream:
+            if stream.is_error:
+                stream.read()  # buffer the error body so the agent can report its detail
             stream.raise_for_status()
             for line in stream.iter_lines():
                 if time.monotonic() - started > timeout_s:
@@ -260,9 +332,29 @@ def generate_ollama(client, job, report):
                             gpu_memory_bytes = current.get('size_vram')
                     except (httpx.HTTPError, ValueError):
                         pass
-                text += part.get('message', {}).get('content', '')
-                thinking += part.get('message', {}).get('thinking', '')
-                if part.get('message', {}).get('content') or part.get('message', {}).get('thinking'):
+                msg_part = part.get('message', {}) if isinstance(part.get('message'), dict) else {}
+                text += msg_part.get('content', '')
+                thinking += msg_part.get('thinking', '')
+                raw_tcs = msg_part.get('tool_calls')
+                if isinstance(raw_tcs, list):
+                    for tc in raw_tcs:
+                        if not isinstance(tc, dict):
+                            continue
+                        fn = tc.get('function') if isinstance(tc.get('function'), dict) else {}
+                        fn_name = str(fn.get('name') or '').strip()
+                        if not fn_name:
+                            continue
+                        raw_args = fn.get('arguments')
+                        args_str = json.dumps(raw_args, ensure_ascii=False) if isinstance(raw_args, dict) else (raw_args if isinstance(raw_args, str) else '{}')
+                        call_id = str(tc.get('id') or '').strip() or f'call_{len(tool_calls)}'
+                        tool_calls.append({
+                            'id': call_id,
+                            'type': 'function',
+                            'function': {'name': fn_name, 'arguments': args_str},
+                        })
+                if msg_part.get('content') or msg_part.get('thinking') or raw_tcs:
+                    if first_token_at is None:
+                        first_token_at = time.monotonic()
                     chunks += 1
                 if part.get('done'):
                     final = part
@@ -297,17 +389,111 @@ def generate_ollama(client, job, report):
         raise ExecutionUncertain('生成已結束，但模型常駐狀態不符；保留工作槽等待人工確認。')
     # The central API also resolves a cancellation racing with this final report.
     tokens = final.get('eval_count', 0)
+    prompt_tokens = final.get('prompt_eval_count')
     state = dict(phase='completed', text=text, thinking=thinking, tokens_generated=tokens, gpu_memory_bytes=gpu_memory_bytes)
+    if tool_calls:
+        state['tool_calls'] = tool_calls
     if cancel_requested:
         report(status='cancelled', message='已等待 Ollama 生成結束，確認停止後取消。', runtime_state={**state, 'phase': 'cancelled'})
     else:
         duration = final.get('eval_duration', 0) / 1e9
+        ttft_ms = round((first_token_at - started) * 1000, 1) if first_token_at is not None else None
+        result_payload = {
+            'simulated': False, 'runtime': 'ollama', 'model': model, 'text': text,
+            'thinking': thinking, 'tokens_generated': tokens,
+            'prompt_tokens': prompt_tokens if isinstance(prompt_tokens, int) else None,
+            'completion_tokens': tokens,
+            'finish_reason': 'tool_calls' if tool_calls else 'stop',
+            'tokens_per_second': round(tokens / duration, 2) if duration else None,
+            'ttft_ms': ttft_ms,
+            'gpu_memory_bytes': gpu_memory_bytes,
+            'model_released': not keep_loaded,
+            'total_duration_ms': round(final.get('total_duration', 0) / 1e6, 2),
+        }
+        if tool_calls:
+            result_payload['tool_calls'] = tool_calls
         report(status='completed', progress=100, runtime_state=state,
-               message='真實 Ollama 推論完成。', result={
-                   'simulated': False, 'runtime': 'ollama', 'model': model, 'text': text,
-                   'thinking': thinking, 'tokens_generated': tokens,
-                   'tokens_per_second': round(tokens / duration, 2) if duration else None,
-                   'gpu_memory_bytes': gpu_memory_bytes,
-                   'model_released': not keep_loaded,
-                   'total_duration_ms': round(final.get('total_duration', 0) / 1e6, 2),
-               })
+               message='真實 Ollama 推論完成。', result=result_payload)
+
+
+def embed_ollama(client, job, report):
+    model = job['model'].removeprefix('ollama:')
+    parameters = job.get('parameters', {})
+    keep_loaded = job.get('keep_model_loaded', False)
+    raw_input = parameters.get('input')
+    if isinstance(raw_input, str):
+        inputs = [raw_input]
+    elif isinstance(raw_input, list) and raw_input:
+        inputs = [str(item) for item in raw_input]
+    else:
+        raise ValueError('Embedding input must be a non-empty string or list of strings')
+
+    raw_timeout = parameters.get('timeout_seconds', 120)
+    timeout_s = max(10.0, min(600.0, float(raw_timeout))) if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool) and raw_timeout > 0 else 120.0
+
+    ack = report(status='running', progress=10, runtime_state={'phase': 'embedding'}, message='正在透過 Ollama 計算向量嵌入。')
+    if ack.get('status') == 'cancelling':
+        report(status='cancelled', progress=0, message='尚未送出 Ollama 嵌入請求，已取消。')
+        return
+
+    started = time.monotonic()
+    payload = {
+        'model': model,
+        'input': inputs,
+        'keep_alive': -1 if keep_loaded else 0,
+    }
+    dimensions = parameters.get('dimensions')
+    if isinstance(dimensions, int) and not isinstance(dimensions, bool) and dimensions > 0:
+        payload['dimensions'] = dimensions
+
+    try:
+        resp = client.post('/api/embed', json=payload, timeout=httpx.Timeout(timeout_s, connect=5))
+        if resp.status_code == 404:
+            # Legacy Ollama fallback (/api/embeddings handles one prompt per call).
+            embeddings: list[list[float]] = []
+            for text_item in inputs:
+                legacy = client.post(
+                    '/api/embeddings',
+                    json={'model': model, 'prompt': text_item, 'keep_alive': -1 if keep_loaded else 0},
+                    timeout=httpx.Timeout(timeout_s, connect=5),
+                )
+                legacy.raise_for_status()
+                vec = legacy.json().get('embedding')
+                if not isinstance(vec, list):
+                    raise ValueError('Ollama /api/embeddings returned invalid embedding')
+                embeddings.append([float(v) for v in vec])
+            prompt_tokens = sum(max(1, len(item) // 4) for item in inputs)
+        else:
+            if resp.is_error:
+                resp.read()
+            resp.raise_for_status()
+            body = resp.json()
+            raw_embs = body.get('embeddings')
+            if not isinstance(raw_embs, list):
+                raise ValueError('Ollama /api/embed returned invalid embeddings')
+            embeddings = [[float(v) for v in row] for row in raw_embs if isinstance(row, list)]
+            raw_pt = body.get('prompt_eval_count')
+            prompt_tokens = raw_pt if isinstance(raw_pt, int) and not isinstance(raw_pt, bool) else sum(max(1, len(item) // 4) for item in inputs)
+    except httpx.HTTPStatusError:
+        raise
+    except (httpx.RequestError, ValueError, TypeError) as exc:
+        raise ExecutionUncertain('Ollama 嵌入連線中斷，無法確認是否完成。') from exc
+
+    elapsed_ms = round(max(0.001, time.monotonic() - started) * 1000, 2)
+    report(
+        status='completed',
+        progress=100,
+        runtime_state={'phase': 'completed'},
+        message=f'Ollama 向量嵌入完成（{len(embeddings)} 筆）。',
+        result={
+            'simulated': False,
+            'runtime': 'ollama',
+            'model': model,
+            'task_type': 'embedding',
+            'embeddings': embeddings,
+            'dimensions': len(embeddings[0]) if embeddings else 0,
+            'prompt_tokens': prompt_tokens,
+            'total_tokens': prompt_tokens,
+            'total_duration_ms': elapsed_ms,
+        },
+    )

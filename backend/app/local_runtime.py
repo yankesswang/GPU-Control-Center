@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import tempfile
 import threading
@@ -31,6 +32,17 @@ _QUANT_SUFFIX_RE = re.compile(
 )
 _SHARD_RE = re.compile(r'-(\d{5})-of-(\d{5})$', re.IGNORECASE)
 _EMBED_HINTS = ('embed', 'bge-m3', 'minilm', 'e5-small', 'e5-base', 'e5-large')
+_RERANK_RE = re.compile(r're[-_. ]?rank|cross[-_. ]?encoder', re.IGNORECASE)
+_AUDIO_RE = re.compile(r'(?:^|[/_.\s-])(?:tts|stt|asr|whisper)(?:[/_.\s-]|$)', re.IGNORECASE)
+_AUDIO_ARCH_HINTS = ('tts', 'stt', 'asr', 'whisper', 'audio', 'wav', 'snac', 'encodec', 'codec')
+# llama.cpp `<arch>.pooling_type`: 0 none, 1 mean, 2 cls, 3 last, 4 rank.
+_EMBED_POOLING = {1, 2, 3}
+_RANK_POOLING = 4
+_GGUF_SCALAR_SIZES = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+_GGUF_SCALAR_FMT = {0: 'B', 1: 'b', 2: 'H', 3: 'h', 4: 'I', 5: 'i', 6: 'f', 7: '?', 10: 'Q', 11: 'q', 12: 'd'}
+_GGUF_MAX_STR = 1 << 20
+_GGUF_MAX_KV = 100_000
+_gguf_header_cache: dict[tuple[str, int, int], dict[str, Any]] = {}
 _COMFY_MODEL_EXTS = {'.safetensors', '.gguf', '.ckpt', '.pt', '.pth', '.bin', '.onnx', '.sft'}
 _COMFY_SKIP_DIRS = {'custom_nodes', 'configs', 'datasets', '__pycache__'}
 _VERSION_RE = re.compile(r'(\d+)\.(\d+)\.(\d+)')
@@ -82,13 +94,110 @@ def resolve_lmstudio_model_dirs() -> tuple[list[Path], str]:
     return existing, display
 
 
+def read_gguf_header(path: Path) -> dict[str, Any]:
+    """Read the small classification-relevant subset of a GGUF header.
+
+    Returns {'architecture', 'pooling_type', 'causal'} (values may be None). Parsing stops at the
+    tokenizer section, so huge vocab arrays are never scanned. Results are cached by (path, size, mtime).
+    Any malformed or unreadable file yields an empty dict instead of raising.
+    """
+    try:
+        st = path.stat()
+    except OSError:
+        return {}
+    cache_key = (str(path), st.st_size, int(st.st_mtime_ns))
+    cached = _gguf_header_cache.get(cache_key)
+    if cached is not None:
+        return cached
+    info: dict[str, Any] = {'architecture': None, 'pooling_type': None, 'causal': None}
+
+    def read_exact(f, n: int) -> bytes:
+        data = f.read(n)
+        if len(data) != n:
+            raise EOFError
+        return data
+
+    def read_str(f) -> str:
+        (n,) = struct.unpack('<Q', read_exact(f, 8))
+        if n > _GGUF_MAX_STR:
+            raise ValueError('GGUF string too long')
+        return read_exact(f, n).decode('utf-8', 'replace')
+
+    def skip_value(f, vtype: int, depth: int = 0) -> None:
+        if depth > 4:
+            raise ValueError('GGUF array nesting too deep')
+        if vtype == 8:
+            (n,) = struct.unpack('<Q', read_exact(f, 8))
+            if n > _GGUF_MAX_STR:
+                raise ValueError('GGUF string too long')
+            f.seek(n, 1)
+        elif vtype == 9:
+            (etype,) = struct.unpack('<I', read_exact(f, 4))
+            (count,) = struct.unpack('<Q', read_exact(f, 8))
+            if etype in _GGUF_SCALAR_SIZES:
+                f.seek(_GGUF_SCALAR_SIZES[etype] * count, 1)
+            else:
+                if count > _GGUF_MAX_KV:
+                    raise ValueError('GGUF array too large')
+                for _ in range(count):
+                    skip_value(f, etype, depth + 1)
+        elif vtype in _GGUF_SCALAR_SIZES:
+            f.seek(_GGUF_SCALAR_SIZES[vtype], 1)
+        else:
+            raise ValueError(f'Unknown GGUF value type {vtype}')
+
+    try:
+        with open(path, 'rb') as f:
+            if read_exact(f, 4) != b'GGUF':
+                raise ValueError('not a GGUF file')
+            read_exact(f, 4)  # version
+            _n_tensors, n_kv = struct.unpack('<QQ', read_exact(f, 16))
+            for _ in range(min(n_kv, _GGUF_MAX_KV)):
+                key = read_str(f)
+                (vtype,) = struct.unpack('<I', read_exact(f, 4))
+                if key.startswith('tokenizer.'):
+                    break
+                wanted = key == 'general.architecture' or key.endswith('.pooling_type') or key.endswith('.attention.causal')
+                if wanted and vtype == 8:
+                    val: Any = read_str(f)
+                elif wanted and vtype in _GGUF_SCALAR_FMT:
+                    (val,) = struct.unpack('<' + _GGUF_SCALAR_FMT[vtype], read_exact(f, _GGUF_SCALAR_SIZES[vtype]))
+                else:
+                    skip_value(f, vtype)
+                    continue
+                if key == 'general.architecture':
+                    info['architecture'] = str(val).lower()
+                elif key.endswith('.pooling_type'):
+                    info['pooling_type'] = int(val)
+                else:
+                    info['causal'] = bool(val)
+    except (OSError, EOFError, ValueError, struct.error):
+        info = {}
+    _gguf_header_cache[cache_key] = info
+    return info
+
+
+def classify_gguf_model(path: Path, header: dict[str, Any] | None = None) -> str:
+    """Classify a GGUF file as llm / embedding / reranker / audio using header metadata, then name hints."""
+    header = read_gguf_header(path) if header is None else header
+    arch = str(header.get('architecture') or '')
+    pooling = header.get('pooling_type')
+    hint_text = f'{path.name} {path.parent.name}'.lower()
+    if any(h in arch for h in _AUDIO_ARCH_HINTS) or _AUDIO_RE.search(hint_text):
+        return 'audio'
+    if pooling == _RANK_POOLING or _RERANK_RE.search(hint_text):
+        return 'reranker'
+    if pooling in _EMBED_POOLING or header.get('causal') is False or any(h in hint_text for h in _EMBED_HINTS):
+        return 'embedding'
+    return 'llm'
+
+
 def _derive_gguf_metadata(path: Path) -> tuple[str, str, str]:
     """Return (model_key, display_name, model_type) from a GGUF file path."""
     stem = path.stem
     stem = _SHARD_RE.sub('', stem)
     cleaned = _QUANT_SUFFIX_RE.sub('', stem).strip(' -._') or stem
-    hint_text = f'{path.name} {path.parent.name}'.lower()
-    model_type = 'embedding' if any(h in hint_text for h in _EMBED_HINTS) else 'llm'
+    model_type = classify_gguf_model(path)
     key = cleaned.lower().replace(' ', '-')
     if model_type == 'embedding' and not key.startswith('text-embedding-'):
         key = 'text-embedding-' + key
@@ -279,6 +388,102 @@ def _allocate_free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(('127.0.0.1', 0))
         return int(sock.getsockname()[1])
+
+
+_NOISE_LOG_RE = re.compile(
+    r'^(?:LMSTUDIO_STARTUP_ERROR:|'
+    r'\d+\.\d+\.\d+\.\d+\s+[IWE]\s+srv\s+|'
+    r'.*cleaning up before exit|'
+    r'.*exiting due to model loading error)',
+    re.IGNORECASE,
+)
+_CUDA_ALLOC_RE = re.compile(r'unable to allocate\s+CUDA(\d+)\s+buffer', re.IGNORECASE)
+_PATH_PREFIX_RE = re.compile(r"(?:[A-Za-z]:\\|/|~/)?[^\s:'\"]+[/\\]([^\s:'\"]+\.gguf)['\"]?\s*:?\s*", re.IGNORECASE)
+
+
+def _format_gpu_target(target_gpus: list[int] | None, cuda_index: int | None = None) -> str:
+    if target_gpus:
+        if cuda_index is not None and 0 <= cuda_index < len(target_gpus):
+            return f'GPU {target_gpus[cuda_index]:02d}'
+        if len(target_gpus) == 1:
+            return f'GPU {target_gpus[0]:02d}'
+        return 'GPU ' + '、'.join(f'{g:02d}' for g in target_gpus)
+    if cuda_index is not None:
+        return f'GPU {cuda_index:02d}'
+    return ''
+
+
+def _summarize_llama_error(
+    log_path: Path,
+    target_gpus: list[int] | None = None,
+    rc: int | None = None,
+) -> str:
+    try:
+        raw_text = log_path.read_text(encoding='utf-8', errors='replace').strip()
+    except OSError:
+        raw_text = ''
+    if raw_text:
+        tail_for_log = ' | '.join(line.strip() for line in raw_text.splitlines() if line.strip())[-600:]
+        log.warning('llama-server exited with code %s: %s', rc, tail_for_log)
+
+    lower = raw_text.lower()
+    cuda_match = _CUDA_ALLOC_RE.search(raw_text)
+    if cuda_match or any(
+        needle in lower
+        for needle in (
+            'out of memory',
+            'cuda error: out of memory',
+            'ggml_backend_cuda_buffer_type_alloc_buffer',
+            'failed to allocate',
+            'not enough memory',
+            'insufficient memory',
+        )
+    ):
+        cuda_idx = int(cuda_match.group(1)) if cuda_match else None
+        gpu_label = _format_gpu_target(target_gpus, cuda_idx)
+        if gpu_label:
+            return f'{gpu_label} 顯存不足，無法載入模型。請先卸載其他模型或改選其他 GPU。'
+        return '顯存不足，無法載入模型。請先卸載其他模型後再試。'
+
+    if 'failed to create context' in lower or 'kv cache' in lower:
+        return '顯存或記憶體不足，無法建立推論上下文，請調低 Context 長度或先釋放顯存。'
+
+    if any(
+        needle in lower
+        for needle in (
+            'failed to open gguf',
+            'unknown model architecture',
+            'invalid magic',
+            'no such file or directory',
+        )
+    ):
+        return '模型檔案無法讀取或不相容，請確認檔案完整且為支援的架構。'
+
+    # Try extracting structured startup error message if emitted by LM Studio's llama-server build.
+    for line in reversed(raw_text.splitlines()):
+        stripped = line.strip()
+        if stripped.startswith('LMSTUDIO_STARTUP_ERROR:'):
+            try:
+                payload = json.loads(stripped.split(':', 1)[1].strip())
+                msg = str(payload.get('message') or '').strip()
+                if msg:
+                    msg = _PATH_PREFIX_RE.sub('', msg).strip()
+                    return f'模型載入失敗：{msg[:180]}'
+            except (ValueError, TypeError):
+                pass
+
+    meaningful = [
+        line.strip()
+        for line in raw_text.splitlines()
+        if line.strip() and not _NOISE_LOG_RE.match(line.strip())
+    ]
+    if meaningful:
+        picked = _PATH_PREFIX_RE.sub('', meaningful[-1]).strip()
+        if picked:
+            return f'模型載入失敗：{picked[:180]}'
+    if rc is not None:
+        return f'模型載入失敗（程序異常結束，代碼 {rc}）。'
+    return '模型載入失敗。'
 
 
 def _tail_log_file(log_path: Path, max_chars: int = 400) -> str:
@@ -504,6 +709,8 @@ class LocalLlamaManager:
             cmd.extend(['--seed', str(effective_cfg['seed'])])
         if model_type == 'embedding':
             cmd.append('--embeddings')
+        elif model_type == 'reranker':
+            cmd.append('--reranking')
         if effective_cfg['gpu_offload_ratio'] > 0.0:
             if normalized_gpus is not None and len(normalized_gpus) == 1:
                 cmd.extend(['--split-mode', 'none', '--main-gpu', '0'])
@@ -544,10 +751,9 @@ class LocalLlamaManager:
                 while time.monotonic() < deadline:
                     rc = proc.poll()
                     if rc is not None:
-                        tail = _tail_log_file(log_path)
+                        summary = _summarize_llama_error(log_path, normalized_gpus, rc)
                         self._cleanup_instance(inst)
-                        detail = f'：{tail}' if tail else ''
-                        raise RuntimeError(f'llama-server 載入模型失敗（exit {rc}）{detail}')
+                        raise RuntimeError(summary)
                     try:
                         res = probe.get('/health')
                         if res.status_code == 200:

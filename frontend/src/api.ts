@@ -38,7 +38,7 @@ export interface ComfyLoadOptions {
   clip_device?: 'default' | 'cpu';
 }
 export interface LoadedModel { instance_id?: string; name: string; size_bytes: number | null; vram_bytes: number | null; configured_placement?: ConfiguredPlacement | null; load_config?: LmStudioLoadConfig | null; observed_gpus?: ObservedGpu[]; observed_status?: 'observed' | 'cpu_only' | 'unmatched' | 'ambiguous' | 'unavailable' }
-export interface Node { connection_host?:string|null; connection_services?:Record<string,string>; auth_required?:boolean; auth_unlocked?:boolean; auth_unlock_expires_at?:string|null; id: string; name: string; mode: 'demo' | 'host'; default_runtime: LlmRuntime; model_aliases?: Record<string, string>; hidden_models?: string[]; status: string; maintenance: boolean; last_seen: string; capabilities: string[]; model_catalog?: Model[]; metrics: {simulated?: boolean; cpu_percent?: number; ram_percent?: number; ram_total_gb?: number; gpus?: GPU[]; ollama?: RuntimeStatus; lmstudio?: RuntimeStatus; vllm?: RuntimeStatus; llamacpp?: RuntimeStatus; comfyui?: ComfyStatus} }
+export interface Node { ssh_telemetry?: {connected:boolean;sampled_at:string|null;platform:'linux'|'darwin'|'windows'|null;auth_mode?:'key'|'password'|null;auto_connect?:boolean;username?:string|null;port?:number;last_error?:string|null}; connection_host?:string|null; connection_services?:Record<string,string>; auth_required?:boolean; auth_unlocked?:boolean; auth_unlock_expires_at?:string|null; id: string; name: string; mode: 'demo' | 'host'; default_runtime: LlmRuntime; runtime_autostart?: boolean; runtime_autostart_state?: {runtime: string; result: 'starting'|'started'|'not_installed'|'failed'|'skipped'|string; detail?: string|null; attempted_at: string} | null; model_aliases?: Record<string, string>; model_notes?: Record<string, {summary?: string; tags?: string[]}>; hidden_models?: string[]; status: string; maintenance: boolean; last_seen: string; capabilities: string[]; model_catalog?: Model[]; metrics: {simulated?: boolean; cpu_percent?: number; ram_percent?: number; ram_total_gb?: number; disk_percent?: number | null; disk_total_bytes?:number|null; disk_used_bytes?:number|null; disk_free_bytes?:number|null; gpus?: GPU[]; ollama?: RuntimeStatus; lmstudio?: RuntimeStatus; vllm?: RuntimeStatus; llamacpp?: RuntimeStatus; comfyui?: ComfyStatus} }
 export type SlaClass = 'realtime' | 'interactive' | 'standard' | 'batch' | 'background';
 export interface GeneratedImageArtifact {
   artifact_id?: string;
@@ -51,9 +51,9 @@ export interface GeneratedImageArtifact {
   height?: number | null;
   b64_json?: string;
 }
-export interface Job { id: string; name: string; source: string; model: string; priority: number; steps: number; status: string; progress: number; node_id: string | null; created_at: string; started_at: string | null; finished_at: string | null; error: string | null; parameters: {prompt?:string; system_prompt?:string; negative_prompt?:string; max_tokens?:number; temperature?:number; top_p?:number; top_k?:number; min_p?:number; repeat_penalty?:number; presence_penalty?:number; frequency_penalty?:number; stop?:string[]|string; num_ctx?:number; reasoning_effort?:string; think?:boolean; load_config?:LmStudioLoadConfig; model_action?:'load'|'unload'; target_node_id?:string; gpu_indices?:number[]; replace?:boolean; sla_class?:SlaClass; deadline_seconds?:number; preferred_node_id?:string; fallback_models?:string[]; allow_defer?:boolean; original_model?:string; task_type?:string; width?:number; height?:number; steps?:number; cfg?:number; sampler_name?:string; scheduler?:string; denoise?:number; batch_size?:number; weight_dtype?:string; clip_name?:string; clip_type?:string; clip_device?:string; vae_name?:string; lora_name?:string; lora_strength_model?:number; lora_strength_clip?:number; gpu_index?:number; seed?:number; messages?:unknown[]; webhook_url?:string}; runtime_state: {phase?:string; text?:string; thinking?:string; tokens_generated?:number; chunks_received?:number; prompt_id?:string; task_type?:string; image_count?:number}; result: Record<string, unknown> | null; events?: {id: number; message: string; created_at: string}[] }
+export interface Job { id: string; name: string; source: string; model: string; priority: number; steps: number; status: string; progress: number; node_id: string | null; assigned_gpu_index?: number | null; created_at: string; started_at: string | null; finished_at: string | null; error: string | null; parameters: {prompt?:string; system_prompt?:string; negative_prompt?:string; max_tokens?:number; temperature?:number; top_p?:number; top_k?:number; min_p?:number; repeat_penalty?:number; presence_penalty?:number; frequency_penalty?:number; stop?:string[]|string; num_ctx?:number; reasoning_effort?:string; think?:boolean; load_config?:LmStudioLoadConfig; model_action?:'load'|'unload'|'delete'; target_node_id?:string; gpu_indices?:number[]; replace?:boolean; sla_class?:SlaClass; deadline_seconds?:number; preferred_node_id?:string; fallback_models?:string[]; allow_defer?:boolean; original_model?:string; task_type?:string; width?:number; height?:number; steps?:number; cfg?:number; sampler_name?:string; scheduler?:string; denoise?:number; batch_size?:number; weight_dtype?:string; clip_name?:string; clip_type?:string; clip_device?:string; vae_name?:string; lora_name?:string; lora_strength_model?:number; lora_strength_clip?:number; gpu_index?:number; seed?:number; messages?:unknown[]; webhook_url?:string}; runtime_state: {message?:string; phase?:string; text?:string; thinking?:string; tokens_generated?:number; chunks_received?:number; prompt_id?:string; task_type?:string; image_count?:number; gpu_index?:number | null}; result: Record<string, unknown> | null; events?: {id: number; message: string; created_at: string}[] }
 export interface RuntimeStatus {status: string; backend?: 'lmstudio_app' | 'direct_llama' | 'disk_only' | 'vllm' | 'llamacpp' | string; catalog_source?: 'api' | 'disk'; models_dir?: string; models: number; gpu_placement_supported?: boolean; loaded_models_status?: string; loaded_models?: LoadedModel[] | null}
-export interface ComfyStatus {status: string; version?:string; catalog_source?: 'api' | 'disk'; models_dir?: string; gpu_placement_supported?:boolean; loaded_models_telemetry?:string; loaded_models?:ComfyActiveModel[]; queue_status:string; models_status:string; running?:{id:string}[]; pending?:{id:string}[]; active_models?:ComfyActiveModel[]; active_models_source?:string; model_groups?:{folder:string;status:string;count?:number;files:string[];truncated?:boolean}[]; devices?:{name:string;vram_total:number;vram_free:number}[]}
+export interface ComfyStatus {status: string; version?:string; catalog_source?: 'api' | 'disk'; models_dir?: string; gpu_placement_supported?:boolean; loaded_models_telemetry?:string; loaded_models?:ComfyActiveModel[]; queue_status:string; models_status:string; running?:{id:string}[]; pending?:{id:string}[]; active_models?:ComfyActiveModel[]; active_models_source?:string; model_groups?:{folder:string;status:string;count?:number;files:string[];truncated?:boolean}[]; devices?:{index?:number;name:string;vram_total:number;vram_free:number;torch_vram_total?:number;torch_vram_free?:number}[]}
 export interface Model { model_type?: string; display_name?: string; hidden?: boolean; size_bytes?: number | null; max_context_length?: number | null; id: string; name: string; runtime: string; description: string; capability: string; available: boolean; nodes: string[] }
 export const modelDisplayName = (node: Node, modelId: string, fallback: string) => node.model_aliases?.[modelId]?.trim() || fallback;
 
@@ -73,7 +73,7 @@ export function estimateModelVram(opts: {
   vramBytes?: number | null;
   totalBytes?: number | null;
 }): VramEstimate {
-  const fmtGb = (mb: number) => mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${Math.round(mb)} MB`;
+  const fmtGb = (mb: number) => mb >= 100 ? `${(mb / 1024).toFixed(1)} GB` : `${Math.round(mb)} MB`;
 
   if (opts.observedMb != null && Number.isFinite(opts.observedMb) && opts.observedMb > 0) {
     return { mb: opts.observedMb, source: 'observed', gbText: fmtGb(opts.observedMb) };
@@ -285,8 +285,20 @@ export function syncModelObservations(nodes: Node[], jobs: Job[]) {
     const rounded = Math.round(mb);
     const key = favoriteModelKey(nodeId, modelId);
     const prev = store.byKey[key] || {};
-    if (prev.measuredVramMb == null || Math.abs(prev.measuredVramMb - rounded) >= 24) {
-      store.byKey[key] = { ...prev, measuredVramMb: rounded, measuredAt: nowIso };
+    const nextUseCount = prev.useCount || 1;
+    const nextLastUsed = prev.lastUsedAt || nowIso;
+    if (
+      prev.measuredVramMb == null
+      || Math.abs(prev.measuredVramMb - rounded) >= 24
+      || prev.useCount !== nextUseCount
+    ) {
+      store.byKey[key] = {
+        ...prev,
+        measuredVramMb: rounded,
+        measuredAt: nowIso,
+        useCount: nextUseCount,
+        lastUsedAt: nextLastUsed,
+      };
       changed = true;
     }
   };
@@ -416,13 +428,13 @@ export class ApiError extends Error {
     this.code = code;
   }
 }
-export async function api<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
+export async function api<T>(path: string, method = 'GET', body?: unknown, timeoutMs = 12000): Promise<T> {
   const response = await fetch(`/api${path}`, {
     method,
     credentials: 'same-origin',
     headers: body === undefined ? {} : {'Content-Type': 'application/json'},
     body: body === undefined ? undefined : JSON.stringify(body),
-    signal: AbortSignal.timeout(12000),
+    signal: AbortSignal.timeout(timeoutMs),
   });
   if (!response.ok) {
     const error = await response.json().catch(() => ({} as Record<string, unknown>));
@@ -501,7 +513,14 @@ export interface Explanation {
   candidates: ExplanationCandidate[];
 }
 
-export type SchedulerPolicyMode = 'balanced' | 'latency_first' | 'fair_share' | 'throughput_warm' | 'thermal_eco';
+export type SchedulerPolicyMode =
+  | 'balanced'
+  | 'compute_first'
+  | 'idle_first'
+  | 'latency_first'
+  | 'fair_share'
+  | 'throughput_warm'
+  | 'thermal_eco';
 
 export interface SchedulerPolicyPreset {
   label_zh: string;
@@ -519,6 +538,9 @@ export interface SchedulerPolicy {
   weight_deadline: number;
   weight_fairness: number;
   weight_warm_affinity: number;
+  weight_cache_affinity: number;
+  weight_compute: number;
+  weight_idle: number;
   weight_node_health: number;
   weight_sjf: number;
   aging_interval_s: number;
@@ -528,10 +550,19 @@ export interface SchedulerPolicy {
   thermal_soft_c: number;
   thermal_hard_c: number;
   vram_guard_pct: number;
+  ram_guard_pct: number;
+  ram_min_available_gb: number;
+  memory_psi_guard_pct: number;
+  protect_display_gpu: boolean;
+  auto_resource_recovery: boolean;
+  recovery_idle_s: number;
+  recovery_cooldown_s: number;
   comfyui_busy_penalty: number;
   defer_batch_on_peak_tariff: boolean;
   route_reservation_s: number;
   routing_margin: number;
+  circuit_breaker_threshold: number;
+  circuit_breaker_cooldown_s: number;
   updated_at?: string;
   presets?: Record<SchedulerPolicyMode, SchedulerPolicyPreset>;
 }
@@ -543,8 +574,13 @@ export interface SchedulerNodeState {
   online: boolean;
   maintenance: boolean;
   ready_slot: boolean;
+  ready_gpu_slot?: boolean;
+  gpu_slots_total?: number;
+  occupied_gpu_indices?: number[];
+  free_gpu_indices?: number[];
   default_runtime: string;
   gpu_count: number;
+  primary_gpu_name?: string | null;
   avg_util_pct: number | null;
   max_util_pct: number | null;
   max_temp_c: number | null;
@@ -557,10 +593,28 @@ export interface SchedulerNodeState {
   external_gpu_vram_mb: number;
   warm_models: string[];
   health_score: number;
+  compute_score?: number;
+  compute_source?: 'hybrid' | 'observed' | 'hardware' | 'unknown' | string;
+  hardware_compute_rating?: number | null;
+  observed_tps?: number | null;
+  observed_tps_samples?: number;
+  observed_ttft_ms?: number | null;
+  observed_ttft_samples?: number;
+  idle_score?: number;
+  idle_state?: 'idle' | 'light' | 'busy' | 'occupied' | string;
+  idle_seconds?: number | null;
+  circuit_state?: 'closed' | 'half_open' | 'open' | string;
+  consecutive_failures?: number;
+  circuit_cooldown_remaining_s?: number;
   thermal_hard_blocked: boolean;
   vram_pressure_high: boolean;
+  ram_available_gb: number | null;
+  ram_used_pct: number | null;
+  memory_psi_some_avg10: number | null;
+  resource_guard_blockers: string[];
+  resource_recovery_supported: boolean;
   health_notes: string[];
-  active_holders: { id: string; name: string; source: string; model: string; status: string }[];
+  active_holders: { id: string; name: string; source: string; model: string; status: string; assigned_gpu_index?: number | null }[];
 }
 
 export interface SchedulerServiceUsage {
@@ -590,7 +644,10 @@ export interface SchedulerQueuePlanItem {
   recommended_node_id: string | null;
   recommended_node_name: string | null;
   warm_hit: boolean;
+  model_fit?: string | null;
+  cache_hit?: string | null;
   score: number;
+  node_fit_score?: number | null;
   breakdown: Record<string, number>;
   blockers: string[];
 }
@@ -652,7 +709,16 @@ export interface SchedulerSimulationResult {
     effective_model: string;
     used_fallback: boolean;
     warm_hit: boolean;
+    model_fit?: string;
+    cache_hit?: string | null;
     score: number;
+    node_fit_score?: number;
+    compute_score?: number;
+    observed_model_tps?: number | null;
+    observed_model_ttft_ms?: number | null;
+    circuit_state?: string;
+    idle_score?: number;
+    idle_state?: string;
     health_score: number;
     vram_used_pct: number | null;
     max_temp_c: number | null;
@@ -885,6 +951,38 @@ export interface EnergyAnalytics {
       projected_days_to_budget: number | null;
     };
   };
+  cloud_savings?: {
+    currency: string;
+    fx_rate_per_usd: number;
+    total_workloads: number;
+    llm_jobs: number;
+    embedding_jobs: number;
+    image_jobs: number;
+    prompt_tokens: number;
+    completion_tokens: number;
+    total_tokens: number;
+    embedding_tokens: number;
+    images_generated: number;
+    cloud_equivalent_usd: number;
+    cloud_equivalent_cost: number;
+    electricity_cost: number;
+    net_savings: number;
+    savings_pct: number | null;
+    roi_multiple: number | null;
+    breakdown: {
+      llm_input_cost: number;
+      llm_output_cost: number;
+      embedding_cost: number;
+      image_cost: number;
+    };
+    reference_rates_usd: {
+      llm_input_per_1m: number;
+      llm_output_per_1m: number;
+      embedding_per_1m: number;
+      image_each: number;
+    };
+    estimated: boolean;
+  };
   timeseries: EnergyTimeseriesPoint[];
   heatmap: { max_w: number; days: { day: number; hours: EnergyHeatmapCell[] }[] };
   gpu_breakdown: EnergyGpuBreakdown[];
@@ -939,6 +1037,7 @@ export interface McpPromptInfo {
 export interface McpInfo {
   protocol: string;
   default_port: number;
+  api_port?: number;
   path: string;
   auth_enabled: boolean;
   auth_enforced_by_tokens: boolean;
@@ -1171,4 +1270,13 @@ export interface HardwareAnalytics {
   insights: EnergyInsight[];
   available_nodes: { id: string; name: string }[];
   available_gpu_indices: number[];
+}
+
+export interface StorageEntry {
+  id:string; name:string; provider:string; kind:'file'|'ollama'; path?:string;
+  size_bytes:number|null; allocated_bytes?:number|null; on_system_disk:boolean|null; deletable:boolean; delete_reason:string;
+}
+export interface ModelStorage {
+  entries:StorageEntry[]; warnings:string[]; sampled_at?:number;
+  disk?:{disk_total_bytes?:number|null; disk_used_bytes?:number|null; disk_free_bytes?:number|null};
 }

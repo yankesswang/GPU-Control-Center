@@ -11,6 +11,7 @@ from typing import Any
 
 from sqlalchemy import desc, func, inspect, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from .config import demo_enabled
 from .models import (
     DEFAULT_TIERED_RATES,
     DEFAULT_TOU_SCHEDULE,
@@ -36,6 +37,147 @@ RANGE_SPECS: dict[str, tuple[timedelta | None, int]] = {
 MAX_SAMPLE_INTERVAL_S = 30.0
 DEFAULT_SAMPLE_INTERVAL_S = 4.0
 IDLE_UTIL_THRESHOLD = 5.0
+
+# Transparent reference cloud API rates (USD) for self-hosted vs. cloud ROI estimation.
+# Operators may override via env vars (CLOUD_REF_INPUT_USD_PER_1M, etc.).
+_DEFAULT_CLOUD_FX_TO_USD: dict[str, float] = {
+    'USD': 1.0,
+    'TWD': 32.0,
+    'EUR': 0.92,
+    'GBP': 0.79,
+    'JPY': 150.0,
+    'CNY': 7.25,
+    'CAD': 1.38,
+    'AUD': 1.54,
+    'KRW': 1380.0,
+    'SGD': 1.34,
+    'HKD': 7.80,
+}
+
+
+def _cloud_ref_float(name: str, default: float) -> float:
+    raw = os.getenv(name, '').strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+        return val if math.isfinite(val) and val >= 0 else default
+    except ValueError:
+        return default
+
+
+def _compute_cloud_savings(
+    db,
+    tariff: TariffSetting,
+    *,
+    start_utc: datetime | None,
+    node_id: str | None,
+    include_simulated: bool,
+    electricity_cost: float,
+) -> dict[str, Any]:
+    """Compare completed local inference workloads against reference cloud API rates."""
+    input_usd_per_1m = _cloud_ref_float('CLOUD_REF_INPUT_USD_PER_1M', 2.50)
+    output_usd_per_1m = _cloud_ref_float('CLOUD_REF_OUTPUT_USD_PER_1M', 10.00)
+    embed_usd_per_1m = _cloud_ref_float('CLOUD_REF_EMBED_USD_PER_1M', 0.13)
+    image_usd_each = _cloud_ref_float('CLOUD_REF_IMAGE_USD_EACH', 0.04)
+
+    cur = (tariff.currency or 'USD').upper()
+    fx_override = os.getenv('CLOUD_REF_FX_RATE', '').strip()
+    fx_rate = _cloud_ref_float('CLOUD_REF_FX_RATE', 0.0) if fx_override else 0.0
+    if fx_rate <= 0:
+        fx_rate = _DEFAULT_CLOUD_FX_TO_USD.get(cur, 1.0)
+
+    q = select(Job).where(Job.status == 'completed')
+    if start_utc is not None:
+        q = q.where(func.coalesce(Job.finished_at, Job.created_at) >= start_utc)
+    if node_id:
+        q = q.where(Job.node_id == node_id)
+
+    llm_jobs = 0
+    embedding_jobs = 0
+    image_jobs = 0
+    prompt_tokens = 0
+    completion_tokens = 0
+    embedding_tokens = 0
+    images_generated = 0
+
+    for job in db.scalars(q).all():
+        params = job.parameters if isinstance(job.parameters, dict) else {}
+        if params.get('model_action') or params.get('storage_delete') or params.get('resource_recovery'):
+            continue
+        result = job.result if isinstance(job.result, dict) else {}
+        if (job.model == 'demo.progress' or bool(result.get('simulated'))) and not include_simulated:
+            continue
+
+        task_type = str(result.get('task_type') or params.get('task_type') or '')
+        imgs = result.get('images')
+        if isinstance(imgs, list) and imgs:
+            image_jobs += 1
+            images_generated += len(imgs)
+            continue
+
+        if task_type == 'embedding':
+            embedding_jobs += 1
+            raw_et = result.get('prompt_tokens') or result.get('total_tokens') or 0
+            if isinstance(raw_et, (int, float)) and not isinstance(raw_et, bool) and raw_et > 0:
+                embedding_tokens += int(raw_et)
+            continue
+
+        raw_ct = result.get('completion_tokens')
+        if not isinstance(raw_ct, (int, float)) or isinstance(raw_ct, bool):
+            raw_ct = result.get('tokens_generated')
+        raw_pt = result.get('prompt_tokens')
+        ct = int(raw_ct) if isinstance(raw_ct, (int, float)) and not isinstance(raw_ct, bool) and raw_ct > 0 else 0
+        pt = int(raw_pt) if isinstance(raw_pt, (int, float)) and not isinstance(raw_pt, bool) and raw_pt > 0 else 0
+        if ct > 0 or pt > 0 or isinstance(result.get('text'), str):
+            llm_jobs += 1
+            prompt_tokens += pt
+            completion_tokens += ct
+
+    llm_input_usd = (prompt_tokens / 1_000_000.0) * input_usd_per_1m
+    llm_output_usd = (completion_tokens / 1_000_000.0) * output_usd_per_1m
+    embed_usd = (embedding_tokens / 1_000_000.0) * embed_usd_per_1m
+    image_usd = images_generated * image_usd_each
+    cloud_equiv_usd = llm_input_usd + llm_output_usd + embed_usd + image_usd
+    cloud_equiv_local = cloud_equiv_usd * fx_rate
+
+    net_savings = cloud_equiv_local - electricity_cost
+    savings_pct = round((net_savings / cloud_equiv_local) * 100.0, 1) if cloud_equiv_local > 0 else None
+    roi_multiple = round(cloud_equiv_local / electricity_cost, 1) if (electricity_cost > 0 and cloud_equiv_local > 0) else None
+    total_workloads = llm_jobs + embedding_jobs + image_jobs
+
+    return {
+        'currency': cur,
+        'fx_rate_per_usd': round(fx_rate, 4),
+        'total_workloads': total_workloads,
+        'llm_jobs': llm_jobs,
+        'embedding_jobs': embedding_jobs,
+        'image_jobs': image_jobs,
+        'prompt_tokens': prompt_tokens,
+        'completion_tokens': completion_tokens,
+        'total_tokens': prompt_tokens + completion_tokens,
+        'embedding_tokens': embedding_tokens,
+        'images_generated': images_generated,
+        'cloud_equivalent_usd': round(cloud_equiv_usd, 4),
+        'cloud_equivalent_cost': round(cloud_equiv_local, 3),
+        'electricity_cost': round(electricity_cost, 3),
+        'net_savings': round(net_savings, 3),
+        'savings_pct': savings_pct,
+        'roi_multiple': roi_multiple,
+        'breakdown': {
+            'llm_input_cost': round(llm_input_usd * fx_rate, 4),
+            'llm_output_cost': round(llm_output_usd * fx_rate, 4),
+            'embedding_cost': round(embed_usd * fx_rate, 4),
+            'image_cost': round(image_usd * fx_rate, 4),
+        },
+        'reference_rates_usd': {
+            'llm_input_per_1m': input_usd_per_1m,
+            'llm_output_per_1m': output_usd_per_1m,
+            'embedding_per_1m': embed_usd_per_1m,
+            'image_each': image_usd_each,
+        },
+        'estimated': True,
+    }
 
 TIER_SEVERITY = {'off_peak': 0, 'mid_peak': 1, 'peak': 2}
 
@@ -1742,12 +1884,20 @@ def compute_energy_analytics(
             telemetry_by_date = all_by_date
 
     bill_analytics = _compute_bill_analytics(db, tariff, node_id=node_id, telemetry_by_date=telemetry_by_date)
+    cloud_savings = _compute_cloud_savings(
+        db,
+        tariff,
+        start_utc=start_utc,
+        node_id=node_id,
+        include_simulated=include_simulated,
+        electricity_cost=total_cost,
+    )
     insights = _build_insights(summary, live, tariff, gpu_breakdown, bill_analytics)
 
     # Available recorded node options (union of registered nodes + historical samples)
     seen_nodes: dict[str, str] = {}
     for n in db.scalars(select(Node).order_by(Node.name)).all():
-        if n.mode == 'demo' and not include_simulated and os.getenv('ENABLE_DEMO', 'true').lower() != 'true':
+        if n.mode == 'demo' and not include_simulated and not demo_enabled():
             continue
         seen_nodes[n.id] = n.name
     for nid, nname in db.execute(select(PowerSample.node_id, PowerSample.node_name).distinct()).all():
@@ -1760,6 +1910,7 @@ def compute_energy_analytics(
         'tariff': _encode(tariff),
         'live': live,
         'summary': summary,
+        'cloud_savings': cloud_savings,
         'timeseries': timeseries,
         'heatmap': {'max_w': round(heatmap_max_w, 1), 'days': heatmap_days},
         'gpu_breakdown': gpu_breakdown,

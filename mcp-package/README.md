@@ -97,15 +97,47 @@ claude mcp add --transport http gpu-control-center http://localhost:8090/mcp \
 | `--timeout` | — | `30.0` | HTTP request timeout in seconds |
 | `--read-timeout` | — | `660.0` | SSE / long-running tool read timeout in seconds |
 
+## `gpucc` command-line client
+
+The package also installs `gpucc`, a terminal client for people and shell scripts. It calls the same MCP tools, so it uses the same token, RBAC role, source tag and central queue as your agents.
+
+```bash
+# Run without installing
+uvx --from "git+https://github.com/yankesswang/GPU-Control-Center.git#subdirectory=mcp-package" gpucc nodes
+
+# Or install once
+uv tool install "git+https://github.com/yankesswang/GPU-Control-Center.git#subdirectory=mcp-package"
+
+export GPU_CONTROL_CENTER_MCP_URL=http://<host>:8090/mcp
+export GPU_CONTROL_CENTER_MCP_TOKEN=gcc_mcp_YOUR_TOKEN
+```
+
+| Command | What it does |
+| :--- | :--- |
+| `gpucc nodes` | Hosts, per-GPU VRAM / utilization / temperature / power, and the job holding each slot |
+| `gpucc models [--llm] [--runtime lmstudio]` | Model catalog |
+| `gpucc ask "prompt" [-m MODEL] [--no-think]` | One prompt, one answer. Text piped on stdin is appended: `cat app.log \| gpucc ask "summarize"` |
+| `gpucc chat [-m MODEL]` | Interactive multi-turn chat (`/reset`, `/exit`) |
+| `gpucc image "prompt" -o out.png` | ComfyUI image generation; saves the files |
+| `gpucc artifact ID -o file` | Save a generated artifact |
+| `gpucc jobs [--status queued]` | Recent jobs |
+| `gpucc show\|wait\|explain\|cancel\|retry ID` | Job detail, wait, queue explanation, cancel, retry (a unique id prefix is enough) |
+| `gpucc energy [--range 7d]` | Power draw, kWh, cost |
+| `gpucc hw events [--unacked]` / `gpucc hw stats` | Hardware alerts / history summary |
+| `gpucc tools` | Every tool the server exposes |
+| `gpucc call TOOL key=value ...` | Call any tool directly (values parsed as JSON when possible) |
+
+Add `--json` to any command for machine-readable output. Exit codes: `0` success, `1` error or failed job, `2` still running after `--timeout` (the job keeps going; follow up with `gpucc wait ID`).
+
 ## RBAC Roles
 
 Tokens are issued in the GPU Control Center web console under **MCP Hub** and enforce least-privilege access on the server side:
 
 | Role | Access Level | Included Tools |
 | :--- | :--- | :--- |
-| `read` | Read-only observability & planning | `list_resources`, `list_nodes`, `list_models`, `list_jobs`, `get_job`, `wait_for_job`, `explain_wait`, `get_energy_analytics`, `get_scheduler_state`, `simulate_dispatch` |
-| `infer` | `read` + queue execution | `run_inference`, `submit_job`, `cancel_job`, `retry_job` |
-| `admin` | `infer` + model & host operations | `manage_model` (load/unload models with optional GPU placement) and full administrative tools |
+| `read` | Read-only observability & planning | `list_resources`, `list_nodes`, `list_models`, `list_jobs`, `get_job`, `wait_for_job`, `explain_wait`, `get_artifact`, `get_energy_analytics`, `get_hardware_events`, `get_hardware_analytics`, `get_scheduler_state`, `simulate_dispatch` |
+| `infer` | `read` + queue execution | `run_inference`, `chat`, `generate_image`, `submit_job`, `cancel_job`, `retry_job` |
+| `admin` | `infer` + model & host operations | `manage_model`, `set_default_runtime`, `set_node_maintenance`, `acknowledge_hardware_events` |
 
 All requests are forwarded to the central GPU Control Center API with the token's identity so queue ownership, SLA scheduling, and audit trails remain centralized.
 

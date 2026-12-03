@@ -1,3 +1,4 @@
+import { localizeApiError, translateBackendString } from './apiErrorText';
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 
 export type Locale = 'zh-TW' | 'en';
@@ -45,6 +46,8 @@ export interface I18nContextValue {
   comfyRoleLabel: (role: string) => string;
   processCategoryLabel: (category: string) => string;
   translateApiText: (text: string) => string;
+  /** Localized text for a thrown API error: by backend `code` first, then legacy message mapping. */
+  apiErrorText: (error: unknown, fallback: string) => string;
 }
 
 const STATUS_LABELS: Record<Locale, Record<string, string>> = {
@@ -59,6 +62,8 @@ const STATUS_LABELS: Record<Locale, Record<string, string>> = {
     online: '在線',
     offline: '離線',
     maintenance: '維護中',
+    system_disconnected: '系統未連線',
+    system_reconnecting: '系統重連中',
   },
   en: {
     queued: 'Queued',
@@ -71,6 +76,8 @@ const STATUS_LABELS: Record<Locale, Record<string, string>> = {
     online: 'Online',
     offline: 'Offline',
     maintenance: 'Maintenance',
+    system_disconnected: 'System Disconnected',
+    system_reconnecting: 'Reconnecting',
   },
 };
 
@@ -83,6 +90,9 @@ const BLOCKER_LABELS: Record<Locale, Record<string, string>> = {
     slot_occupied: '工作槽已占用',
     different_target_node: '指定其他主機',
     thermal_guard: 'GPU 溫度保護暫緩',
+    vram_cold_load_guard: '顯存不足暫緩冷載入',
+    circuit_breaker_open: '連續失敗熔斷冷卻中',
+    model_circuit_open: '該模型於此主機熔斷冷卻中',
     peak_tariff_deferred: '尖峰電價自動暫緩',
     no_compatible_node: '無相容主機',
   },
@@ -94,6 +104,9 @@ const BLOCKER_LABELS: Record<Locale, Record<string, string>> = {
     slot_occupied: 'Execution slot occupied',
     different_target_node: 'Targeted to another host',
     thermal_guard: 'Deferred by GPU thermal guard',
+    vram_cold_load_guard: 'Cold load deferred (VRAM guard)',
+    circuit_breaker_open: 'Circuit breaker open (cooling down)',
+    model_circuit_open: 'Model circuit open on this host',
     peak_tariff_deferred: 'Deferred during peak tariff',
     no_compatible_node: 'No compatible host',
   },
@@ -121,40 +134,6 @@ const COMFY_ROLES: Record<Locale, Record<string, string>> = {
     upscale: 'Upscaler',
   },
 };
-
-const BACKEND_EXACT_EN: Record<string, string> = {
-  '服務要求 API 認證': 'Service requires API authentication',
-  '回應不符合此服務格式': 'Unexpected response format for this service',
-  '連線逾時': 'Connection timed out',
-  '無法建立連線': 'Unable to establish connection',
-  '已找到可連線的服務。': 'Reachable services found.',
-  '未找到可用服務，請確認遠端服務已啟動並允許區網連線。': 'No reachable services found. Check that remote services are running and accessible on the LAN.',
-  '請輸入主機 IP 或名稱，不含路徑或帳密。': 'Enter a host IP or hostname without path or credentials.',
-  '此主機名稱或位址已加入。': 'This host name or address is already registered.',
-  '請更新主機 Agent 以支援模型載入與卸載。': 'Update the host agent to enable model load/unload controls.',
-  '主機目前離線或停止接單，無法操作模型。': 'Host is offline or in maintenance; model operations are disabled.',
-  '尚未連線至 ComfyUI 服務，無法操作模型。': 'ComfyUI service is offline; model operations are disabled.',
-  '尚未取得執行器狀態，請等待 Agent 更新。': 'Runtime status unavailable; waiting for agent sync.',
-  '模擬任務完成。': 'Simulated job completed.',
-  'Agent 已停止模擬工作。': 'Agent stopped the simulated job.',
-  '操作密碼長度需至少 4 個字元。': 'Operation password must be at least 4 characters.',
-  '操作密碼長度不可超過 128 個字元。': 'Operation password cannot exceed 128 characters.',
-  '主機操作密碼錯誤。': 'Incorrect host operation password.',
-  '目前密碼錯誤。': 'Current password is incorrect.',
-  '模擬主機不支援操作密碼設定。': 'Simulated hosts do not support operation passwords.',
-  '此主機已啟用操作密碼保護，請先驗證密碼以解鎖模型操作。': 'This host requires password verification before running model operations.',
-  '密碼嘗試次數過多，請稍後再試。': 'Too many failed password attempts. Please try again shortly.',
-};
-
-function translateBackendString(text: string, locale: Locale): string {
-  if (locale === 'zh-TW' || !text) return text;
-  if (BACKEND_EXACT_EN[text]) return BACKEND_EXACT_EN[text];
-  const otherProcs = text.match(/^其他\s+(\d+)\s+個程序$/);
-  if (otherProcs) return `${otherProcs[1]} other processes`;
-  const reqFailed = text.match(/^請求失敗\s*\((\d+)\)$/);
-  if (reqFailed) return `Request failed (${reqFailed[1]})`;
-  return text;
-}
 
 const I18nContext = createContext<I18nContextValue | null>(null);
 
@@ -203,6 +182,7 @@ export function I18nProvider({ children }: { children: React.ReactNode }) {
         return isZh ? '外部程序' : 'External';
       },
       translateApiText: (text: string) => translateBackendString(text, locale),
+      apiErrorText: (error: unknown, fallback: string) => localizeApiError(error, fallback, locale),
     };
   }, [locale, setLocale, toggleLocale]);
 

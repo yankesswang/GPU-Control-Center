@@ -1,19 +1,23 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-if systemctl --user is-active --quiet gpu-control-center-agent.service 2>/dev/null; then
+services=(web mcp demo-agent api db)
+if [[ ${1:-} == --web-only && $# -eq 1 ]]; then
+  services=(web)
+elif [[ $# -ne 0 ]]; then
+  echo "Usage: $0 [--web-only]" >&2
+  exit 2
+elif systemctl --user is-active --quiet gpu-control-center-agent.service 2>/dev/null; then
   systemctl --user stop gpu-control-center-agent.service
 fi
 # Shut down from inside each container. This also works on hosts where
 # AppArmor prevents the Docker daemon from sending stop signals.
-for service in web mcp demo-agent api db; do
-  container_id=$(docker ps -q --filter label=com.docker.compose.project=gpu-control-center --filter "label=com.docker.compose.service=$service")
-  [[ -n "$container_id" ]] || continue
-  docker update --restart=no "$container_id" >/dev/null
+send_stop() {
+  local service=$1 container_id=$2
   case "$service" in
-    web) docker exec "$container_id" nginx -s quit ;;
-    mcp) docker exec "$container_id" python -c 'import os,signal; os.kill(1,signal.SIGINT)' ;;
-    demo-agent) docker exec "$container_id" python -c 'import os,signal; os.kill(1,signal.SIGINT)' ;;
+    # nginx -s quit prints a harmless "[notice] signal process started"; hide it.
+    web) docker exec "$container_id" nginx -s quit 2>&1 | { grep -v 'signal process started' || true; } ;;
+    mcp|demo-agent) docker exec "$container_id" python -c 'import os,signal; os.kill(1,signal.SIGINT)' ;;
     api) docker exec "$container_id" python -c 'import psutil,signal; [p.send_signal(signal.SIGINT) for p in psutil.process_iter(["name"]) if p.info["name"] == "uvicorn"]' ;;
     db)
       # PostgreSQL exiting terminates the concurrent docker-exec process too.
@@ -21,6 +25,20 @@ for service in web mcp demo-agent api db; do
       docker exec --user postgres "$container_id" sh -c 'pg_ctl stop -D "$PGDATA" -m fast -w -t 20' || true
       ;;
   esac
-  timeout 25 docker wait "$container_id" >/dev/null
+}
+for service in "${services[@]}"; do
+  container_id=$(docker ps -q --filter label=com.docker.compose.project=gpu-control-center --filter "label=com.docker.compose.service=$service")
+  [[ -n "$container_id" ]] || continue
+  docker update --restart=no "$container_id" >/dev/null
+  send_stop "$service" "$container_id"
+  if ! timeout 25 docker wait "$container_id" >/dev/null; then
+    echo "$service did not stop within 25s. If it is stuck, run:" >&2
+    echo "  sudo kill -9 \$(docker inspect -f '{{.State.Pid}}' $container_id)" >&2
+    exit 1
+  fi
 done
-docker compose down
+if [[ ${1:-} == --web-only ]]; then
+  docker compose rm -f web
+else
+  docker compose down
+fi

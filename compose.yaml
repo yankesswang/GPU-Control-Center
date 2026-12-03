@@ -26,6 +26,7 @@ services:
       AGENT_TOKEN: ${AGENT_TOKEN:?Run ./scripts/start.sh first}
       ENABLE_DEMO: ${ENABLE_DEMO:-false}
       MCP_PORT: ${MCP_PORT:-8090}
+      API_PORT: ${API_PORT:-8088}
       MCP_API_KEY: ${MCP_API_KEY:-}
       MCP_REQUIRE_AUTH: ${MCP_REQUIRE_AUTH:-false}
       MCP_DEFAULT_ROLE: ${MCP_DEFAULT_ROLE:-admin}
@@ -34,7 +35,19 @@ services:
       EXTERNAL_API_DEFAULT_ROLE: ${EXTERNAL_API_DEFAULT_ROLE:-admin}
       WEB_AUTH_USERNAME: ${WEB_AUTH_USERNAME:-admin}
       WEB_AUTH_PASSWORD: ${WEB_AUTH_PASSWORD:-}
+      GCC_SSH_KNOWN_HOSTS: ${GCC_SSH_KNOWN_HOSTS:-}
+      GCC_SSH_PRIVATE_KEY_PATH: ${GCC_SSH_PRIVATE_KEY_PATH:-/app/data/ssh/id_ed25519}
       WEB_AUTH_TTL_SECONDS: ${WEB_AUTH_TTL_SECONDS:-43200}
+      WEB_AUTH_SECRET: ${WEB_AUTH_SECRET:?Run ./scripts/start.sh first}
+      HOST_AUTH_SECRET: ${HOST_AUTH_SECRET:?Run ./scripts/start.sh first}
+      HOST_AUTH_TTL_SECONDS: ${HOST_AUTH_TTL_SECONDS:-1800}
+      INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN:?Run ./scripts/start.sh first}
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-127.0.0.0/8,::1/128,172.16.0.0/12}
+      GCC_WEBHOOK_BLOCK_PRIVATE: ${GCC_WEBHOOK_BLOCK_PRIVATE:-false}
+      GCC_RETENTION_HARDWARE_DAYS: ${GCC_RETENTION_HARDWARE_DAYS:-0}
+      GCC_RETENTION_POWER_DAYS: ${GCC_RETENTION_POWER_DAYS:-0}
+      GCC_RETENTION_DECISIONS_DAYS: ${GCC_RETENTION_DECISIONS_DAYS:-0}
+      GCC_MAX_ARTIFACT_BYTES: ${GCC_MAX_ARTIFACT_BYTES:-26214400}
       METRICS_API_KEY: ${METRICS_API_KEY:-}
       TARIFF_PRESET: ${TARIFF_PRESET:-}
       TARIFF_CURRENCY: ${TARIFF_CURRENCY:-}
@@ -49,11 +62,12 @@ services:
       TARIFF_FIXED_MONTHLY_CHARGE: ${TARIFF_FIXED_MONTHLY_CHARGE:-}
       TARIFF_TAX_RATE_PCT: ${TARIFF_TAX_RATE_PCT:-}
       GCC_ARTIFACTS_DIR: /app/data/artifacts
-    command: [sh, -c, "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"]
+    command: [sh, -c, "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000 --timeout-graceful-shutdown 5"]
     ports:
       - "${API_BIND_HOST:-127.0.0.1}:${API_PORT:-8088}:8000"
     volumes:
       - artifacts_data:/app/data/artifacts
+      - ssh_data:/app/data/ssh
     depends_on:
       db:
         condition: service_healthy
@@ -96,7 +110,7 @@ services:
     build: ./backend
     environment:
       API_URL: http://api:8000
-      AGENT_TOKEN: ${AGENT_TOKEN:?Run ./scripts/start.sh first}
+      INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN:?Run ./scripts/start.sh first}
       MCP_API_KEY: ${MCP_API_KEY:-}
       MCP_REQUIRE_AUTH: ${MCP_REQUIRE_AUTH:-false}
       MCP_DEFAULT_ROLE: ${MCP_DEFAULT_ROLE:-admin}
@@ -117,3 +131,4 @@ services:
 volumes:
   postgres_data:
   artifacts_data:
+  ssh_data:

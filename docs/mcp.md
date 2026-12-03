@@ -144,7 +144,9 @@ asyncio.run(main())
 
 ## 5. 工具、資源與提示詞總覽
 
-### Tools（17 個）
+> 每個工具的完整參數、回傳欄位、範例、常見流程與限制，請見 **[MCP 功能參考手冊](mcp-tools.md)**。
+
+### Tools（23 個）
 
 | 工具 | 權限 | 說明 |
 | --- | --- | --- |
@@ -152,6 +154,9 @@ asyncio.run(main())
 | `list_nodes` | `read` | 精簡列出主機 GPU 顯存／使用率／溫度／功耗、常駐模型與目前占用工作槽的任務 |
 | `list_models` | `read` | 依執行器（`ollama` / `lmstudio` / `comfyui`）、可用狀態與模型類型篩選模型 |
 | `run_inference` | `infer` | **推薦主力工具**：提交推論並在伺服端等待完成，直接回傳生成文字與 tokens/s（省略 `model` 時自動挑選可用 LLM） |
+| `chat` | `infer` | 多輪對話：傳入完整 `messages` 歷史（`system`/`user`/`assistant`），伺服端等待並回傳助理回覆；多回合沿用同一 `session_id` 可提升 KV 快取命中 |
+| `generate_image` | `infer` | 透過中央排程呼叫 ComfyUI 生成圖片（提示詞、尺寸、步數、cfg、seed、LoRA），等待完成並回傳 `artifact_id` |
+| `get_artifact` | `read` | 以 MCP 影像內容直接回傳生成圖片（附中繼資料），讓 Agent 能直接看到 |
 | `submit_job` | `infer` | 非同步建立推論任務並立即回傳 `job_id`（支援 SLA、deadline 與備援模型參數） |
 | `wait_for_job` | `read` | 在伺服端等待指定任務進入終止狀態（並發送 MCP 進度通知） |
 | `list_jobs` | `read` | 查詢近期任務清單，可依 `status` 與 `source` 篩選 |
@@ -160,11 +165,14 @@ asyncio.run(main())
 | `cancel_job` | `infer` | 取消排隊任務，或對執行中任務請求安全取消（等待生成邊界確認） |
 | `retry_job` | `infer` | 以原提示詞與參數重試已失敗或已取消的推論任務 |
 | `get_energy_analytics` | `read` | 查詢即時 GPU 功耗、區間用電度數、時間電價估算、CO2 與逐卡／逐模型能耗 |
+| `get_hardware_events` | `read` | 查詢硬體告警（GPU 過熱、顯存壓力、主機離線），可依嚴重度、主機與未確認狀態篩選 |
+| `get_hardware_analytics` | `read` | GPU 溫度／使用率／顯存歷史摘要、叢集健康分數、逐卡與逐主機剖析與建議（原始時序需 `include_timeseries`） |
 | `get_scheduler_state` | `read` | 查詢動態排程策略、各主機健康與熱模型、多服務公平壓力、即時派送計畫與決策日誌 |
 | `simulate_dispatch` | `read` | 以即時叢集狀態試算推論請求會派送至哪台主機、評分拆解與決策動作（不實際入列） |
 | `manage_model` | `admin` | 在指定主機載入或卸載模型（支援 LM Studio / ComfyUI `gpu_indices`、`replace` 與 `host_password`） |
 | `set_default_runtime` | `admin` | 切換指定主機預設執行器（`lmstudio` 或 `ollama`） |
 | `set_node_maintenance` | `admin` | 開啟或關閉指定主機維護模式 |
+| `acknowledge_hardware_events` | `admin` | 確認指定硬體告警，或一次確認全部（可限定主機）未處理告警 |
 
 ### Resources（3 個）
 

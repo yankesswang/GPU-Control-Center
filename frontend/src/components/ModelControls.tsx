@@ -1,10 +1,14 @@
+import {useOperationErrorDismissals} from '../useOperationErrorDismissals';
 import {useEffect, useMemo, useState} from 'react';
 import {
-  CheckSquare, CircleNotch, Database, DotsSixVertical, DownloadSimple, Eject, Eye, EyeSlash, FunnelSimple, LockSimple, MagnifyingGlass, SlidersHorizontal, Star, WarningCircle, X,
+  CheckSquare, CircleNotch, DotsSixVertical, DownloadSimple, Eject, Eye, EyeSlash, FunnelSimple, LockSimple, MagnifyingGlass, SlidersHorizontal, Star, WarningCircle, X,
 } from '@phosphor-icons/react';
 import { estimateModelVram, modelDisplayName, useFavoriteModels, useModelMemory, type ComfyLoadOptions, type ConfiguredPlacement, type Job, type LlmRuntime, type LmStudioLoadConfig, type LoadedModel, type Node } from '../api';
+import {inferModelCategory, modelCategoryLabel, MODEL_CATEGORIES, type ModelCategory} from '../modelCategory';
+import './model-categories.css';
 import { useI18n } from '../i18n';
-import { EditableModelName } from './ui';
+import { EditableModelName, OpErrorBanner, VramFigure } from './ui';
+import { compareModels, ModelSortSelect, useModelSort } from './modelSort';
 import { buildLmStudioDragPayload, useModelDrag } from './modelDrag';
 import { formatLoadConfigSummary, LmStudioLoadDialog } from './LmStudioLoadDialog';
 
@@ -13,28 +17,10 @@ export type ModelActionHandler = (node:Node, model:string, action:'load'|'unload
 export type ModelRenameHandler = (node:Node, model:string, alias:string)=>void;
 export type ModelHiddenHandler = (node:Node, hide:string[], unhide:string[])=>void;
 
-const size = (bytes?:number|null) => bytes==null ? '—' : `${(bytes/1024**3).toFixed(2)} GiB`;
-const formatMb = (mb?:number|null) => mb==null ? '—' : mb>=1024 ? `${(mb/1024).toFixed(2)} GiB` : `${Math.round(mb)} MiB`;
+const formatMb = (mb?:number|null) => mb==null ? '—' : `${(mb/1024).toFixed(1)} GB`;
 const gpuLabel = (idx:number) => `GPU ${String(idx).padStart(2,'0')}`;
-const shortGpuLabel = (idx:number) => `GPU ${idx}`;
-const shortGpuName = (name:string) => name.replace(/^NVIDIA\s+(GeForce\s+)?/i, '');
 
-function configuredTargetKey(cfg?:ConfiguredPlacement|null): string | null {
-  if (!cfg) return null;
-  if (cfg.mode==='pinned' && cfg.gpu_indices.length) return [...cfg.gpu_indices].sort((a,b)=>a-b).join(',');
-  if (cfg.mode==='auto') return 'auto';
-  return null;
-}
 
-function formatModelType(modelType?:string): string | null {
-  if (!modelType) return null;
-  const key = modelType.toLowerCase();
-  if (key==='llm') return 'LLM';
-  if (key==='embedding' || key==='embeddings') return 'Embedding';
-  if (key==='vlm' || key==='vision') return 'VLM';
-  if (key==='tts' || key==='audio') return 'Audio';
-  return modelType.toUpperCase();
-}
 
 interface CatalogEntry {
   id: string;
@@ -43,6 +29,7 @@ interface CatalogEntry {
   installed: boolean;
   hidden: boolean;
   modelType?: string;
+  category: ModelCategory;
   sizeBytes?: number | null;
   maxContextLength?: number | null;
 }
@@ -54,7 +41,7 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
   const [search,setSearch]=useState('');
   const [statusFilter,setStatusFilter]=useState<'all'|'loaded'|'unloaded'|'hidden'>('all');
   const [typeFilter,setTypeFilter]=useState<string>('all');
-  const [dismissedErrorId,setDismissedErrorId]=useState<string|null>(null);
+  const {isErrorDismissed,dismissError}=useOperationErrorDismissals();
   const [batchMode,setBatchMode]=useState(false);
   const [showFilters,setShowFilters]=useState(false);
   const [onlyFavorites,setOnlyFavorites]=useState(false);
@@ -63,6 +50,7 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
   const { dragItem, startDrag, endDrag } = useModelDrag();
   const { isFavorite, toggleFavorite } = useFavoriteModels();
   const { getRecordedVramMb, getUsageCount, getLastUsedAt } = useModelMemory();
+  const [sortKey, setSortKey] = useModelSort();
 
   const formatConfigured = (cfg?:ConfiguredPlacement|null): string => {
     if (!cfg) return t('未取得', 'Unavailable');
@@ -73,7 +61,8 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
 
   const formatObserved = (model:LoadedModel): string => {
     if (model.observed_status==='observed' && model.observed_gpus?.length) {
-      return model.observed_gpus.map(g=>`${gpuLabel(g.index)} (${formatMb(g.memory_used_mb)})`).join(' · ');
+      if (model.observed_gpus.length === 1) return gpuLabel(model.observed_gpus[0].index);
+      return model.observed_gpus.map(g=>`${gpuLabel(g.index)} ${formatMb(g.memory_used_mb)}`).join(' · ');
     }
     if (model.observed_status==='cpu_only') return t('僅使用 CPU / 系統記憶體', 'CPU / System RAM only');
     if (model.observed_status==='ambiguous') return t('多實例共用檔案，無法單獨歸屬', 'Shared across instances');
@@ -117,34 +106,40 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
     const map = new Map<string, CatalogEntry>();
     for (const m of (node.model_catalog || [])) {
       if (m.runtime !== provider) continue;
-      map.set(m.id, {id:m.id, name:m.name, displayName:modelDisplayName(node, m.id, m.name), installed:true, hidden:hiddenSet.has(m.id), modelType:m.model_type, sizeBytes:m.size_bytes ?? null, maxContextLength:m.max_context_length ?? null});
+      map.set(m.id, {id:m.id, name:m.name, displayName:modelDisplayName(node, m.id, m.name), installed:true, hidden:hiddenSet.has(m.id), modelType:m.model_type, category:inferModelCategory(m.name, m.model_type), sizeBytes:m.size_bytes ?? null, maxContextLength:m.max_context_length ?? null});
     }
     for (const m of residents) {
       const id = `${provider}:${m.name}`;
-      if (!map.has(id)) map.set(id, {id, name:m.name, displayName:modelDisplayName(node, id, m.name), installed:false, hidden:hiddenSet.has(id), sizeBytes:m.size_bytes ?? null});
+      if (!map.has(id)) map.set(id, {id, name:m.name, displayName:modelDisplayName(node, id, m.name), installed:false, hidden:hiddenSet.has(id), category:inferModelCategory(m.name), sizeBytes:m.size_bytes ?? null});
     }
     const list = Array.from(map.values());
     const residentNames = new Set(residents.map(r=>r.name));
+    const residentByName = new Map(residents.map(r=>[r.name, r]));
+    const sortable = (m: CatalogEntry) => ({
+      name: m.displayName,
+      favorite: isFavorite(node.id, m.id),
+      usage: getUsageCount(node.id, m.id),
+      lastUsedAt: getLastUsedAt(node.id, m.id),
+      vramMb: estimateModelVram({
+        name: m.name, modelType: m.modelType, runtime: provider,
+        sizeBytes: m.sizeBytes ?? residentByName.get(m.name)?.size_bytes,
+        recordedVramMb: getRecordedVramMb(node.id, m.id),
+        vramBytes: residentByName.get(m.name)?.vram_bytes,
+      }).mb,
+    });
     list.sort((a,b) => {
       const aLoaded = residentNames.has(a.name) ? 0 : 1;
       const bLoaded = residentNames.has(b.name) ? 0 : 1;
       if (aLoaded !== bLoaded) return aLoaded - bLoaded;
-      const aFav = isFavorite(node.id, a.id) ? 0 : 1;
-      const bFav = isFavorite(node.id, b.id) ? 0 : 1;
-      if (aFav !== bFav) return aFav - bFav;
-      const useDiff = getUsageCount(node.id, b.id) - getUsageCount(node.id, a.id);
-      if (useDiff !== 0) return useDiff;
-      const lastDiff = getLastUsedAt(node.id, b.id).localeCompare(getLastUsedAt(node.id, a.id));
-      if (lastDiff !== 0) return lastDiff;
-      return a.displayName.localeCompare(b.displayName);
+      return compareModels(sortKey, sortable(a), sortable(b));
     });
     const typeSet = new Set<string>();
     list.forEach(item => {
-      const label = formatModelType(item.modelType);
+      const label = item.category;
       if (label) typeSet.add(label);
     });
-    return {models:map, allModels:list, availableTypes:Array.from(typeSet)};
-  }, [getLastUsedAt, getUsageCount, isFavorite, node, provider, residents]);
+    return {models:map, allModels:list, availableTypes:MODEL_CATEGORIES.filter(category=>typeSet.has(category))};
+  }, [getLastUsedAt, getRecordedVramMb, getUsageCount, isFavorite, node, provider, residents, sortKey]);
 
   const residentMap = useMemo(() => {
     const map = new Map<string, LoadedModel>();
@@ -157,7 +152,7 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
   const hiddenModelsList = useMemo(() => allModels.filter(m => m.hidden), [allModels]);
   const activeModelsList = useMemo(() => allModels.filter(m => !m.hidden || residentMap.has(m.name) || (isServerManaged && known)), [allModels, isServerManaged, known, residentMap]);
   const effectiveStatusFilter = statusFilter==='hidden' && hiddenModelsList.length===0 ? 'all' : statusFilter;
-  const effectiveTypeFilter = typeFilter==='all' || availableTypes.includes(typeFilter) ? typeFilter : 'all';
+  const effectiveTypeFilter = typeFilter==='all' || availableTypes.some(category=>category===typeFilter) ? typeFilter : 'all';
   const normalizedSearch = search.trim().toLowerCase();
 
   const filteredModels = useMemo(() => {
@@ -172,7 +167,7 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
         if (effectiveStatusFilter==='unloaded' && isLoaded) return false;
       }
       if (onlyFavorites && !isFavorite(node.id, m.id)) return false;
-      if (effectiveTypeFilter!=='all' && formatModelType(m.modelType)!==effectiveTypeFilter) return false;
+      if (effectiveTypeFilter!=='all' && m.category!==effectiveTypeFilter) return false;
       if (normalizedSearch && !m.name.toLowerCase().includes(normalizedSearch) && !m.displayName.toLowerCase().includes(normalizedSearch)) return false;
       return true;
     });
@@ -278,7 +273,7 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
       }
     : syncing
       ? { id: 'syncing', dismissible: false, tone: 'info', text: t('正在同步模型最新狀態…', 'Syncing latest model residency…') }
-      : latest?.status==='failed' && dismissedErrorId !== latest.id
+      : latest?.status==='failed' && !isErrorDismissed(latest.id)
         ? { id: latest.id, dismissible: true, tone: 'error', text: t(`操作失敗：${latest.error || '請查看任務紀錄。'}`, `Operation failed: ${latest.error ? translateApiText(latest.error) : 'see job log.'}`) }
         : null;
 
@@ -286,11 +281,7 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
     const resident=residentMap.get(model.name);
     const isLoaded = isModelLoaded(model.name);
     const operation=active?.model===model.id ? active.parameters.model_action : undefined;
-    const activeTargetKey=active?.model===model.id && operation==='load'
-      ? (active.parameters.gpu_indices?.length ? [...active.parameters.gpu_indices].sort((a,b)=>a-b).join(',') : 'auto')
-      : null;
-    const currentKey=resident ? configuredTargetKey(resident.configured_placement) : null;
-    const typeTag=formatModelType(model.modelType);
+    const typeTag=modelCategoryLabel(model.category);
     const isBusyRow=!!operation;
     const isChecked=activeChecked.includes(model.id);
     const canDrag=!compact && effectiveStatusFilter!=='hidden' && canPickGpu && !disabled && provider==='lmstudio';
@@ -298,7 +289,6 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
     const primarySourceGpu = resident?.observed_gpus?.[0]?.index
       ?? (resident?.configured_placement?.mode === 'pinned' ? resident.configured_placement.gpu_indices[0] ?? null : null);
     const starred = isFavorite(node.id, model.id);
-    const useCount = getUsageCount(node.id, model.id);
     const observedMb = resident?.observed_gpus?.reduce((s, g) => s + (g.memory_used_mb ?? 0), 0) || null;
     const recordedMb = getRecordedVramMb(node.id, model.id);
     const vramEst = estimateModelVram({
@@ -310,25 +300,12 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
       recordedVramMb: recordedMb,
       vramBytes: resident?.vram_bytes,
     });
-    const isTight = !resident && vramEst.mb != null && bestFreeVramMb != null && vramEst.mb > bestFreeVramMb;
-    const vramLabel = vramEst.source === 'observed'
-      ? t(`實測 ${vramEst.gbText}`, `Live ${vramEst.gbText}`)
-      : vramEst.source === 'recorded'
-        ? t(`實測 ${vramEst.gbText}`, `Measured ${vramEst.gbText}`)
-        : t(`預估 ${vramEst.gbText}`, `Est. ${vramEst.gbText}`);
-    const vramTooltip = vramEst.source === 'observed'
-      ? t(`目前實際觀測 VRAM 佔用 ${vramEst.gbText}`, `Currently observed VRAM ${vramEst.gbText}`)
-      : vramEst.source === 'recorded'
-        ? t(`來自上次實際載入的真實 VRAM 紀錄${isTight && bestFreeVramMb != null ? `；目前剩餘約 ${(bestFreeVramMb / 1024).toFixed(1)} GB` : ''}`, `Real VRAM recorded from previous load${isTight && bestFreeVramMb != null ? `; ~${(bestFreeVramMb / 1024).toFixed(1)} GB free` : ''}`)
-        : vramEst.source === 'file'
-          ? t(`尚未載入過，依模型檔大小預估（含 KV 快取）；實際載入後將自動記錄真實顯存${isTight && bestFreeVramMb != null ? `。目前剩餘約 ${(bestFreeVramMb / 1024).toFixed(1)} GB` : ''}`, `Estimated from file size before first load; real VRAM will be recorded once loaded${isTight && bestFreeVramMb != null ? `. ~${(bestFreeVramMb / 1024).toFixed(1)} GB free` : ''}`)
-          : t(`尚未載入過，依模型規格預估；實際載入後將自動記錄真實顯存${isTight && bestFreeVramMb != null ? `。目前剩餘約 ${(bestFreeVramMb / 1024).toFixed(1)} GB` : ''}`, `Estimated from model spec before first load; real VRAM will be recorded once loaded${isTight && bestFreeVramMb != null ? `. ~${(bestFreeVramMb / 1024).toFixed(1)} GB free` : ''}`);
 
     return <li
       key={model.id}
       draggable={canDrag}
       className={`gcc-clean-row${isLoaded ? ' is-resident' : ''}${isBusyRow ? ' is-busy' : ''}${isChecked ? ' is-checked' : ''}${canDrag ? ' is-draggable-row' : ''}${isSelfDragging ? ' is-dragging' : ''}`}
-      title={canDrag ? t(`拖曳 ${model.displayName} 至右側 GPU 卡片即可指定載入或搬移`, `Drag ${model.displayName} to a GPU card on the right to load or move`) : undefined}
+      title={canDrag ? t(`拖曳 ${model.displayName} 至展開的 GPU 卡片即可指定載入或搬移`, `Drag ${model.displayName} to an expanded GPU card to load or move`) : undefined}
       onDragStart={e => {
         if (!canDrag) return;
         startDrag(e, buildLmStudioDragPayload(node, model.name, resident, primarySourceGpu));
@@ -357,8 +334,9 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
               disabled={busy}
               onSave={alias => onRename(node, model.id, alias)}
             />
-            {typeTag && availableTypes.length > 1 && <span className="gcc-model-type-tag">{typeTag}</span>}
-            {useCount > 0 && <span className="gcc-usage-badge" title={t(`累計載入／推論 ${useCount} 次`, `Used ${useCount} times`)}>{t(`已用 ${useCount} 次`, `${useCount}×`)}</span>}
+          </div>
+          <div className="gcc-clean-row-tags">
+            {typeTag && <span className="gcc-model-type-tag">{typeTag}</span>}
           </div>
           {isServerManaged && known ? (
             <div className="gcc-clean-row-sub">
@@ -369,7 +347,6 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
             <div className="gcc-clean-row-sub">
               <span className="is-live">{t('已載入', 'Loaded')}</span>
               <span>{formatObserved(resident)}</span>
-              {provider==='ollama' && <span>{size(resident.vram_bytes)}</span>}
               {provider==='lmstudio' && canPickGpu && <span>{formatConfigured(resident.configured_placement)}</span>}
               {provider==='lmstudio' && formatLoadConfigSummary(resident.load_config).map(tag => (
                 <code className="gcc-load-cfg-pill" key={tag}>{tag}</code>
@@ -381,27 +358,18 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
         </div>
       </div>
       <div className="gcc-clean-row-actions">
-        {vramEst.mb != null && (
-          <span
-            className={`gcc-vram-est${vramEst.source === 'observed' ? ' is-observed' : isTight ? ' is-tight' : vramEst.source === 'recorded' ? ' is-recorded' : ''}`}
-            title={vramTooltip}
-          >
-            <Database size={12}/>
-            {vramLabel}
-            {isTight && <small>· {t('顯存不足', 'Low VRAM')}</small>}
-          </span>
-        )}
+        <VramFigure est={vramEst} freeMb={bestFreeVramMb} loaded={!!resident}/>
         {provider === 'lmstudio' && effectiveStatusFilter !== 'hidden' && !compact && (
           <button
             type="button"
             className="gcc-button gcc-button--quiet gcc-btn-sm"
             disabled={disabled}
-            title={t(`設定 ${model.displayName} 的 LM Studio 載入參數`, `Configure LM Studio load parameters for ${model.displayName}`)}
+            title={t(`${model.displayName}：指定 GPU、Context 長度等載入設定`, `${model.displayName}: choose GPU, context length and other load settings`)}
             aria-label={t(`設定 ${model.displayName} 載入參數`, `Configure load parameters for ${model.displayName}`)}
             onClick={e => { e.stopPropagation(); setConfigTarget(model); }}
           >
             <SlidersHorizontal size={14}/>
-            {t('參數', 'Params')}
+            {t('設定', 'Settings')}
           </button>
         )}
         {effectiveStatusFilter === 'hidden' ? (
@@ -418,54 +386,15 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
           >
             {t('伺服器常駐', 'Server-managed')}
           </span>
-        ) : canPickGpu ? <>
-          <div className="gcc-gpu-seg" role="group" aria-label={t(`${model.displayName} 目標 GPU`, `Target GPU for ${model.displayName}`)}>
-            <button
-              type="button"
-              className={`gcc-gpu-seg-btn${resident && currentKey==='auto' ? ' is-active' : ''}`}
-              aria-pressed={!!resident && currentKey==='auto'}
-              disabled={disabled || (!!resident && currentKey==='auto')}
-              title={t('自動分配全部 GPU', 'Auto-distribute across all GPUs')}
-              onClick={()=>onAction(node, model.id, 'load', null, !!resident)}
-            >
-              {activeTargetKey==='auto' && <CircleNotch size={12} className="gcc-spin"/>}
-              {t('自動', 'Auto')}
-            </button>
-            {gpus.map(g=>{
-              const key=String(g.index);
-              const isCurrent=!!resident && currentKey===key;
-              const isLoadingThis=activeTargetKey===key;
-              const freeGb=g.memory_total_mb!=null && g.memory_used_mb!=null ? Math.max(0,(g.memory_total_mb-g.memory_used_mb)/1024).toFixed(1) : null;
-              return <button
-                key={g.index}
-                type="button"
-                className={`gcc-gpu-seg-btn${isCurrent ? ' is-active' : ''}`}
-                aria-pressed={isCurrent}
-                disabled={disabled || isCurrent}
-                title={`${gpuLabel(g.index)} · ${shortGpuName(g.name)}${freeGb!==null ? t(`（空閒約 ${freeGb} GB）`, ` (~${freeGb} GB free)`) : ''}`}
-                onClick={()=>onAction(node, model.id, 'load', [g.index], !!resident)}
-              >
-                {isLoadingThis && <CircleNotch size={12} className="gcc-spin"/>}
-                {shortGpuLabel(g.index)}
-              </button>;
-            })}
-          </div>
-          {resident && <button
-            type="button"
-            className="gcc-button gcc-btn-unload-clean"
-            disabled={disabled}
-            aria-label={t(`卸載 ${model.displayName}`, `Unload ${model.displayName}`)}
-            onClick={()=>onAction(node, model.id, 'unload')}
-          >
-            {operation==='unload' ? <CircleNotch size={14} className="gcc-spin"/> : <Eject size={14}/>}
-            {operation==='unload' ? t('卸載中', 'Unloading') : t('卸載', 'Unload')}
-          </button>}
-        </> : <button
+        ) : <button
           type="button"
+          draggable={false}
           className={`gcc-button ${resident ? 'gcc-btn-unload-clean' : 'gcc-btn-load-clean'}`}
           disabled={disabled}
           aria-label={`${resident ? t('卸載', 'Unload') : t('載入', 'Load')} ${model.displayName}`}
-          onClick={()=>onAction(node, model.id, resident ? 'unload' : 'load')}
+          title={!resident && canPickGpu ? t('自動分配 GPU 載入。要指定 GPU 或調整參數，請按「設定」或把模型拖到 GPU 卡片。', 'Load with automatic GPU placement. Use Settings or drag onto a GPU card to choose a GPU.') : undefined}
+          onMouseDown={e=>e.stopPropagation()}
+          onClick={e=>{e.stopPropagation();onAction(node, model.id, resident ? 'unload' : 'load');}}
         >
           {operation ? <CircleNotch size={14} className="gcc-spin"/> : resident ? <Eject size={14}/> : <DownloadSimple size={14}/>}
           {operation ? (active?.status==='queued' ? t('等待中', 'Queued') : operation==='load' ? t('載入中', 'Loading') : t('卸載中', 'Unloading')) : resident ? t('卸載', 'Unload') : t('載入', 'Load')}
@@ -499,6 +428,7 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
             />
             {search && <button type="button" className="gcc-icon-button" aria-label={t('清除搜尋', 'Clear search')} onClick={()=>setSearch('')}><X size={14}/></button>}
           </div>
+          <ModelSortSelect value={sortKey} onChange={setSortKey}/>
           <button
             type="button"
             aria-pressed={onlyFavorites}
@@ -570,6 +500,11 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
     )}
 
     {node.mode==='demo' ? <p className="gcc-comfy-empty-pad">{t('模擬主機不提供真實模型控制。', 'Simulated hosts do not support real model controls.')}</p> : <>
+      {!compact && allModels.length > 0 && <div className="gcc-model-categories" role="group" aria-label={t('依模型用途分類', 'Filter by model category')}>
+        <span className="gcc-model-category-label" title={t('依原始模型名稱與已知類型分類', 'Categories use original model names and known types')}>{t('模型分類','Categories')}</span>
+        <button type="button" className={`gcc-filter-pill${effectiveTypeFilter==='all' ? ' is-active' : ''}`} aria-pressed={effectiveTypeFilter==='all'} onClick={()=>{setTypeFilter('all');setCheckedIds([]);}}>{t('全部','All')}<span>{allModels.length}</span></button>
+        {availableTypes.map(category=><button key={category} type="button" className={`gcc-filter-pill${effectiveTypeFilter===category ? ' is-active' : ''}`} aria-pressed={effectiveTypeFilter===category} onClick={()=>{setTypeFilter(category);setCheckedIds([]);}}>{modelCategoryLabel(category)}<span>{allModels.filter(model=>model.category===category).length}</span></button>)}
+      </div>}
       {!compact && (showFilters || batchMode) && allModels.length > 0 && (
         <div className="gcc-model-filter-drawer" role="group" aria-label={t('篩選與批次管理', 'Filter and batch tools')}>
           {([
@@ -589,13 +524,6 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
             className={`gcc-filter-pill${effectiveStatusFilter==='hidden' ? ' is-active' : ''}`}
             onClick={()=>{ setStatusFilter(effectiveStatusFilter==='hidden' ? 'all' : 'hidden'); setCheckedIds([]); }}
           ><EyeSlash size={13}/>{t('已隱藏', 'Hidden')}<span>{hiddenCount}</span></button>}
-          {availableTypes.length > 1 && availableTypes.map(typeItem => <button
-            key={typeItem}
-            type="button"
-            aria-pressed={effectiveTypeFilter===typeItem}
-            className={`gcc-filter-pill${effectiveTypeFilter===typeItem ? ' is-active' : ''}`}
-            onClick={()=>setTypeFilter(effectiveTypeFilter===typeItem ? 'all' : typeItem)}
-          >{typeItem}</button>)}
           <button
             type="button"
             aria-pressed={batchMode}
@@ -629,11 +557,13 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
             <span><LockSimple size={15}/>{t('此主機已啟用密碼保護，操作模型前須先解鎖。', 'Password protection active. Unlock before managing models.')}</span>
             {onUnlockHost && <button type="button" className="gcc-button gcc-btn-sm gcc-auth-btn is-locked" disabled={busy} onClick={()=>onUnlockHost(node)}>{t('解鎖', 'Unlock')}</button>}
           </div>}
-          {statusBanner && <div role="status" className={`gcc-model-op-banner gcc-model-op-banner--${statusBanner.tone}`}>
-            {statusBanner.tone==='info' ? <CircleNotch size={15} className="gcc-spin"/> : <WarningCircle size={15}/>}
-            <span>{statusBanner.text}</span>
-            {statusBanner.dismissible && <button type="button" className="gcc-icon-button gcc-banner-close" aria-label={t('關閉訊息', 'Dismiss message')} onClick={()=>setDismissedErrorId(statusBanner.id)}><X size={14}/></button>}
-          </div>}
+          {statusBanner && (statusBanner.tone === 'error' && latest?.status === 'failed'
+            ? <OpErrorBanner error={latest.error} job={latest} onDismiss={() => dismissError(statusBanner.id)} />
+            : <div role="status" className={`gcc-model-op-banner gcc-model-op-banner--${statusBanner.tone}`}>
+              {statusBanner.tone==='info' ? <CircleNotch size={15} className="gcc-spin"/> : <WarningCircle size={15}/>}
+              <span>{statusBanner.text}</span>
+              {statusBanner.dismissible && <button type="button" className="gcc-icon-button gcc-banner-close" aria-label={t('關閉訊息', 'Dismiss message')} onClick={()=>dismissError(statusBanner.id)}><X size={14}/></button>}
+            </div>)}
         </div>
       ) : null}
 
