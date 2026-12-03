@@ -215,6 +215,8 @@ def _summarize_dispatch_reason(cand: CandidateEval, policy: SchedulerPolicy, ser
     params = cand.job.parameters or {}
     if params.get('model_action'):
         return f"模型控制任務優先派送至指定主機 {cand.node_state.node.name}。"
+    if cand.assigned_gpu_index is not None:
+        tags.append(f'GPU {cand.assigned_gpu_index}')
     sla = get_job_sla_class(params)
     if sla != 'standard':
         tags.append(f'SLA={sla}')
@@ -407,7 +409,7 @@ def select_job_for_claim(
         node_states[claiming_node.id] = claiming_state
         _normalize_cluster_compute_scores(node_states)
 
-    if not claiming_state.ready_slot or not queued_jobs:
+    if not (claiming_state.ready_slot or claiming_state.ready_gpu_slot) or not queued_jobs:
         return None
 
     # Completion is not proof that RAM/VRAM was reclaimed. Require a subsequent
@@ -425,7 +427,7 @@ def select_job_for_claim(
 
     other_ready_states = [
         st for nid, st in node_states.items()
-        if nid != claiming_node.id and st.ready_slot
+        if nid != claiming_node.id and (st.ready_slot or st.ready_gpu_slot)
     ]
 
     runnable_candidates: list[CandidateEval] = []
@@ -641,6 +643,8 @@ def select_job_for_claim(
             'gpu_util_pct': claiming_state.avg_util_pct,
             'vram_used_pct': claiming_state.vram_used_pct,
             'max_temp_c': claiming_state.max_temp_c,
+            'assigned_gpu_index': cand.assigned_gpu_index,
+            'assigned_gpu_uuid': cand.assigned_gpu_uuid,
         }
         _record_decision(
             db,

@@ -419,6 +419,10 @@ def build_scheduler_state(db, *, decision_limit: int = 30, now_ts: datetime | No
             'online': st.online,
             'maintenance': st.maintenance,
             'ready_slot': st.ready_slot,
+            'ready_gpu_slot': st.ready_gpu_slot,
+            'gpu_slots_total': len(st.gpu_slots),
+            'occupied_gpu_indices': sorted(st.occupied_gpu_indices),
+            'free_gpu_indices': list(st.free_gpu_indices),
             'default_runtime': st.node.default_runtime,
             'gpu_count': st.gpu_count,
             'primary_gpu_name': st.primary_gpu_name,
@@ -456,7 +460,14 @@ def build_scheduler_state(db, *, decision_limit: int = 30, now_ts: datetime | No
             'resource_recovery_supported': 'resource.recovery' in (st.node.capabilities or []),
             'health_notes': st.health_notes,
             'active_holders': [
-                {'id': h.id, 'name': h.name, 'source': h.source, 'model': h.model, 'status': h.status}
+                {
+                    'id': h.id,
+                    'name': h.name,
+                    'source': h.source,
+                    'model': h.model,
+                    'status': h.status,
+                    'assigned_gpu_index': h.assigned_gpu_index,
+                }
                 for h in st.holders
             ],
         })

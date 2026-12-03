@@ -994,3 +994,70 @@ def test_comfyui_inference_job_and_load_options_via_central_api(client):
     assert load_res.status_code == 201, load_res.text
     assert load_res.json()['parameters']['weight_dtype'] == 'fp8_e4m3fn_fast'
     assert 'fp8_e4m3fn_fast' in load_res.json()['name']
+
+
+def test_cancel_unknown_job_immediately_releases_slot(client):
+    register(client)
+    new_job(client)
+    job = claim(client)
+    with app_db.Session.begin() as db:
+        db.get(Job, job['id']).lease_until = now() - timedelta(seconds=60)
+    main.reconcile()
+    assert client.get(f"/api/jobs/{job['id']}").json()['status'] == 'unknown'
+    next_job = new_job(client)
+    assert claim(client) is None
+
+    cancelled = client.post(f"/api/jobs/{job['id']}/cancel")
+    assert cancelled.status_code == 200
+    assert cancelled.json()['status'] == 'cancelled'
+    assert cancelled.json()['finished_at'] is not None
+
+    # A subsequent reconcile must not flip it back to unknown, and the slot is free.
+    main.reconcile()
+    assert client.get(f"/api/jobs/{job['id']}").json()['status'] == 'cancelled'
+    claimed = claim(client)
+    assert claimed is not None and claimed['id'] == next_job['id']
+
+
+def test_reconcile_auto_resolves_stale_unknown_job_and_frees_slot(client):
+    register(client)
+    new_job(client)
+    job = claim(client)
+    with app_db.Session.begin() as db:
+        db.get(Job, job['id']).lease_until = now() - timedelta(seconds=60)
+    main.reconcile()
+    assert client.get(f"/api/jobs/{job['id']}").json()['status'] == 'unknown'
+
+    # Once lease has been expired past GCC_UNKNOWN_STALE_SECONDS (default 300s) and node is online,
+    # reconcile automatically closes the dead unknown job so the node is not permanently deadlocked.
+    with app_db.Session.begin() as db:
+        db.get(Job, job['id']).lease_until = now() - timedelta(seconds=400)
+    register(client)  # keep node online
+    main.reconcile()
+    resolved = client.get(f"/api/jobs/{job['id']}").json()
+    assert resolved['status'] == 'failed'
+    assert resolved['finished_at'] is not None
+    next_job = new_job(client)
+    claimed = claim(client)
+    assert claimed is not None and claimed['id'] == next_job['id']
+
+
+def test_list_jobs_orders_running_before_queued_and_history(client):
+    register(client)
+    running_job = new_job(client, name='Running older')
+    claimed = claim(client)
+    assert claimed is not None and claimed['id'] == running_job['id']
+
+    queued_low = new_job(client, name='Queued low', priority=0)
+    queued_high = new_job(client, name='Queued high', priority=5)
+    cancelled_newest = new_job(client, name='Cancelled newest')
+    assert client.post(f"/api/jobs/{cancelled_newest['id']}/cancel").status_code == 200
+
+    rows = client.get('/api/jobs').json()
+    ids = [r['id'] for r in rows]
+    assert ids[:4] == [
+        running_job['id'],
+        queued_high['id'],
+        queued_low['id'],
+        cancelled_newest['id'],
+    ]

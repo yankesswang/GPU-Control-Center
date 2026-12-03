@@ -13,6 +13,23 @@ from .throughput import ThroughputStats, _evaluate_circuit_state, _ttft_latency_
 
 
 @dataclass
+class GpuSlotInfo:
+    index: int
+    uuid: str | None
+    util_pct: float | None
+    temp_c: float | None
+    total_vram_mb: float | None
+    used_vram_mb: float | None
+    free_vram_mb: float | None
+    vram_pct: float | None
+    display_active: bool
+    occupied_by_job_id: str | None
+    thermal_hard_blocked: bool
+    vram_pressure_high: bool
+    display_busy: bool
+
+
+@dataclass
 class NodeState:
     node: Node
     online: bool
@@ -64,6 +81,11 @@ class NodeState:
     vram_handoff_enabled: bool = False
     ollama_has_loaded_models: bool = False
     comfyui_has_vram_cache: bool = False
+    has_exclusive_holder: bool = False
+    occupied_gpu_indices: set[int] = field(default_factory=set)
+    gpu_slots: list[GpuSlotInfo] = field(default_factory=list)
+    free_gpu_indices: list[int] = field(default_factory=list)
+    ready_gpu_slot: bool = False
 
 
 @dataclass
@@ -96,6 +118,8 @@ class CandidateEval:
     observed_model_ttft_ms: float | None = None
     compute_score: float = 0.5
     circuit_state: str = 'closed'
+    assigned_gpu_index: int | None = None
+    assigned_gpu_uuid: str | None = None
 
     @property
     def runnable(self) -> bool:
@@ -155,30 +179,67 @@ def evaluate_node_state(
     gpu_free_vrams: list[float] = []
     gpu_total_vrams: list[float] = []
     display_gpu_busy = False
+    has_exclusive_holder = any(getattr(h, 'assigned_gpu_index', None) is None for h in holders)
+    occupied_gpu_map: dict[int, str] = {}
+    for h in holders:
+        g_idx = getattr(h, 'assigned_gpu_index', None)
+        if isinstance(g_idx, int) and not isinstance(g_idx, bool):
+            occupied_gpu_map[g_idx] = h.id
+    gpu_slots: list[GpuSlotInfo] = []
 
-    for g in gpus:
+    for pos, g in enumerate(gpus):
         if not isinstance(g, dict):
             continue
+        raw_idx = g.get('index')
+        gpu_idx = raw_idx if isinstance(raw_idx, int) and not isinstance(raw_idx, bool) else pos
+        raw_uuid = g.get('uuid')
+        gpu_uuid = raw_uuid.strip() if isinstance(raw_uuid, str) and raw_uuid.strip() else None
         u = _finite(g.get('utilization'))
-        if u is not None:
-            utils.append(max(0.0, min(100.0, u)))
+        gpu_util = max(0.0, min(100.0, u)) if u is not None else None
+        if gpu_util is not None:
+            utils.append(gpu_util)
         tc = _finite(g.get('temperature_c'))
         if tc is not None:
             temps.append(tc)
         mt = _finite(g.get('memory_total_mb'))
         mu = _finite(g.get('memory_used_mb'))
+        gpu_vram_pct: float | None = None
+        gpu_free_mb: float | None = None
+        gpu_used_mb: float | None = None
         if mt is not None and mt > 0 and mu is not None and mu >= 0:
             clamped_mu = min(mu, mt)
             total_vram += mt
             used_vram += clamped_mu
             has_vram = True
-            gpu_vram_pcts.append(clamped_mu / mt * 100.0)
-            gpu_free_vrams.append(max(0.0, mt - clamped_mu))
+            gpu_used_mb = clamped_mu
+            gpu_vram_pct = clamped_mu / mt * 100.0
+            gpu_free_mb = max(0.0, mt - clamped_mu)
+            gpu_vram_pcts.append(gpu_vram_pct)
+            gpu_free_vrams.append(gpu_free_mb)
             gpu_total_vrams.append(mt)
-        if g.get('display_active') is True:
-            display_gpu_busy = display_gpu_busy or (u is not None and u >= 90.0) or (
-                mt is not None and mt > 0 and mu is not None and mu / mt * 100.0 >= policy.vram_guard_pct
+        disp_active = g.get('display_active') is True
+        gpu_vram_high = gpu_vram_pct is not None and gpu_vram_pct >= policy.vram_guard_pct
+        gpu_disp_busy = disp_active and ((gpu_util is not None and gpu_util >= 90.0) or gpu_vram_high)
+        if gpu_disp_busy:
+            display_gpu_busy = True
+        gpu_thermal_blocked = tc is not None and tc >= policy.thermal_hard_c
+        gpu_slots.append(
+            GpuSlotInfo(
+                index=gpu_idx,
+                uuid=gpu_uuid,
+                util_pct=gpu_util,
+                temp_c=tc,
+                total_vram_mb=mt if (mt is not None and mt > 0) else None,
+                used_vram_mb=gpu_used_mb,
+                free_vram_mb=gpu_free_mb,
+                vram_pct=gpu_vram_pct,
+                display_active=disp_active,
+                occupied_by_job_id=occupied_gpu_map.get(gpu_idx),
+                thermal_hard_blocked=gpu_thermal_blocked,
+                vram_pressure_high=gpu_vram_high,
+                display_busy=gpu_disp_busy,
             )
+        )
         pw = _finite(g.get('power_w'))
         if pw is not None and pw >= 0:
             power_sum += pw
@@ -272,6 +333,8 @@ def evaluate_node_state(
     if ram_pct is None and ram_available is None:
         health_notes.append('ram_telemetry_unavailable')
     ready_slot = online and (not node.maintenance) and (len(holders) == 0)
+    free_gpu_indices = [g.index for g in gpu_slots if g.occupied_by_job_id is None] if not has_exclusive_holder else []
+    ready_gpu_slot = online and (not node.maintenance) and (not is_remote) and (not has_exclusive_holder) and bool(free_gpu_indices)
 
     # Hardware compute rating + empirical throughput/TTFT + circuit breaker snapshot
     hw_rating, primary_gpu_name, unified_memory = estimate_hardware_compute_rating(gpus)
@@ -307,9 +370,12 @@ def evaluate_node_state(
                 health_notes.append(f'recent_failures:{consecutive_failures}')
 
     # True idle score in [0.0, 1.0]: accounts for active slot, peak/avg GPU util, external GPU VRAM, CPU/RAM & ComfyUI queue.
-    if holders:
+    if holders and (has_exclusive_holder or not free_gpu_indices):
         idle_score = 0.0
         idle_state = 'occupied'
+    elif holders and free_gpu_indices and gpu_slots:
+        idle_score = round(max(0.0, min(0.65, 0.55 * (len(free_gpu_indices) / len(gpu_slots)))), 4)
+        idle_state = 'light'
     else:
         if gpus and (max_util is not None or avg_util is not None):
             eff_util = (
@@ -412,6 +478,11 @@ def evaluate_node_state(
         vram_handoff_enabled=vram_handoff_enabled,
         ollama_has_loaded_models=ollama_has_loaded,
         comfyui_has_vram_cache=comfy_has_vram_cache,
+        has_exclusive_holder=has_exclusive_holder,
+        occupied_gpu_indices=set(occupied_gpu_map.keys()),
+        gpu_slots=gpu_slots,
+        free_gpu_indices=free_gpu_indices,
+        ready_gpu_slot=ready_gpu_slot,
     )
 
 

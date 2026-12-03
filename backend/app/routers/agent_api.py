@@ -130,19 +130,28 @@ def claim(node_id: str):
             return {'job': None}
         if node.connection_host:
             node.metrics = ssh_mod.ssh_telemetry.overlay(node_id, node.metrics)
-        if db.scalar(select(Job.id).where(Job.node_id == node_id, Job.status.in_(ACTIVE)).limit(1)):
-            return {'job': None}
+        active_holders = db.scalars(
+            select(Job).where(Job.node_id == node_id, Job.status.in_(ACTIVE))
+        ).all()
+        if active_holders:
+            if any(h.assigned_gpu_index is None for h in active_holders):
+                return {'job': None}
+            node_gpus = (node.metrics or {}).get('gpus') if isinstance(node.metrics, dict) else []
+            if node.connection_host or not isinstance(node_gpus, list) or len(active_holders) >= len(node_gpus):
+                return {'job': None}
         picked = select_job_for_claim(db, node)
         if not picked:
             return {'job': None}
         job, dispatch_reason, decision_meta = picked
         job.status = 'running'
         job.node_id = node_id
+        job.assigned_gpu_index = decision_meta.get('assigned_gpu_index')
         job.attempt_id = str(uuid4())
         job.started_at = now()
         job.lease_until = now() + timedelta(seconds=30)
         record(db, job, dispatch_reason)
         data = public_job_dict(job)
+        data['assigned_gpu_uuid'] = decision_meta.get('assigned_gpu_uuid')
         data['scheduler_decision'] = decision_meta
         if not job.parameters.get('model_action'):
             last_control = db.scalar(select(Job).where(Job.node_id == node_id, Job.model == job.model, Job.status == 'completed', Job.parameters['model_action'].as_string().in_(('load', 'unload'))).order_by(Job.finished_at.desc(), Job.id).limit(1))

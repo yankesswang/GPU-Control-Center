@@ -19,7 +19,11 @@ export function GpuDevice({node,gpu,index,simulated,offline,residents,jobs,busy,
   const highMemory=ratio!==null && ratio>90;
   const otherProcesses = simulated ? [] : (gpu.other_processes || []);
 
-  const activeJob = jobs.find(j => (j.node_id === node.id || j.parameters.target_node_id === node.id) && (['running', 'cancelling', 'unknown'].includes(j.status) || (j.status === 'queued' && !!j.parameters.model_action)));
+  const activeJob = jobs.find(
+    j => (j.node_id === node.id || j.parameters.target_node_id === node.id)
+      && (['running', 'cancelling', 'unknown'].includes(j.status) || (j.status === 'queued' && !!j.parameters.model_action))
+      && (j.assigned_gpu_index == null || j.assigned_gpu_index === gpuIndex),
+  );
   const isProviderControlDisabled = (provider: LlmRuntime | 'comfyui') => providerControlState(node, jobs, busy, provider).disabled;
   const { loadableModels, pickerOptions } = useGpuLoadOptions({ node, gpuIndex, jobs, busy, simulated });
 

@@ -22,7 +22,7 @@ from ..host_auth import (
     record_auth_failure,
     verify_password,
 )
-from ..job_records import encode, public_job_dict
+from ..job_records import encode, job_queue_order, public_job_dict
 from ..mcp_auth import (
     API_ENDPOINT_CATALOG,
 )
@@ -567,7 +567,7 @@ def api_v1_list_jobs(
             stmt = stmt.where(Job.status == status)
         if effective_source:
             stmt = stmt.where(Job.source == effective_source)
-        stmt = stmt.order_by(Job.created_at.desc()).limit(max(1, min(limit, 500)))
+        stmt = stmt.order_by(*job_queue_order()).limit(max(1, min(limit, 500)))
         return [public_job_dict(j) for j in db.scalars(stmt)]
 
 

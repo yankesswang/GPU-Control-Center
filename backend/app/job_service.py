@@ -42,7 +42,14 @@ def cancel_job(job_id: str):
             job.finished_at = now()
             record(db, job, '已取消排隊任務。')
             became_cancelled = True
-        elif job.status in ('running', 'unknown'):
+        elif job.status == 'unknown':
+            job.cancel_requested = True
+            job.status = 'cancelled'
+            job.finished_at = now()
+            job.error = '已手動取消未確認任務並釋放節點插槽。'
+            record(db, job, job.error)
+            became_cancelled = True
+        elif job.status == 'running':
             if job.parameters.get('model_action'):
                 raise ApiError(409, 'model_action_in_flight', 'The model operation was already sent; wait for the runtime to confirm it.')
             job.cancel_requested = True

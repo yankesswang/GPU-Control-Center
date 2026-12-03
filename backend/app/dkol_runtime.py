@@ -70,6 +70,17 @@ def stop_execution(proc, unit):
         raise ExecutionUncertain('停止 Digital KOL 生圖時失去確認；保留 GCC 工作名額。') from exc
 
 
+def gpu_device_env(job: dict) -> dict[str, str]:
+    """Return CUDA device pinning env vars for a GPU-assigned job, preferring GPU UUID over index."""
+    raw_uuid = job.get('assigned_gpu_uuid')
+    if isinstance(raw_uuid, str) and raw_uuid.strip():
+        return {'CUDA_DEVICE_ORDER': 'PCI_BUS_ID', 'CUDA_VISIBLE_DEVICES': raw_uuid.strip()}
+    raw_idx = job.get('assigned_gpu_index')
+    if isinstance(raw_idx, int) and not isinstance(raw_idx, bool) and raw_idx >= 0:
+        return {'CUDA_DEVICE_ORDER': 'PCI_BUS_ID', 'CUDA_VISIBLE_DEVICES': str(raw_idx)}
+    return {}
+
+
 def execute(job, report, upload_artifact, *, stop=None):
     root, python = installation()
     info = inventory()
@@ -79,8 +90,10 @@ def execute(job, report, upload_artifact, *, stop=None):
     job_id = str(uuid.UUID(job['id']))
     unit = f'dkol-gcc-{job_id}'
     params = job['parameters']
-    ack = report(status='running', runtime_state={'phase': 'starting', 'message': '準備 Digital KOL runner'},
-                 message='GCC 已認領生圖，準備啟動 Digital KOL runner。')
+    assigned_gpu = job.get('assigned_gpu_index')
+    gpu_tag = f'（GPU {assigned_gpu}）' if isinstance(assigned_gpu, int) and not isinstance(assigned_gpu, bool) else ''
+    ack = report(status='running', runtime_state={'phase': 'starting', 'message': f'準備 Digital KOL runner{gpu_tag}', 'gpu_index': assigned_gpu},
+                 message=f'GCC 已認領生圖{gpu_tag}，準備啟動 Digital KOL runner。')
     if ack.get('status') == 'cancelling' or (stop and stop.is_set()):
         report(status='cancelled', message='尚未啟動 runner，已取消。')
         return
@@ -90,6 +103,7 @@ def execute(job, report, upload_artifact, *, stop=None):
         payload.chmod(0o600)
         env = {k: v for k, v in os.environ.items() if k not in ('AGENT_TOKEN', 'DB_PASSWORD', 'MCP_API_KEY', 'EXTERNAL_API_KEY')}
         env['DKOL_GCC_JOB_ID'] = job_id
+        env.update(gpu_device_env(job))
         proc = subprocess.Popen([str(python), '-m', 'dkol.gcc_runner', 'run', str(payload)], cwd=root, env=env,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
         events = queue.Queue()
@@ -99,7 +113,7 @@ def execute(job, report, upload_artifact, *, stop=None):
         reader = threading.Thread(target=read_output, daemon=True)
         reader.start()
         result, error, cancelled = None, '', False
-        state, progress = {'phase': 'loading', 'message': '載入模型'}, 0.0
+        state, progress = {'phase': 'loading', 'message': f'載入模型{gpu_tag}', 'gpu_index': assigned_gpu}, 0.0
         started, last_report = time.monotonic(), 0.0
         try:
             while proc.poll() is None or reader.is_alive() or not events.empty():
@@ -109,7 +123,7 @@ def execute(job, report, upload_artifact, *, stop=None):
                     event = {}
                 if event.get('type') == 'progress':
                     progress = max(progress, min(99, float(event['progress']) * 100))
-                    state = {'phase': 'generating', 'message': event['message']}
+                    state = {'phase': 'generating', 'message': event['message'], 'gpu_index': assigned_gpu}
                 elif event.get('type') == 'result':
                     result = event['result']
                 elif event.get('type') == 'error':

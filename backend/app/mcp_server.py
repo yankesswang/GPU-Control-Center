@@ -222,7 +222,7 @@ def _extract_job_text(job: dict[str, Any]) -> str:
     return ''
 
 
-def _compact_node(node: dict[str, Any], active_jobs_by_node: dict[str, dict[str, Any]]) -> dict[str, Any]:
+def _compact_node(node: dict[str, Any], active_jobs_by_node: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
     metrics = node.get('metrics') or {}
     gpus_out = []
     for g in metrics.get('gpus') or []:
@@ -266,7 +266,7 @@ def _compact_node(node: dict[str, Any], active_jobs_by_node: dict[str, dict[str,
             'gpu_placement_supported': comfy.get('gpu_placement_supported'),
             'loaded_models': [m.get('name') for m in (comfy.get('loaded_models') or comfy.get('active_models') or [])],
         }
-    holder = active_jobs_by_node.get(node['id'])
+    holders = active_jobs_by_node.get(node['id']) or []
     return {
         'id': node['id'],
         'name': node['name'],
@@ -283,7 +283,8 @@ def _compact_node(node: dict[str, Any], active_jobs_by_node: dict[str, dict[str,
         'ram_total_gb': metrics.get('ram_total_gb'),
         'gpus': gpus_out,
         'runtimes': runtimes,
-        'active_job': holder,
+        'active_job': holders[0] if holders else None,
+        'active_jobs': holders,
     }
 
 
@@ -410,16 +411,17 @@ async def list_nodes(
     if not compact:
         return {'count': len(nodes), 'nodes': nodes}
     jobs = await request('/jobs', params={'limit': 50})
-    active_by_node: dict[str, dict[str, Any]] = {}
+    active_by_node: dict[str, list[dict[str, Any]]] = {}
     for j in jobs:
         if j.get('status') in ('running', 'cancelling', 'unknown') and j.get('node_id'):
-            active_by_node[j['node_id']] = {
+            active_by_node.setdefault(j['node_id'], []).append({
                 'id': j['id'],
                 'name': j['name'],
                 'source': j['source'],
                 'model': j['model'],
                 'status': j['status'],
-            }
+                'assigned_gpu_index': j.get('assigned_gpu_index'),
+            })
     items = [_compact_node(n, active_by_node) for n in nodes]
     return {'count': len(items), 'nodes': items}
 
@@ -1286,7 +1288,15 @@ def main():
         mcp.run(transport='stdio')
     else:
         app = build_http_app(args.transport)
-        uvicorn.run(app, host=args.host, port=args.port, log_level=os.getenv('MCP_LOG_LEVEL', 'info').lower())
+        # Long-lived MCP client streams never close on their own; without a
+        # graceful-shutdown timeout uvicorn waits on them forever.
+        uvicorn.run(
+            app,
+            host=args.host,
+            port=args.port,
+            log_level=os.getenv('MCP_LOG_LEVEL', 'info').lower(),
+            timeout_graceful_shutdown=5,
+        )
 
 
 if __name__ == '__main__':

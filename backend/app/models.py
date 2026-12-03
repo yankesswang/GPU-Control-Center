@@ -45,6 +45,7 @@ class Job(Base):
             postgresql_where=text('idempotency_key IS NOT NULL'),
             sqlite_where=text('idempotency_key IS NOT NULL'),
         ),
+        Index('ix_jobs_node_status_gpu', 'node_id', 'status', 'assigned_gpu_index'),
     )
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
     name: Mapped[str] = mapped_column(String(120))
@@ -59,6 +60,7 @@ class Job(Base):
     cancel_requested: Mapped[bool] = mapped_column(Boolean, default=False)
     progress: Mapped[float] = mapped_column(Float, default=0)
     node_id: Mapped[str | None] = mapped_column(ForeignKey('nodes.id'), nullable=True)
+    assigned_gpu_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
     attempt_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     result: Mapped[dict | None] = mapped_column(JSON, nullable=True)

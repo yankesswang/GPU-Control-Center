@@ -4,6 +4,8 @@ Routes live in app/routers/* (console and agent APIs) and app/external_api.py (/
 """
 import asyncio
 from contextlib import asynccontextmanager, suppress
+from datetime import timedelta
+import os
 
 from fastapi import FastAPI
 from sqlalchemy import select
@@ -24,12 +26,45 @@ from .retention import run_retention
 from .routers import agent_api, energy, hardware, jobs, mcp_tokens, nodes, scheduling, system
 
 
+def _unknown_stale_seconds() -> int:
+    try:
+        return max(60, int(os.getenv('GCC_UNKNOWN_STALE_SECONDS', '300')))
+    except ValueError:
+        return 300
+
+
 def reconcile():
+    ts = now()
+    stale_s = _unknown_stale_seconds()
     with database.Session.begin() as db:
-        jobs = db.scalars(select(Job).where(Job.status.in_(('running', 'cancelling')), Job.lease_until < now()).with_for_update(skip_locked=True)).all()
-        for job in jobs:
+        expired = db.scalars(
+            select(Job)
+            .where(Job.status.in_(('running', 'cancelling')), Job.lease_until < ts)
+            .with_for_update(skip_locked=True)
+        ).all()
+        for job in expired:
             job.status = 'unknown'
             job.error = '執行租約逾時，等待 Agent 確認；不會自動重新派送。'
+            record(db, job, job.error)
+
+        # Auto-resolve long-stale unknown jobs so a dead attempt never deadlocks a node forever.
+        stale_cutoff = ts - timedelta(seconds=stale_s)
+        hard_cutoff = ts - timedelta(seconds=stale_s * 2)
+        stale_unknowns = db.scalars(
+            select(Job)
+            .where(Job.status == 'unknown', Job.lease_until.is_not(None), Job.lease_until < stale_cutoff)
+            .with_for_update(skip_locked=True)
+        ).all()
+        for job in stale_unknowns:
+            node = db.get(Node, job.node_id) if job.node_id else None
+            node_online = bool(node and node.last_seen and node.last_seen >= ts - timedelta(seconds=20))
+            if not node_online and job.lease_until >= hard_cutoff:
+                continue
+            job.status = 'cancelled' if job.cancel_requested else 'failed'
+            job.finished_at = ts
+            job.error = (
+                f'未確認任務已逾時超過 {stale_s} 秒且 Agent 未回報，系統自動結案並釋放節點插槽。'
+            )
             record(db, job, job.error)
 
 

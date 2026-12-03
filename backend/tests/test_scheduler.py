@@ -52,6 +52,7 @@ def register_gpu_host(
     external_vram_mb: float = 0.0,
     gpus_override: list[dict] | None = None,
     comfyui_running: int = 0,
+    extra_metrics: dict | None = None,
 ):
     model_ids = models or ['ollama:qwen2.5:7b']
     warm = set(warm_models or [])
@@ -104,6 +105,8 @@ def register_gpu_host(
             'pending': [],
         },
     }
+    if extra_metrics:
+        metrics.update(extra_metrics)
     res = client.put(
         f'/api/agent/nodes/{node_id}',
         headers=AUTH,
@@ -1187,3 +1190,131 @@ def test_fair_share_ignores_failed_jobs_and_peak_tariff_respects_urgent_deadline
     leased = claim_job(client, 'eco-tariff-box')
     assert leased is not None and leased['id'] == batch_urgent['id']
     assert leased['id'] != batch_defer['id']
+
+
+def test_dual_gpu_pinned_dkol_minimax_concurrent_slots_and_hybrid_exclusivity(client):
+    from app import dkol_runtime
+
+    dual_gpus = [
+        {'index': 0, 'uuid': 'GPU-0000', 'name': 'NVIDIA GeForce RTX 4090', 'utilization': 2.0,
+         'memory_used_mb': 500.0, 'memory_total_mb': 24564.0, 'temperature_c': 42.0, 'power_w': 20.0},
+        {'index': 1, 'uuid': 'GPU-1111', 'name': 'NVIDIA GeForce RTX 4090', 'utilization': 0.0,
+         'memory_used_mb': 100.0, 'memory_total_mb': 24564.0, 'temperature_c': 38.0, 'power_w': 18.0},
+    ]
+    register_gpu_host(
+        client,
+        'dual-4090',
+        models=['dkol:minimax', 'dkol:qwen', 'ollama:qwen2.5:7b'],
+        gpus_override=dual_gpus,
+        extra_metrics={'ram_available_gb': 32.0, 'ram_percent': 48.0},
+    )
+
+    def submit_dkol(name: str, model: str = 'dkol:minimax') -> dict:
+        r = client.post('/api/v1/dkol/images/generate', headers={'Idempotency-Key': f'dkol-{name}'}, json={
+            'name': name,
+            'source': 'digital_KOL',
+            'model': model,
+            'params': {'prompt': name, 'image_model': model.split(':')[1]},
+        })
+        assert r.status_code == 202, r.text
+        return r.json()['job']
+
+    j1 = submit_dkol('img-1')
+    j2 = submit_dkol('img-2')
+    j3 = submit_dkol('img-3')
+    llm_job = submit_llm(client, name='llm-exclusive', model='ollama:qwen2.5:7b', priority=10)
+
+    # First claim picks a high-priority exclusive job when completely idle, so hold llm_job later;
+    # here llm_job has priority 10, so let's verify exclusive job blocks GPU-pinned jobs first.
+    claimed_llm = claim_job(client, 'dual-4090')
+    assert claimed_llm is not None and claimed_llm['id'] == llm_job['id']
+    assert claimed_llm['assigned_gpu_index'] is None
+    assert claim_job(client, 'dual-4090') is None  # Exclusive holder blocks both GPUs.
+    complete_job(client, claimed_llm, duration_s=1.0)
+
+    # Now claim 2 concurrent dkol:minimax jobs across GPU 1 and GPU 0.
+    c1 = claim_job(client, 'dual-4090')
+    c2 = claim_job(client, 'dual-4090')
+    assert c1 is not None and c2 is not None
+    assert {c1['id'], c2['id']} == {j1['id'], j2['id']}
+    assert {c1['assigned_gpu_index'], c2['assigned_gpu_index']} == {0, 1}
+    assert {c1['assigned_gpu_uuid'], c2['assigned_gpu_uuid']} == {'GPU-0000', 'GPU-1111'}
+    assert dkol_runtime.gpu_device_env(c1)['CUDA_VISIBLE_DEVICES'] == c1['assigned_gpu_uuid']
+    assert dkol_runtime.gpu_device_env(c2)['CUDA_VISIBLE_DEVICES'] == c2['assigned_gpu_uuid']
+
+    # Both GPUs occupied -> 3rd claim returns None.
+    assert claim_job(client, 'dual-4090') is None
+
+    # Scheduler state exposes both active holders with their assigned GPU indices.
+    st = client.get('/api/scheduler/state').json()
+    node_st = next(n for n in st['nodes'] if n['node_id'] == 'dual-4090')
+    assert sorted(node_st['occupied_gpu_indices']) == [0, 1]
+    assert node_st['free_gpu_indices'] == []
+    assert len(node_st['active_holders']) == 2
+
+    # Submit a high-priority host-exclusive job while GPU 0 & 1 are busy, then free ONE GPU.
+    llm_wait = submit_llm(client, name='llm-after', model='ollama:qwen2.5:7b', priority=10)
+    qwen_wait = submit_dkol('qwen-exclusive', model='dkol:qwen')
+    complete_job(client, c1, duration_s=1.0)
+
+    # With 1 GPU still running dkol:minimax, host-exclusive llm/qwen MUST wait, while j3 takes the freed GPU.
+    c3 = claim_job(client, 'dual-4090')
+    assert c3 is not None and c3['id'] == j3['id']
+    assert c3['assigned_gpu_index'] == c1['assigned_gpu_index']
+
+    # Complete remaining pinned jobs -> now exclusive jobs can claim.
+    complete_job(client, c2, duration_s=1.0)
+    complete_job(client, c3, duration_s=1.0)
+    c4 = claim_job(client, 'dual-4090')
+    assert c4 is not None and c4['id'] == llm_wait['id']
+    assert c4['assigned_gpu_index'] is None
+    complete_job(client, c4, duration_s=1.0)
+    c5 = claim_job(client, 'dual-4090')
+    assert c5 is not None and c5['id'] == qwen_wait['id']
+    assert c5['assigned_gpu_index'] is None
+
+
+def test_dual_gpu_per_gpu_vram_guard_and_concurrent_ram_headroom(client):
+    mixed_gpus = [
+        {'index': 0, 'uuid': 'GPU-BUSY', 'name': 'NVIDIA GeForce RTX 4090', 'utilization': 95.0,
+         'memory_used_mb': 23600.0, 'memory_total_mb': 24564.0, 'temperature_c': 72.0, 'power_w': 320.0},
+        {'index': 1, 'uuid': 'GPU-FREE', 'name': 'NVIDIA GeForce RTX 4090', 'utilization': 0.0,
+         'memory_used_mb': 200.0, 'memory_total_mb': 24564.0, 'temperature_c': 39.0, 'power_w': 20.0},
+    ]
+    register_gpu_host(
+        client,
+        'ram-tight-host',
+        models=['dkol:minimax'],
+        gpus_override=mixed_gpus,
+        extra_metrics={'ram_available_gb': 14.0, 'ram_percent': 72.0},
+    )
+
+    r1 = client.post('/api/v1/dkol/images/generate', headers={'Idempotency-Key': 'ram-img-a'}, json={
+        'name': 'img-a', 'source': 'digital_KOL', 'model': 'dkol:minimax',
+        'params': {'prompt': 'a', 'image_model': 'minimax'},
+    })
+    r2 = client.post('/api/v1/dkol/images/generate', headers={'Idempotency-Key': 'ram-img-b'}, json={
+        'name': 'img-b', 'source': 'digital_KOL', 'model': 'dkol:minimax',
+        'params': {'prompt': 'b', 'image_model': 'minimax'},
+    })
+    assert r1.status_code == 202 and r2.status_code == 202
+
+    # GPU 0 is at 96% VRAM, but GPU 1 is clean -> img-a claims GPU 1.
+    c1 = claim_job(client, 'ram-tight-host')
+    assert c1 is not None and c1['assigned_gpu_index'] == 1
+    assert c1['assigned_gpu_uuid'] == 'GPU-FREE'
+
+    # Now make GPU 0 clean too, but RAM is only 14 GB (< 8 unsettled + 8 incoming + 4 floor) -> 2nd job deferred!
+    mixed_gpus[0]['memory_used_mb'] = 200.0
+    mixed_gpus[0]['utilization'] = 0.0
+    register_gpu_host(
+        client,
+        'ram-tight-host',
+        models=['dkol:minimax'],
+        gpus_override=mixed_gpus,
+        extra_metrics={'ram_available_gb': 14.0, 'ram_percent': 72.0},
+    )
+    assert claim_job(client, 'ram-tight-host') is None
+    explain = client.get(f"/api/jobs/{r2.json()['job_id']}/explain").json()
+    assert 'ram_headroom_guard' in explain['candidates'][0]['blockers']
+

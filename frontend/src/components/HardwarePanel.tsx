@@ -264,6 +264,11 @@ export function SlotPanel({nodes,jobs}:{nodes:Node[];jobs:Job[]}) {
   const active=jobs.filter(j=>['running','cancelling','unknown'].includes(j.status));
   return <section className="gcc-panel gcc-slots" aria-labelledby="slots-title"><div className="gcc-panel-head"><h2 id="slots-title">{t('工作分配', 'Execution Slots')}</h2></div><div className="gcc-flow" aria-hidden="true"><Queue size={25}/><span/><Cpu size={29}/><span/><CheckCircle size={25}/></div>{nodes.length ? nodes.map(node=>{
     const holders=active.filter(j=>j.node_id===node.id);
-    return <div className="gcc-slot" key={node.id}><div className="gcc-slot-label"><span>{node.name}</span><span className={holders.length ? 'gcc-accent-text' : 'gcc-muted'}>{holders.length ? t('工作中', 'Busy') : node.status==='online' ? t('待命中', 'Idle') : t('未接單', 'Unavailable')}</span></div>{holders.length ? holders.map(j=><div key={j.id} className="gcc-slot-job"><strong>{j.name}</strong><span>{j.source} · {j.model.replace(/^(ollama|lmstudio|comfyui|vllm|llamacpp):/,'')}</span><Badge value={j.status}/></div>) : <p className="gcc-slot-idle">{node.status==='online' ? t('空閒待命中', 'Idle — ready') : t('等待主機恢復在線', 'Waiting for host')}</p>}</div>;
-  }) : <p className="gcc-slot-idle">{t('尚無主機', 'No hosts')}</p>}<div className="gcc-slot-note"><span className="gcc-keyline"/>{t('每台主機單槽執行', 'One central job slot per host')}</div></section>;
+    const gpuCount=(node.metrics.gpus || []).length;
+    const pinnedCount=holders.filter(j=>typeof j.assigned_gpu_index==='number').length;
+    const busyLabel=holders.length
+      ? (gpuCount > 1 && pinnedCount === holders.length ? t(`工作中 (${holders.length}/${gpuCount} 卡)`, `Busy (${holders.length}/${gpuCount} GPUs)`) : t('工作中', 'Busy'))
+      : node.status==='online' ? t('待命中', 'Idle') : t('未接單', 'Unavailable');
+    return <div className="gcc-slot" key={node.id}><div className="gcc-slot-label"><span>{node.name}</span><span className={holders.length ? 'gcc-accent-text' : 'gcc-muted'}>{busyLabel}</span></div>{holders.length ? holders.map(j=><div key={j.id} className="gcc-slot-job"><strong>{j.name}</strong><span>{typeof j.assigned_gpu_index==='number' ? `GPU ${j.assigned_gpu_index} · ` : ''}{j.source} · {j.model.replace(/^(ollama|lmstudio|comfyui|vllm|llamacpp|dkol):/,'')}</span><Badge value={j.status}/></div>) : <p className="gcc-slot-idle">{node.status==='online' ? t('空閒待命中', 'Idle — ready') : t('等待主機恢復在線', 'Waiting for host')}</p>}</div>;
+  }) : <p className="gcc-slot-idle">{t('尚無主機', 'No hosts')}</p>}<div className="gcc-slot-note"><span className="gcc-keyline"/>{t('單卡隔離任務依 GPU 並行，其餘引擎單機獨占', 'GPU-pinned jobs run per card; other runtimes are host-exclusive')}</div></section>;
 }

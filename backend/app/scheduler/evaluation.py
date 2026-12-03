@@ -6,7 +6,7 @@ from typing import Any
 
 from ..models import Job, Node, SchedulerPolicy
 from .cache import PREFIX_CACHE_TTL_S, compute_cache_routing_keys
-from .node_state import CandidateEval, NodeState, ServiceUsage, _ratio_power_score
+from .node_state import CandidateEval, GpuSlotInfo, NodeState, ServiceUsage, _ratio_power_score
 from .policy import SLA_BASE_BOOST, _ensure_utc, _finite, get_job_allow_defer, get_job_sla_class
 from .throughput import ThroughputStats, _evaluate_circuit_state, _ttft_latency_score, normalize_model_key
 
@@ -322,6 +322,82 @@ def _candidate_compute_score(
     return round(emp_model_score, 4), model_tps, model_ttft
 
 
+def is_gpu_pinned_job(job: Job, effective_model: str | None) -> bool:
+    """Return True when a job runs in a strictly GPU-isolated process that can share a multi-GPU host."""
+    params = job.parameters or {}
+    if params.get('model_action') or params.get('storage_delete') or params.get('resource_recovery'):
+        return False
+    return effective_model == 'dkol:minimax'
+
+
+def estimated_pinned_job_ram_gb(job: Job) -> float:
+    """Conservative host RAM budget for an isolated GPU-pinned job before OS telemetry settles."""
+    params = job.parameters or {}
+    dkol = params.get('dkol_params') if isinstance(params.get('dkol_params'), dict) else {}
+    has_pose = bool(dkol.get('pose_id'))
+    has_ref = bool(dkol.get('reference_id') or params.get('reference_image'))
+    return 13.0 if (has_pose and has_ref) else 8.0
+
+
+def _pick_free_gpu_slot(
+    node_state: NodeState,
+    preferred_gpu_index: int | None,
+    policy: SchedulerPolicy,
+) -> tuple[GpuSlotInfo | None, list[str], list[str]]:
+    """Choose a free GPU slot for a GPU-pinned job, returning (slot, blockers, guard_blockers)."""
+    if node_state.has_exclusive_holder:
+        excl_unknown = any(
+            getattr(h, 'assigned_gpu_index', None) is None and h.status == 'unknown'
+            for h in node_state.holders
+        )
+        return None, ['unconfirmed_execution' if excl_unknown else 'slot_occupied'], []
+
+    def _gpu_guards(g: GpuSlotInfo) -> list[str]:
+        guards: list[str] = []
+        if g.vram_pressure_high:
+            guards.append('vram_cold_load_guard')
+        if g.thermal_hard_blocked:
+            guards.append('thermal_guard')
+        if policy.protect_display_gpu and g.display_busy:
+            guards.append('display_gpu_guard')
+        return guards
+
+    if preferred_gpu_index is not None:
+        target = next((g for g in node_state.gpu_slots if g.index == preferred_gpu_index), None)
+        if target is None:
+            return None, ['gpu_index_unknown'], []
+        if target.occupied_by_job_id is not None:
+            holder = next((h for h in node_state.holders if h.id == target.occupied_by_job_id), None)
+            blocker = 'unconfirmed_execution' if (holder and holder.status == 'unknown') else 'slot_occupied'
+            return None, [blocker], []
+        return target, [], _gpu_guards(target)
+
+    unoccupied = [g for g in node_state.gpu_slots if g.occupied_by_job_id is None]
+    if not unoccupied:
+        blocker = 'unconfirmed_execution' if any(h.status == 'unknown' for h in node_state.holders) else 'slot_occupied'
+        return None, [blocker], []
+
+    healthy = [g for g in unoccupied if not _gpu_guards(g)]
+    if healthy:
+        chosen = min(
+            healthy,
+            key=lambda g: (
+                1 if (policy.protect_display_gpu and g.display_active) else 0,
+                -(g.free_vram_mb if g.free_vram_mb is not None else 0.0),
+                g.temp_c if g.temp_c is not None else 50.0,
+                g.index,
+            ),
+        )
+        return chosen, [], []
+
+    guards: list[str] = []
+    for g in unoccupied:
+        for reason in _gpu_guards(g):
+            if reason not in guards:
+                guards.append(reason)
+    return None, [], guards
+
+
 def evaluate_job_on_node(
     job: Job,
     node_state: NodeState,
@@ -338,6 +414,8 @@ def evaluate_job_on_node(
     params = job.parameters or {}
     blockers: list[str] = []
     guard_blockers: list[str] = []
+    assigned_gpu: GpuSlotInfo | None = None
+    gpu_guard_blockers: list[str] = []
 
     effective_model, used_fallback = _job_compatible_model_for_node(
         job,
@@ -357,7 +435,21 @@ def evaluate_job_on_node(
         blockers.append('offline')
     if node_state.maintenance:
         blockers.append('maintenance')
-    if node_state.holders:
+
+    gpu_pinned = (
+        is_gpu_pinned_job(job, effective_model)
+        and (not node_state.is_remote)
+        and bool(node_state.gpu_slots)
+    )
+    raw_pref_gpu = params.get('gpu_index')
+    preferred_gpu_index = raw_pref_gpu if isinstance(raw_pref_gpu, int) and not isinstance(raw_pref_gpu, bool) else None
+
+    if gpu_pinned:
+        assigned_gpu, slot_blockers, gpu_guard_blockers = _pick_free_gpu_slot(
+            node_state, preferred_gpu_index, policy
+        )
+        blockers.extend(slot_blockers)
+    elif node_state.holders:
         if any(h.status == 'unknown' for h in node_state.holders):
             blockers.append('unconfirmed_execution')
         else:
@@ -394,15 +486,36 @@ def evaluate_job_on_node(
     # Unloading can relieve pressure. Loading models consumes resources just like
     # inference, and realtime/allow_defer=False must never bypass safety guards.
     if params.get('model_action') not in ('unload', 'delete'):
-        guard_blockers.extend(node_state.resource_guard_blockers)
-        if (
-            node_state.vram_pressure_high
-            and not warm_hit
-            and not _can_cooperative_vram_handoff(node_state, effective_model)
-        ):
-            guard_blockers.append('vram_cold_load_guard')
-        if node_state.thermal_hard_blocked:
-            guard_blockers.append('thermal_guard')
+        if gpu_pinned:
+            for gb in node_state.resource_guard_blockers:
+                if gb != 'display_gpu_guard' and gb not in guard_blockers:
+                    guard_blockers.append(gb)
+            for gb in gpu_guard_blockers:
+                if gb not in guard_blockers:
+                    guard_blockers.append(gb)
+            if node_state.holders and node_state.ram_available_gb is not None:
+                unsettled_ram_gb = sum(
+                    estimated_pinned_job_ram_gb(h)
+                    for h in node_state.holders
+                    if (now_ts - (_ensure_utc(h.started_at) or now_ts)).total_seconds() < 45.0
+                )
+                projected_ram_gb = (
+                    node_state.ram_available_gb
+                    - unsettled_ram_gb
+                    - estimated_pinned_job_ram_gb(job)
+                )
+                if projected_ram_gb < float(policy.ram_min_available_gb) and 'ram_headroom_guard' not in guard_blockers:
+                    guard_blockers.append('ram_headroom_guard')
+        else:
+            guard_blockers.extend(node_state.resource_guard_blockers)
+            if (
+                node_state.vram_pressure_high
+                and not warm_hit
+                and not _can_cooperative_vram_handoff(node_state, effective_model)
+            ):
+                guard_blockers.append('vram_cold_load_guard')
+            if node_state.thermal_hard_blocked:
+                guard_blockers.append('thermal_guard')
         if not is_control:
             if node_state.circuit_state == 'open':
                 guard_blockers.append('circuit_breaker_open')
@@ -527,7 +640,9 @@ def evaluate_job_on_node(
 
     # 8. Node health & VRAM cold-load protection (node-fit)
     health_term = float(policy.weight_node_health) * node_state.health_score
-    if node_state.vram_pressure_high and not warm_hit:
+    if (not gpu_pinned and node_state.vram_pressure_high and not warm_hit) or (
+        gpu_pinned and assigned_gpu is not None and assigned_gpu.vram_pressure_high
+    ):
         health_term -= 2.5
 
     # 8b. Reliability / circuit-breaker caution penalty (node-fit)
@@ -598,4 +713,6 @@ def evaluate_job_on_node(
         observed_model_ttft_ms=obs_model_ttft,
         compute_score=cand_compute_score,
         circuit_state=eff_circuit_state,
+        assigned_gpu_index=assigned_gpu.index if assigned_gpu is not None else None,
+        assigned_gpu_uuid=assigned_gpu.uuid if assigned_gpu is not None else None,
     )

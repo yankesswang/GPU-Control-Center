@@ -367,229 +367,277 @@ def main():
                     heartbeat_now.wait(4)
 
     threading.Thread(target=heartbeat_loop, daemon=True).start()
-    log.info('Agent %s started in %s mode', node_id, args.mode)
+    max_workers = max(1, len(host_metrics().get('gpus') or [])) if (args.mode == 'host' and not remote) else 1
+    active_lock = threading.Lock()
+    active_workers: dict[str, tuple[threading.Thread, bool]] = {}
+    slot_freed = threading.Event()
+
+    def execute_claimed_job(job: dict):
+        gpu_label = f" on GPU {job['assigned_gpu_index']}" if job.get('assigned_gpu_index') is not None else ''
+        log.info('Executing %s job %s%s', job['model'], job['id'], gpu_label)
+        with httpx.Client(base_url=api, headers=headers, timeout=10) as worker_central:
+            # Closures bind this worker's job/event via defaults so lease renewals stay isolated per job.
+            def send(client, cancel_event=None, *, _job=job, **updates):
+                payload = {'node_id': node_id, 'attempt_id': _job['attempt_id'], 'progress': 0, **updates}
+                while not stop.is_set() and not (cancel_event and cancel_event.is_set()):
+                    try:
+                        result = client.post(f"/api/agent/jobs/{_job['id']}/report", json=payload)
+                        if result.status_code == 409:
+                            raise ExecutionUncertain('Execution attempt no longer accepted by central API')
+                        result.raise_for_status()
+                        return result.json()
+                    except httpx.HTTPError:
+                        stop.wait(2)
+                raise ExecutionUncertain('Agent stopping')
+
+            def report(**updates):
+                return send(worker_central, **updates)
+
+            pulse_stop = threading.Event()
+            def pulse(stop_event=pulse_stop, send=send):
+                # Independent lease renewals cover model loading and prefill.
+                with httpx.Client(base_url=api, headers=headers, timeout=10) as pulse_client:
+                    while not stop_event.wait(5):
+                        try:
+                            send(pulse_client, cancel_event=stop_event, status='running')
+                        except ExecutionUncertain:
+                            return
+
+            pulse_thread = threading.Thread(target=pulse, daemon=True)
+            pulse_thread.start()
+            try:
+                if args.mode == 'demo' and job['model'] == 'demo.progress':
+                    for step in range(1, job['steps'] + 1):
+                        time.sleep(0.5)
+                        ack = report(status='running', progress=step / job['steps'] * 100)
+                        if ack.get('status') == 'cancelling':
+                            report(status='cancelled', message='Agent 已停止模擬工作。')
+                            break
+                    else:
+                        report(status='completed', progress=100, message='模擬任務完成。', result={'simulated':True, 'steps':job['steps']})
+                elif args.mode == 'host' and job.get('parameters', {}).get('storage_delete'):
+                    entry = job['parameters']['storage_delete']
+                    ack = report(status='running', runtime_state={'phase': 'delete'}, message='正在刪除磁碟模型檔案。')
+                    if ack.get('status') == 'cancelling':
+                        report(status='cancelled', message='刪除尚未執行，已取消。')
+                        return
+                    if entry['kind'] == 'ollama':
+                        with httpx.Client(base_url=ollama_url, timeout=30, trust_env=not remote) as runtime:
+                            require_idle('ollama', {'ollama': resident_ollama(runtime)})
+                            try:
+                                response = runtime.request('DELETE', '/api/delete', json={'model': entry['name']})
+                                response.raise_for_status()
+                            except httpx.RequestError as exc:
+                                raise ExecutionUncertain('Ollama deletion response lost; verify installed models.') from exc
+                        result = {'deleted': entry['name'], 'shared_blobs': True}
+                    elif remote:
+                        if entry['provider'] == 'lmstudio':
+                            with httpx.Client(base_url=lmstudio_url, headers=lm_headers, timeout=5, trust_env=False) as client:
+                                _, runtime_state = lmstudio_inventory(client)
+                        else:
+                            with httpx.Client(base_url=comfyui_url, timeout=5, trust_env=False) as client:
+                                runtime_state = comfyui_snapshot(client)
+                                loaded = comfyui_loaded_models_telemetry(client)
+                                runtime_state['loaded_models_telemetry'] = 'online' if loaded is not None else 'unavailable'
+                                runtime_state['loaded_models'] = loaded
+                        require_idle(entry['provider'], {entry['provider']: runtime_state})
+                        try:
+                            response = worker_central.post(f"/api/agent/jobs/{job['id']}/storage-delete",
+                                json={'node_id': node_id, 'attempt_id': job['attempt_id'], 'progress': 0}, timeout=35)
+                            response.raise_for_status()
+                            result = response.json()
+                        except httpx.HTTPStatusError as exc:
+                            if exc.response.status_code >= 500:
+                                raise ExecutionUncertain('Remote deletion could not be confirmed; refresh storage inventory.') from exc
+                            raise
+                        except httpx.RequestError as exc:
+                            raise ExecutionUncertain('Remote deletion response lost; refresh storage inventory.') from exc
+                    else:
+                        if entry['provider'] == 'lmstudio':
+                            try:
+                                with httpx.Client(base_url=lmstudio_url, headers=lm_headers, timeout=5) as client:
+                                    _, runtime_state = lmstudio_inventory(client)
+                            except (httpx.HTTPError, ValueError, KeyError, TypeError):
+                                if not llama_manager.is_available():
+                                    raise RuntimeError('Cannot confirm local model residency; nothing deleted.') from None
+                                runtime_state = {'loaded_models_status': 'online', 'loaded_models': llama_manager.loaded_models()}
+                            if llama_manager.loaded_models():
+                                raise RuntimeError('Unload agent-managed models before deleting files.')
+                        else:
+                            with httpx.Client(base_url=comfyui_url, timeout=5) as client:
+                                runtime_state = comfyui_snapshot(client)
+                                loaded = comfyui_loaded_models_telemetry(client)
+                                runtime_state['loaded_models_telemetry'] = 'online' if loaded is not None else 'unavailable'
+                                runtime_state['loaded_models'] = loaded
+                        require_idle(entry['provider'], {entry['provider']: runtime_state})
+                        result = delete_file(entry['id'])
+                    storage_dirty.set()
+                    report(status='completed', progress=100, result=result, message='磁碟模型已刪除；等待重新整理容量。')
+                elif args.mode == 'host' and job.get('parameters', {}).get('resource_recovery'):
+                    execute_resource_recovery(job, report, manager=llama_manager,
+                        comfyui_url=comfyui_url, collect_metrics=host_metrics, remote=remote)
+                elif args.mode == 'host' and not remote and job['model'].startswith('dkol:'):
+                    def upload_dkol_artifact(raw_bytes, filename, mime_type, _job=job):
+                        response = worker_central.post(f"/api/agent/jobs/{_job['id']}/artifacts", json={
+                            'node_id': node_id, 'attempt_id': _job['attempt_id'], 'filename': filename,
+                            'mime_type': mime_type, 'data_base64': base64.b64encode(raw_bytes).decode('ascii')}, timeout=60)
+                        response.raise_for_status()
+                        return response.json()
+                    dkol_runtime.execute(job, report, upload_dkol_artifact, stop=stop)
+                elif args.mode == 'host' and job['model'].startswith('ollama:'):
+                    with httpx.Client(base_url=ollama_url, timeout=httpx.Timeout(30, connect=5), trust_env=not remote) as runtime:
+                        if job.get('parameters', {}).get('model_action'):
+                            control_ollama(runtime, job, report)
+                        elif job.get('parameters', {}).get('task_type') == 'embedding':
+                            maybe_handoff_vram('ollama', ollama_url=ollama_url, comfyui_url=comfyui_url, remote=remote, report=report)
+                            embed_ollama(runtime, job, report)
+                        else:
+                            maybe_handoff_vram('ollama', ollama_url=ollama_url, comfyui_url=comfyui_url, remote=remote, report=report)
+                            generate_ollama(runtime, job, report)
+                elif args.mode == 'host' and job['model'].startswith('lmstudio:'):
+                    model_name = job['model'].split(':', 1)[1]
+                    gpu_indices = [] if remote else [g['index'] for g in host_metrics()['gpus'] if isinstance(g.get('index'), int)]
+                    with httpx.Client(base_url=lmstudio_url, headers=lm_headers, timeout=httpx.Timeout(180, connect=5), trust_env=not remote) as studio:
+                        if job.get('parameters', {}).get('model_action'):
+                            action_name = job['parameters']['model_action']
+                            if remote:
+                                control_lmstudio(studio, job, report)
+                            elif action_name == 'unload':
+                                if llama_manager.has_instance(model_name):
+                                    control_direct_llama(llama_manager, {}, job, report, available_gpu_indices=gpu_indices)
+                                else:
+                                    control_lmstudio(studio, job, report, lmstudio_url=lmstudio_url, available_gpu_indices=gpu_indices)
+                            elif _lmstudio_app_online(studio):
+                                if action_name == 'load' and llama_manager.has_instance(model_name):
+                                    llama_manager.unload(model_name)
+                                control_lmstudio(studio, job, report, lmstudio_url=lmstudio_url, available_gpu_indices=gpu_indices)
+                            else:
+                                _, disk_index, _ = discover_disk_lmstudio_models()
+                                control_direct_llama(llama_manager, disk_index, job, report, available_gpu_indices=gpu_indices)
+                        elif job.get('parameters', {}).get('task_type') == 'embedding':
+                            maybe_handoff_vram('lmstudio', ollama_url=ollama_url, comfyui_url=comfyui_url, remote=remote, report=report)
+                            embed_openai_compat(studio, job, report, runtime_name='lmstudio')
+                        else:
+                            maybe_handoff_vram('lmstudio', ollama_url=ollama_url, comfyui_url=comfyui_url, remote=remote, report=report)
+                            if remote:
+                                generate_lmstudio(studio, job, report)
+                            elif llama_manager.has_instance(model_name):
+                                generate_direct_llama(llama_manager, {}, job, report, available_gpu_indices=gpu_indices)
+                            elif _lmstudio_app_online(studio):
+                                generate_lmstudio(studio, job, report)
+                            else:
+                                _, disk_index, _ = discover_disk_lmstudio_models()
+                                generate_direct_llama(llama_manager, disk_index, job, report, available_gpu_indices=gpu_indices)
+                elif args.mode == 'host' and job['model'].startswith('vllm:'):
+                    maybe_handoff_vram('vllm', ollama_url=ollama_url, comfyui_url=comfyui_url, remote=remote, report=report)
+                    with httpx.Client(base_url=vllm_url, headers=vllm_headers, timeout=httpx.Timeout(180, connect=5), trust_env=not remote) as vllm_runtime:
+                        if job.get('parameters', {}).get('task_type') == 'embedding':
+                            embed_openai_compat(vllm_runtime, job, report, runtime_name='vllm')
+                        else:
+                            generate_openai_compat(vllm_runtime, job, report, runtime_name='vllm')
+                elif args.mode == 'host' and job['model'].startswith('llamacpp:'):
+                    maybe_handoff_vram('llamacpp', ollama_url=ollama_url, comfyui_url=comfyui_url, remote=remote, report=report)
+                    with httpx.Client(base_url=llamacpp_url, headers=llamacpp_headers, timeout=httpx.Timeout(180, connect=5), trust_env=not remote) as llamacpp_runtime:
+                        if job.get('parameters', {}).get('task_type') == 'embedding':
+                            embed_openai_compat(llamacpp_runtime, job, report, runtime_name='llamacpp')
+                        else:
+                            generate_openai_compat(llamacpp_runtime, job, report, runtime_name='llamacpp')
+                elif args.mode == 'host' and job['model'].startswith('comfyui:'):
+                    with httpx.Client(base_url=comfyui_url, timeout=httpx.Timeout(180, connect=5), trust_env=not remote) as comfy:
+                        if job.get('parameters', {}).get('model_action'):
+                            control_comfyui(comfy, job, report)
+                        else:
+                            maybe_handoff_vram('comfyui', ollama_url=ollama_url, comfyui_url=comfyui_url, remote=remote, report=report)
+                            def upload_artifact(raw_bytes: bytes, filename: str, mime_type: str, _job=job) -> dict:
+                                res = worker_central.post(
+                                    f"/api/agent/jobs/{_job['id']}/artifacts",
+                                    json={
+                                        'node_id': node_id,
+                                        'attempt_id': _job['attempt_id'],
+                                        'filename': filename,
+                                        'mime_type': mime_type,
+                                        'data_base64': base64.b64encode(raw_bytes).decode('ascii'),
+                                    },
+                                    timeout=60,
+                                )
+                                res.raise_for_status()
+                                return res.json()
+
+                            generate_comfyui(comfy, job, report, upload_artifact=upload_artifact)
+                else:
+                    report(status='failed', message='Agent 不支援此執行器。')
+            except ExecutionUncertain as exc:
+                # Stop the lease pulse before recording unknown. A late pulse
+                # must never turn an uncertain execution back into running.
+                pulse_stop.set()
+                pulse_thread.join(timeout=15)
+                try:
+                    report(status='unknown', message=str(exc))
+                except ExecutionUncertain:
+                    pass
+            except (httpx.HTTPStatusError, RuntimeError, KeyError, ValueError, OSError, subprocess.SubprocessError) as exc:
+                try:
+                    report(status='failed', message=_format_agent_error(exc))
+                except ExecutionUncertain:
+                    pass
+            finally:
+                pulse_stop.set()
+                pulse_thread.join(timeout=15)
+                if (job.get('parameters') or {}).get('model_action') or (job.get('parameters') or {}).get('resource_recovery'):
+                    request_immediate_heartbeat()
+
+    def run_worker_entry(job: dict):
+        try:
+            execute_claimed_job(job)
+        finally:
+            with active_lock:
+                active_workers.pop(job['id'], None)
+            slot_freed.set()
+
+    log.info('Agent %s started in %s mode (max_workers=%d)', node_id, args.mode, max_workers)
     try:
         with httpx.Client(base_url=api, headers=headers, timeout=10) as central:
             while not stop.is_set():
                 try:
+                    with active_lock:
+                        for jid in [k for k, (th, _) in active_workers.items() if not th.is_alive()]:
+                            active_workers.pop(jid, None)
+                        has_exclusive = any(excl for _, excl in active_workers.values())
+                        busy_count = len(active_workers)
+                    if has_exclusive or busy_count >= max_workers:
+                        slot_freed.wait(0.5)
+                        slot_freed.clear()
+                        continue
+
                     response = central.post(f'/api/agent/nodes/{node_id}/claim')
                     response.raise_for_status()
                     job = response.json()['job']
                     if not job:
-                        stop.wait(1)
+                        slot_freed.wait(1)
+                        slot_freed.clear()
                         continue
-                    log.info('Executing %s job %s', job['model'], job['id'])
 
-                    # Closures bind this iteration's job/event via defaults: a pulse thread that outlives
-                    # join(timeout=15) must never start renewing the *next* job's lease.
-                    def send(client, cancel_event=None, *, _job=job, **updates):
-                        payload = {'node_id': node_id, 'attempt_id': _job['attempt_id'], 'progress': 0, **updates}
-                        while not stop.is_set() and not (cancel_event and cancel_event.is_set()):
-                            try:
-                                result = client.post(f"/api/agent/jobs/{_job['id']}/report", json=payload)
-                                if result.status_code == 409:
-                                    raise ExecutionUncertain('Execution attempt no longer accepted by central API')
-                                result.raise_for_status()
-                                return result.json()
-                            except httpx.HTTPError:
-                                stop.wait(2)
-                        raise ExecutionUncertain('Agent stopping')
-
-                    def report(**updates):
-                        return send(central, **updates)
-
-                    pulse_stop = threading.Event()
-                    def pulse(stop_event=pulse_stop, send=send):
-                        # Independent lease renewals cover model loading and prefill.
-                        with httpx.Client(base_url=api, headers=headers, timeout=10) as pulse_client:
-                            while not stop_event.wait(5):
-                                try:
-                                    send(pulse_client, cancel_event=stop_event, status='running')
-                                except ExecutionUncertain:
-                                    return
-
-                    pulse_thread = threading.Thread(target=pulse, daemon=True)
-                    pulse_thread.start()
-                    try:
-                        if args.mode == 'demo' and job['model'] == 'demo.progress':
-                            for step in range(1, job['steps'] + 1):
-                                time.sleep(0.5)
-                                ack = report(status='running', progress=step / job['steps'] * 100)
-                                if ack.get('status') == 'cancelling':
-                                    report(status='cancelled', message='Agent 已停止模擬工作。')
-                                    break
-                            else:
-                                report(status='completed', progress=100, message='模擬任務完成。', result={'simulated':True, 'steps':job['steps']})
-                        elif args.mode == 'host' and job.get('parameters', {}).get('storage_delete'):
-                            entry = job['parameters']['storage_delete']
-                            ack = report(status='running', runtime_state={'phase': 'delete'}, message='正在刪除磁碟模型檔案。')
-                            if ack.get('status') == 'cancelling':
-                                report(status='cancelled', message='刪除尚未執行，已取消。')
-                                continue
-                            if entry['kind'] == 'ollama':
-                                with httpx.Client(base_url=ollama_url, timeout=30, trust_env=not remote) as runtime:
-                                    require_idle('ollama', {'ollama': resident_ollama(runtime)})
-                                    try:
-                                        response = runtime.request('DELETE', '/api/delete', json={'model': entry['name']})
-                                        response.raise_for_status()
-                                    except httpx.RequestError as exc:
-                                        raise ExecutionUncertain('Ollama deletion response lost; verify installed models.') from exc
-                                result = {'deleted': entry['name'], 'shared_blobs': True}
-                            elif remote:
-                                if entry['provider'] == 'lmstudio':
-                                    with httpx.Client(base_url=lmstudio_url, headers=lm_headers, timeout=5, trust_env=False) as client:
-                                        _, runtime_state = lmstudio_inventory(client)
-                                else:
-                                    with httpx.Client(base_url=comfyui_url, timeout=5, trust_env=False) as client:
-                                        runtime_state = comfyui_snapshot(client)
-                                        loaded = comfyui_loaded_models_telemetry(client)
-                                        runtime_state['loaded_models_telemetry'] = 'online' if loaded is not None else 'unavailable'
-                                        runtime_state['loaded_models'] = loaded
-                                require_idle(entry['provider'], {entry['provider']: runtime_state})
-                                try:
-                                    response = central.post(f"/api/agent/jobs/{job['id']}/storage-delete",
-                                        json={'node_id': node_id, 'attempt_id': job['attempt_id'], 'progress': 0}, timeout=35)
-                                    response.raise_for_status()
-                                    result = response.json()
-                                except httpx.HTTPStatusError as exc:
-                                    if exc.response.status_code >= 500:
-                                        raise ExecutionUncertain('Remote deletion could not be confirmed; refresh storage inventory.') from exc
-                                    raise
-                                except httpx.RequestError as exc:
-                                    raise ExecutionUncertain('Remote deletion response lost; refresh storage inventory.') from exc
-                            else:
-                                if entry['provider'] == 'lmstudio':
-                                    try:
-                                        with httpx.Client(base_url=lmstudio_url, headers=lm_headers, timeout=5) as client:
-                                            _, runtime_state = lmstudio_inventory(client)
-                                    except (httpx.HTTPError, ValueError, KeyError, TypeError):
-                                        if not llama_manager.is_available():
-                                            raise RuntimeError('Cannot confirm local model residency; nothing deleted.') from None
-                                        runtime_state = {'loaded_models_status': 'online', 'loaded_models': llama_manager.loaded_models()}
-                                    if llama_manager.loaded_models():
-                                        raise RuntimeError('Unload agent-managed models before deleting files.')
-                                else:
-                                    with httpx.Client(base_url=comfyui_url, timeout=5) as client:
-                                        runtime_state = comfyui_snapshot(client)
-                                        loaded = comfyui_loaded_models_telemetry(client)
-                                        runtime_state['loaded_models_telemetry'] = 'online' if loaded is not None else 'unavailable'
-                                        runtime_state['loaded_models'] = loaded
-                                require_idle(entry['provider'], {entry['provider']: runtime_state})
-                                result = delete_file(entry['id'])
-                            storage_dirty.set()
-                            report(status='completed', progress=100, result=result, message='磁碟模型已刪除；等待重新整理容量。')
-                        elif args.mode == 'host' and job.get('parameters', {}).get('resource_recovery'):
-                            execute_resource_recovery(job, report, manager=llama_manager,
-                                comfyui_url=comfyui_url, collect_metrics=host_metrics, remote=remote)
-                        elif args.mode == 'host' and not remote and job['model'].startswith('dkol:'):
-                            def upload_dkol_artifact(raw_bytes, filename, mime_type, _job=job):
-                                response = central.post(f"/api/agent/jobs/{_job['id']}/artifacts", json={
-                                    'node_id': node_id, 'attempt_id': _job['attempt_id'], 'filename': filename,
-                                    'mime_type': mime_type, 'data_base64': base64.b64encode(raw_bytes).decode('ascii')}, timeout=60)
-                                response.raise_for_status()
-                                return response.json()
-                            dkol_runtime.execute(job, report, upload_dkol_artifact, stop=stop)
-                        elif args.mode == 'host' and job['model'].startswith('ollama:'):
-                            with httpx.Client(base_url=ollama_url, timeout=httpx.Timeout(30, connect=5), trust_env=not remote) as runtime:
-                                if job.get('parameters', {}).get('model_action'):
-                                    control_ollama(runtime, job, report)
-                                elif job.get('parameters', {}).get('task_type') == 'embedding':
-                                    maybe_handoff_vram('ollama', ollama_url=ollama_url, comfyui_url=comfyui_url, remote=remote, report=report)
-                                    embed_ollama(runtime, job, report)
-                                else:
-                                    maybe_handoff_vram('ollama', ollama_url=ollama_url, comfyui_url=comfyui_url, remote=remote, report=report)
-                                    generate_ollama(runtime, job, report)
-                        elif args.mode == 'host' and job['model'].startswith('lmstudio:'):
-                            model_name = job['model'].split(':', 1)[1]
-                            gpu_indices = [] if remote else [g['index'] for g in host_metrics()['gpus'] if isinstance(g.get('index'), int)]
-                            with httpx.Client(base_url=lmstudio_url, headers=lm_headers, timeout=httpx.Timeout(180, connect=5), trust_env=not remote) as studio:
-                                if job.get('parameters', {}).get('model_action'):
-                                    action_name = job['parameters']['model_action']
-                                    if remote:
-                                        control_lmstudio(studio, job, report)
-                                    elif action_name == 'unload':
-                                        if llama_manager.has_instance(model_name):
-                                            control_direct_llama(llama_manager, {}, job, report, available_gpu_indices=gpu_indices)
-                                        else:
-                                            control_lmstudio(studio, job, report, lmstudio_url=lmstudio_url, available_gpu_indices=gpu_indices)
-                                    elif _lmstudio_app_online(studio):
-                                        if action_name == 'load' and llama_manager.has_instance(model_name):
-                                            llama_manager.unload(model_name)
-                                        control_lmstudio(studio, job, report, lmstudio_url=lmstudio_url, available_gpu_indices=gpu_indices)
-                                    else:
-                                        _, disk_index, _ = discover_disk_lmstudio_models()
-                                        control_direct_llama(llama_manager, disk_index, job, report, available_gpu_indices=gpu_indices)
-                                elif job.get('parameters', {}).get('task_type') == 'embedding':
-                                    maybe_handoff_vram('lmstudio', ollama_url=ollama_url, comfyui_url=comfyui_url, remote=remote, report=report)
-                                    embed_openai_compat(studio, job, report, runtime_name='lmstudio')
-                                else:
-                                    maybe_handoff_vram('lmstudio', ollama_url=ollama_url, comfyui_url=comfyui_url, remote=remote, report=report)
-                                    if remote:
-                                        generate_lmstudio(studio, job, report)
-                                    elif llama_manager.has_instance(model_name):
-                                        generate_direct_llama(llama_manager, {}, job, report, available_gpu_indices=gpu_indices)
-                                    elif _lmstudio_app_online(studio):
-                                        generate_lmstudio(studio, job, report)
-                                    else:
-                                        _, disk_index, _ = discover_disk_lmstudio_models()
-                                        generate_direct_llama(llama_manager, disk_index, job, report, available_gpu_indices=gpu_indices)
-                        elif args.mode == 'host' and job['model'].startswith('vllm:'):
-                            maybe_handoff_vram('vllm', ollama_url=ollama_url, comfyui_url=comfyui_url, remote=remote, report=report)
-                            with httpx.Client(base_url=vllm_url, headers=vllm_headers, timeout=httpx.Timeout(180, connect=5), trust_env=not remote) as vllm_runtime:
-                                if job.get('parameters', {}).get('task_type') == 'embedding':
-                                    embed_openai_compat(vllm_runtime, job, report, runtime_name='vllm')
-                                else:
-                                    generate_openai_compat(vllm_runtime, job, report, runtime_name='vllm')
-                        elif args.mode == 'host' and job['model'].startswith('llamacpp:'):
-                            maybe_handoff_vram('llamacpp', ollama_url=ollama_url, comfyui_url=comfyui_url, remote=remote, report=report)
-                            with httpx.Client(base_url=llamacpp_url, headers=llamacpp_headers, timeout=httpx.Timeout(180, connect=5), trust_env=not remote) as llamacpp_runtime:
-                                if job.get('parameters', {}).get('task_type') == 'embedding':
-                                    embed_openai_compat(llamacpp_runtime, job, report, runtime_name='llamacpp')
-                                else:
-                                    generate_openai_compat(llamacpp_runtime, job, report, runtime_name='llamacpp')
-                        elif args.mode == 'host' and job['model'].startswith('comfyui:'):
-                            with httpx.Client(base_url=comfyui_url, timeout=httpx.Timeout(180, connect=5), trust_env=not remote) as comfy:
-                                if job.get('parameters', {}).get('model_action'):
-                                    control_comfyui(comfy, job, report)
-                                else:
-                                    maybe_handoff_vram('comfyui', ollama_url=ollama_url, comfyui_url=comfyui_url, remote=remote, report=report)
-                                    def upload_artifact(raw_bytes: bytes, filename: str, mime_type: str, _job=job) -> dict:
-                                        res = central.post(
-                                            f"/api/agent/jobs/{_job['id']}/artifacts",
-                                            json={
-                                                'node_id': node_id,
-                                                'attempt_id': _job['attempt_id'],
-                                                'filename': filename,
-                                                'mime_type': mime_type,
-                                                'data_base64': base64.b64encode(raw_bytes).decode('ascii'),
-                                            },
-                                            timeout=60,
-                                        )
-                                        res.raise_for_status()
-                                        return res.json()
-
-                                    generate_comfyui(comfy, job, report, upload_artifact=upload_artifact)
-                        else:
-                            report(status='failed', message='Agent 不支援此執行器。')
-                    except ExecutionUncertain as exc:
-                        # Stop the lease pulse before recording unknown. A late pulse
-                        # must never turn an uncertain execution back into running.
-                        pulse_stop.set()
-                        pulse_thread.join(timeout=15)
-                        report(status='unknown', message=str(exc))
-                    except (httpx.HTTPStatusError, RuntimeError, KeyError, ValueError, OSError, subprocess.SubprocessError) as exc:
-                        report(status='failed', message=_format_agent_error(exc))
-                    finally:
-                        pulse_stop.set()
-                        pulse_thread.join(timeout=15)
-                        if (job.get('parameters') or {}).get('model_action') or (job.get('parameters') or {}).get('resource_recovery'):
-                            request_immediate_heartbeat()
+                    is_exclusive = job.get('assigned_gpu_index') is None
+                    worker_thread = threading.Thread(
+                        target=run_worker_entry,
+                        args=(job,),
+                        name=f"gcc-job-{job['id'][:8]}",
+                        daemon=True,
+                    )
+                    with active_lock:
+                        active_workers[job['id']] = (worker_thread, is_exclusive)
+                    worker_thread.start()
                 except httpx.HTTPError as exc:
                     log.warning('Polling failed: %s', type(exc).__name__)
                     stop.wait(3)
     except KeyboardInterrupt:
         stop.set()
     finally:
+        stop.set()
+        with active_lock:
+            remaining = [th for th, _ in active_workers.values()]
+        for th in remaining:
+            th.join(timeout=60)
         llama_manager.shutdown_all()
 
 

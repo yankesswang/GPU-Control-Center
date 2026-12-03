@@ -6,7 +6,7 @@ from sqlalchemy import select
 from .. import cluster_service, job_service
 from .. import db as database
 from ..errors import ApiError
-from ..job_records import public_job_dict, record
+from ..job_records import job_queue_order, public_job_dict, record
 from ..models import (
     Job,
 )
@@ -29,7 +29,7 @@ def jobs(limit: int = 100, status: str | None = None, source: str | None = None)
             stmt = stmt.where(Job.status == status)
         if source:
             stmt = stmt.where(Job.source == source)
-        stmt = stmt.order_by(Job.created_at.desc()).limit(max(1, min(limit, 500)))
+        stmt = stmt.order_by(*job_queue_order()).limit(max(1, min(limit, 500)))
         return [public_job_dict(j) for j in db.scalars(stmt)]
 
 
