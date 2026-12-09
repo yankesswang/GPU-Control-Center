@@ -191,6 +191,31 @@ def render_prometheus_metrics(db) -> str:
         'gauge',
         'Number of resident/loaded models reported by runtime on each non-offline node.',
     )
+    builder.register(
+        'gcc_host_disk_usage_percent',
+        'gauge',
+        'Reported host system disk usage percentage (based on user-available capacity).',
+    )
+    builder.register(
+        'gcc_host_disk_used_bytes',
+        'gauge',
+        'Reported host system disk used space in bytes.',
+    )
+    builder.register(
+        'gcc_host_disk_free_bytes',
+        'gauge',
+        'Reported host system disk free space available to regular users in bytes.',
+    )
+    builder.register(
+        'gcc_host_disk_total_bytes',
+        'gauge',
+        'Reported host system disk total capacity in bytes.',
+    )
+    builder.register(
+        'gcc_host_disk_inode_usage_percent',
+        'gauge',
+        'Reported host system disk inode usage percentage.',
+    )
 
     builder.add('gcc_up', 1)
 
@@ -235,6 +260,23 @@ def render_prometheus_metrics(db) -> str:
         )
 
         if status != 'offline':
+            disk_labels = {'node_id': node.id, 'node_name': node.name}
+            disk_pct = _finite_number(metrics_dict.get('disk_percent'))
+            if disk_pct is not None and 0 <= disk_pct <= 100:
+                builder.add('gcc_host_disk_usage_percent', disk_pct, disk_labels)
+            disk_used = _finite_number(metrics_dict.get('disk_used_bytes'))
+            if disk_used is not None and disk_used >= 0:
+                builder.add('gcc_host_disk_used_bytes', int(round(disk_used)), disk_labels)
+            disk_free = _finite_number(metrics_dict.get('disk_free_bytes'))
+            if disk_free is not None and disk_free >= 0:
+                builder.add('gcc_host_disk_free_bytes', int(round(disk_free)), disk_labels)
+            disk_total = _finite_number(metrics_dict.get('disk_total_bytes'))
+            if disk_total is not None and disk_total >= 0:
+                builder.add('gcc_host_disk_total_bytes', int(round(disk_total)), disk_labels)
+            disk_inode_pct = _finite_number(metrics_dict.get('disk_inode_percent'))
+            if disk_inode_pct is not None and 0 <= disk_inode_pct <= 100:
+                builder.add('gcc_host_disk_inode_usage_percent', disk_inode_pct, disk_labels)
+
             gpus = metrics_dict.get('gpus')
             if isinstance(gpus, list):
                 for pos, gpu in enumerate(gpus):

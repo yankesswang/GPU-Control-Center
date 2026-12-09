@@ -39,23 +39,32 @@ def test_empty_residency_and_unreachable_runtime_are_distinct():
         assert resident_ollama(client) == {'loaded_models_status': 'unavailable', 'loaded_models': None}
 
 
-def runtime(parts, inventory=None):
+def runtime(parts, inventory=None, *, draft_tokens=None):
     def handler(request):
         if request.url.path == '/api/ps':
             return httpx.Response(200, json={'models': inventory or []})
         body = json.loads(request.content)
         assert body['keep_alive'] == 0
+        if draft_tokens is None:
+            assert 'draft_num_predict' not in body['options']
+        else:
+            assert body['options']['draft_num_predict'] == draft_tokens
         return httpx.Response(200, text='\n'.join(json.dumps(p) for p in parts))
     return httpx.Client(base_url='http://ollama.test', transport=httpx.MockTransport(handler))
 
 
-def test_real_adapter_reports_text_and_confirmed_release():
+@pytest.mark.parametrize('draft_tokens', [None, 0, 3])
+def test_real_adapter_reports_text_and_confirmed_release(draft_tokens):
     reports = []
     def report(**payload):
         reports.append(payload)
         return {'status':'running'}
-    with runtime([{'message':{'content':'Hello'}}, {'done':True,'eval_count':1,'eval_duration':100000000}]) as client:
-        generate_ollama(client, JOB, report)
+    with runtime(
+        [{'message': {'content': 'Hello'}}, {'done': True, 'eval_count': 1, 'eval_duration': 100000000}],
+        draft_tokens=draft_tokens,
+    ) as client:
+        job = {**JOB, 'parameters': {**JOB['parameters'], 'draft_num_predict': draft_tokens}}
+        generate_ollama(client, job, report)
     result = reports[-1]['result']
     assert reports[-1]['status'] == 'completed'
     assert result['text'] == 'Hello'

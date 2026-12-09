@@ -11,6 +11,8 @@ from fastapi import APIRouter, Depends, Header, HTTPException
 from fastapi.responses import StreamingResponse
 
 from .. import cluster_service
+from .. import db as database
+from ..context_guard import ContextLengthExceededError, is_context_overflow_job_snapshot, preflight_validate_context
 from ..scheduler import compute_cache_routing_keys
 from .auth import ApiCaller, _resolve_source, require_api_role
 from .jobs import _build_image_parameters, _enqueue_external_job, _enrich_images, _extract_text_and_thinking, _stream_openai_chat, _wait_for_job_terminal
@@ -150,7 +152,7 @@ async def openai_chat_completions(
     timeout_s = (
         body.timeout_seconds
         if body.timeout_seconds is not None
-        else (_parse_optional_float_header(x_gcc_timeout_seconds, 'X-GCC-Timeout-Seconds', 5.0, 600.0) or 180.0)
+        else (_parse_optional_float_header(x_gcc_timeout_seconds, 'X-GCC-Timeout-Seconds', 5.0, 1800.0) or 180.0)
     )
 
     messages = [m.model_dump(exclude_none=True) for m in body.messages]
@@ -204,6 +206,10 @@ async def openai_chat_completions(
         params['think'] = body.think
     if body.num_ctx is not None:
         params['num_ctx'] = body.num_ctx
+    if body.draft_num_predict is not None:
+        params['draft_num_predict'] = body.draft_num_predict
+    if body.context_overflow is not None:
+        params['context_overflow'] = body.context_overflow
     if sla_class is not None:
         params['sla_class'] = sla_class
     if deadline_seconds is not None:
@@ -214,6 +220,28 @@ async def openai_chat_completions(
         params['fallback_models'] = fallbacks
     if body.allow_defer is not None:
         params['allow_defer'] = body.allow_defer
+
+    try:
+        with database.Session() as db:
+            params, ctx_meta = preflight_validate_context(
+                db,
+                candidate_models or [resolved_model],
+                params,
+            )
+    except ContextLengthExceededError as exc:
+        raise HTTPException(
+            400,
+            detail={
+                'error': {
+                    'message': str(exc),
+                    'type': 'invalid_request_error',
+                    'param': 'messages',
+                    'code': 'context_length_exceeded',
+                }
+            },
+        ) from exc
+    if ctx_meta.get('truncated'):
+        params['_context_truncated'] = ctx_meta
 
     job, _reused = _enqueue_external_job(
         name=job_name,
@@ -250,6 +278,20 @@ async def openai_chat_completions(
         )
     status = final_job.get('status')
     if status == 'failed':
+        if is_context_overflow_job_snapshot(final_job):
+            raise HTTPException(
+                400,
+                detail={
+                    'error': {
+                        'message': final_job.get('error') or 'Context length exceeded',
+                        'type': 'invalid_request_error',
+                        'param': 'messages',
+                        'code': 'context_length_exceeded',
+                    },
+                    'job_id': job['id'],
+                    'status': 'failed',
+                },
+            )
         raise HTTPException(
             502,
             detail={

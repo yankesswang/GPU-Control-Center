@@ -1,8 +1,24 @@
 """Real Ollama execution. URLs are operator configuration, never caller input."""
 import json
+import os
 import time
 
 import httpx
+from .context_guard import (
+    ContextLengthExceededError,
+    clamp_max_tokens,
+    estimate_hardware_max_context,
+    estimate_prompt_tokens,
+    pick_auto_context_size,
+    resolve_overflow_policy,
+    truncate_params_to_context,
+)
+
+
+class MtpPrerequisiteError(RuntimeError):
+    def __init__(self, prerequisite: str, message: str):
+        super().__init__(message)
+        self.prerequisite = prerequisite
 
 
 class ExecutionUncertain(Exception):
@@ -233,20 +249,82 @@ def _to_ollama_messages(parameters: dict) -> list[dict]:
     return result_msgs
 
 
-def generate_ollama(client, job, report):
+def generate_ollama(client, job, report, *, host_metrics_snapshot: dict | None = None):
     model = job['model'].removeprefix('ollama:')
-    parameters = job.get('parameters', {})
+    parameters = dict(job.get('parameters', {}))
     keep_loaded = job.get('keep_model_loaded', False)
     has_messages = isinstance(parameters.get('messages'), list) and len(parameters['messages']) > 0
-    messages = _to_ollama_messages(parameters)
+    requested_max_tokens = int(parameters.get('max_tokens', 256))
+    est_prompt, min_prompt = estimate_prompt_tokens(parameters)
 
     raw_num_ctx = parameters.get('num_ctx')
+    adaptive_ollama_ctx: dict | None = None
     if isinstance(raw_num_ctx, int) and not isinstance(raw_num_ctx, bool) and raw_num_ctx > 0:
         num_ctx = raw_num_ctx
     else:
-        num_ctx = 4096 if has_messages else 2048
+        default_ctx = 4096 if has_messages else 2048
+        raw_env_cap = os.getenv('OLLAMA_AUTO_MAX_CTX', '').strip()
+        if raw_env_cap:
+            try:
+                auto_cap = max(default_ctx, int(raw_env_cap))
+            except ValueError:
+                auto_cap = 16384
+        elif isinstance(host_metrics_snapshot, dict) and host_metrics_snapshot.get('gpus'):
+            auto_cap = max(
+                default_ctx,
+                min(
+                    65536,
+                    estimate_hardware_max_context(
+                        host_metrics_snapshot,
+                        model_size_bytes=None,
+                        model_max_ctx=65536,
+                    ),
+                ),
+            )
+        else:
+            auto_cap = 16384
+        if est_prompt > default_ctx - 256:
+            num_ctx = pick_auto_context_size(
+                est_prompt,
+                requested_max_tokens,
+                default_ctx=default_ctx,
+                max_auto_ctx=auto_cap,
+            )
+            if num_ctx > default_ctx:
+                adaptive_ollama_ctx = {
+                    'adapted': True,
+                    'mode': 'ollama_auto_ctx',
+                    'previous_context_length': default_ctx,
+                    'context_length': num_ctx,
+                    'reason': f'依硬體狀態自動升檔 Ollama num_ctx {default_ctx:,}→{num_ctx:,}',
+                }
+        else:
+            num_ctx = default_ctx
 
-    options = {'num_predict': parameters.get('max_tokens', 256), 'num_ctx': num_ctx}
+    overflow_policy = resolve_overflow_policy(parameters)
+    if overflow_policy == 'truncate' and est_prompt > num_ctx - 32:
+        parameters, trim_meta = truncate_params_to_context(
+            parameters,
+            num_ctx,
+            reserve_output_tokens=min(requested_max_tokens, max(64, num_ctx // 4)),
+        )
+        parameters['_context_truncated'] = trim_meta
+        est_prompt, min_prompt = estimate_prompt_tokens(parameters)
+    elif min_prompt > num_ctx:
+        raise ContextLengthExceededError(
+            f'請求提示詞預估約 {est_prompt:,} tokens，超過 Ollama 模型 {model} 的上下文上限（num_ctx={num_ctx:,}）。'
+            f'請縮短輸入、調高 num_ctx，或設定 context_overflow="truncate"。',
+            estimated_tokens=est_prompt,
+            context_length=num_ctx,
+        )
+
+    effective_max_tokens, clamped_from = clamp_max_tokens(requested_max_tokens, est_prompt, num_ctx)
+    messages = _to_ollama_messages(parameters)
+
+    options = {'num_predict': effective_max_tokens, 'num_ctx': num_ctx}
+    draft_tokens = parameters.get('draft_num_predict')
+    if type(draft_tokens) is int and 0 <= draft_tokens <= 32:
+        options['draft_num_predict'] = draft_tokens
     for float_key in ('temperature', 'top_p', 'min_p', 'repeat_penalty', 'presence_penalty', 'frequency_penalty'):
         raw_val = parameters.get(float_key)
         if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
@@ -412,6 +490,14 @@ def generate_ollama(client, job, report):
         }
         if tool_calls:
             result_payload['tool_calls'] = tool_calls
+        if clamped_from is not None:
+            result_payload['max_tokens_clamped_from'] = clamped_from
+            result_payload['max_tokens_effective'] = effective_max_tokens
+        if isinstance(parameters.get('_context_truncated'), dict) and parameters['_context_truncated'].get('truncated'):
+            result_payload['context_truncated'] = True
+            result_payload['context_truncation'] = parameters['_context_truncated']
+        if adaptive_ollama_ctx is not None:
+            result_payload['adaptive_context'] = adaptive_ollama_ctx
         report(status='completed', progress=100, runtime_state=state,
                message='真實 Ollama 推論完成。', result=result_payload)
 

@@ -22,6 +22,11 @@ class LmStudioLoadConfig(BaseModel):
     context_length: int | None = Field(default=None, ge=256, le=262144)
     gpu_offload_ratio: float | None = Field(default=None, ge=0.0, le=1.0)
     eval_batch_size: int | None = Field(default=None, ge=16, le=8192)
+    parallel_slots: int | None = Field(default=None, ge=1, le=16)
+    mtp_draft_tokens: int | None = Field(default=None, ge=0, le=32, strict=True)
+    prompt_cache: bool | None = None
+    cache_reuse: int | None = Field(default=None, ge=0, le=8192)
+    kv_cache_ram_mb: int | None = Field(default=None, ge=0, le=65536)
     flash_attention: bool | None = None
     offload_kv_cache_to_gpu: bool | None = None
     kv_cache_quantization: Literal['f16', 'q8_0', 'q4_0'] | None = None

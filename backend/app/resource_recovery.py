@@ -80,7 +80,9 @@ def execute_resource_recovery(job, report, *, manager, comfyui_url, collect_metr
                 raise RuntimeError('Managed model slots are busy or unknown; nothing unloaded.')
         if manager.get_instance(model) is not instance:
             raise RuntimeError('Managed instance changed; nothing unloaded.')
-        manager.unload(model)
+        if manager.unload(model) is False:
+            # The manager refuses to stop a process that picked up a request after the /slots probe.
+            raise RuntimeError('Managed model became busy; nothing unloaded.')
     else:
         raise RuntimeError('Runtime does not support safe automatic recovery.')
     report(status='completed', progress=100, runtime_state={'phase': 'awaiting_resource_telemetry'},

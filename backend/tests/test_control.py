@@ -240,9 +240,9 @@ def test_real_model_catalog_input_and_partial_output(client, monkeypatch):
     assert response.status_code == 200
     assert client.get('/api/models').json()[0]['available'] is True
     assert client.post('/api/jobs', json={'name':'missing prompt', 'model':model['id']}).status_code == 422
-    job = new_job(client, model=model['id'], prompt='Hello', max_tokens=16)
+    job = new_job(client, model=model['id'], prompt='Hello', max_tokens=16, draft_num_predict=2)
     leased = claim(client, 'real-host')
-    assert leased['parameters'] == {'prompt':'Hello', 'max_tokens':16}
+    assert leased['parameters'] == {'prompt':'Hello', 'max_tokens':16, 'draft_num_predict':2}
     state = {'phase':'generating', 'text':'Actual partial output'}
     assert report(client, leased, runtime_state=state).status_code == 200
     assert client.get(f"/api/jobs/{job['id']}").json()['runtime_state'] == state
@@ -590,9 +590,150 @@ def test_discovery_failure_never_adds_host(client, remote_transport, scenario):
     assert client.get('/api/nodes').json() == []
 
 
+def test_ssh_setup_registers_host_without_services(client, remote_transport):
+    from app.models import Node
+    from app.remote_connections import worker_environment
+    from app.runtime_autostart import plan_remote_starts
+    _, mode = remote_transport
+    mode['value'] = 'refused'
+    port_given = client.post('/api/connections', json={'name': 'z890', 'url': 'worker.test:1234', 'ssh_setup': True})
+    assert port_given.status_code == 422
+    result = client.post('/api/connections', json={'name': 'z890', 'url': 'worker.test', 'ssh_setup': True})
+    assert result.status_code == 201, result.text
+    saved = result.json()
+    assert saved['connection_host'] == 'worker.test'
+    assert saved['connection_services'] == {}
+    assert saved['status'] == 'offline'
+    with app_db.Session() as db:
+        node = db.get(Node, 'z890')
+        assert node.default_runtime == 'lmstudio' and node.runtime_autostart
+        env = worker_environment(node)
+    assert env['LMSTUDIO_URL'] == 'http://127.0.0.1:1'
+    # Once SSH is paired and the worker reports in, autostart starts and registers LM Studio.
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone.utc)
+    plans = plan_remote_starts([{
+        'id': 'z890', 'connection_host': 'worker.test', 'connection_services': {},
+        'default_runtime': 'lmstudio', 'runtime_autostart': True, 'maintenance': False,
+        'metrics': {}, 'last_seen': now, 'ssh_connected': True,
+    }], now - timedelta(seconds=20))
+    assert plans == [{'node_id': 'z890', 'host': 'worker.test', 'runtime': 'lmstudio', 'port': 1234, 'bind': '0.0.0.0',
+                      'register_url': 'http://worker.test:1234'}]
+
+
+def test_rediscover_adds_new_services_and_keeps_known_ones(client, remote_transport):
+    from app.models import Node
+    _, mode = remote_transport
+    mode['value'] = 'refused'
+    assert client.post('/api/connections', json={'name': 'z890', 'url': 'worker.test', 'ssh_setup': True}).status_code == 201
+    with app_db.Session.begin() as db:
+        db.get(Node, 'z890').connection_services = {'llamacpp': 'http://worker.test:8080'}
+    # Nothing reachable: known services stay.
+    res = client.post('/api/nodes/z890/connections/rediscover')
+    assert res.status_code == 200, res.text
+    assert res.json()['added'] == [] and res.json()['node']['connection_services'] == {'llamacpp': 'http://worker.test:8080'}
+    # ComfyUI and the others came up later: they are added, llama.cpp keeps its URL.
+    mode['value'] = 'online'
+    res = client.post('/api/nodes/z890/connections/rediscover').json()
+    assert res['added'] == ['comfyui', 'lmstudio', 'ollama', 'vllm']
+    assert res['node']['connection_services']['comfyui'] == 'http://worker.test:8188'
+    assert res['node']['connection_services']['llamacpp'] == 'http://worker.test:8080'
+    assert client.post('/api/nodes/missing/connections/rediscover').status_code == 404
+
+
+def test_retest_probes_registered_services_without_unlock(client, remote_transport):
+    _, mode = remote_transport
+    mode['value'] = 'refused'
+    assert client.post('/api/connections', json={'name': 'retest', 'url': 'worker.test', 'password': 'host-pass', 'ssh_setup': True}).status_code == 201
+    from app.models import Node
+    with app_db.Session.begin() as db:
+        db.get(Node, 'retest').connection_services = {'llamacpp': 'http://worker.test:8080'}
+    # Password-protected, still locked: a retest changes nothing, so it needs no unlock.
+    res = client.post('/api/nodes/retest/connections/retest')
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body['reachable'] is False and body['ssh'] == {'attempted': False, 'connected': False, 'code': None}
+    mode['value'] = 'online'
+    body = client.post('/api/nodes/retest/connections/retest').json()
+    assert body['reachable'] is True and [c['provider'] for c in body['checks']] == ['llamacpp']
+    assert client.post('/api/nodes/missing/connections/retest').status_code == 404
+
+
+def test_rediscover_requires_unlock_on_protected_host(client, remote_transport):
+    assert client.post('/api/connections', json={'name': 'locked', 'url': 'worker.test', 'password': 'host-pass'}).status_code == 201
+    res = client.post('/api/nodes/locked/connections/rediscover')
+    assert res.status_code == 403 and res.headers.get('X-Host-Auth-Required') == 'true'
+
+
 @pytest.mark.parametrize('url', ['file:///etc/passwd', 'ftp://host', 'http://user:secret@host', 'http://host/path', 'http://host?token=secret', 'http://host/#fragment', 'http://host:99999'])
 def test_discovery_rejects_invalid_origin(client, url):
     assert client.post('/api/connections/test', json={'url': url}).status_code == 422
+
+
+def test_remote_address_update_preserves_host_and_rejects_stale_worker(client, remote_transport):
+    from app.models import Node
+
+    assert client.post('/api/connections', json={
+        'name': 'moving-host', 'url': '10.8.22.92',
+    }).status_code == 201
+    assert client.patch('/api/nodes/moving-host/name', json={'name': 'Lab GPU'}).status_code == 200
+    with app_db.Session.begin() as db:
+        node = db.get(Node, 'moving-host')
+        node.connection_services = {'lmstudio': 'https://10.8.22.92:4321'}
+        node.ssh_username, node.ssh_port, node.ssh_auto_connect = 'gpu', 2222, True
+
+    heartbeat = {'name': 'moving-host', 'mode': 'host', 'capabilities': ['lmstudio:remote'],
+                 'metrics': {'remote': True, 'lmstudio': {'status': 'online'}}}
+    old_headers = {**AUTH, 'X-Remote-Host': '10.8.22.92'}
+    assert client.put('/api/agent/nodes/moving-host', headers=old_headers, json=heartbeat).status_code == 200
+    update = client.patch('/api/nodes/moving-host/connections/address', json={'address': '2001:db8::12'})
+    assert update.status_code == 200, update.text
+    saved = update.json()
+    assert saved['id'] == 'moving-host'
+    assert saved['name'] == 'Lab GPU'
+    assert saved['connection_host'] == '2001:db8::12'
+    assert saved['connection_services'] == {'lmstudio': 'https://[2001:db8::12]:4321'}
+    assert saved['status'] == 'offline'
+    assert saved['capabilities'] == []
+    assert saved['ssh_telemetry']['port'] == 2222
+    assert saved['ssh_telemetry']['auto_connect']
+    assert client.put('/api/agent/nodes/moving-host', headers=old_headers, json=heartbeat).status_code == 409
+    assert client.put('/api/agent/nodes/moving-host', headers=AUTH, json=heartbeat).status_code == 409
+    new_headers = {**AUTH, 'X-Remote-Host': '2001:db8::12'}
+    assert client.post('/api/agent/nodes/moving-host/claim', headers=new_headers).json()['job'] is None
+    assert client.put('/api/agent/nodes/moving-host', headers=new_headers, json=heartbeat).status_code == 200
+    assert client.post('/api/agent/nodes/moving-host/claim', headers=old_headers).json()['job'] is None
+    assert client.get('/api/nodes').json()[0]['status'] == 'online'
+
+
+def test_remote_address_update_checks_password_duplicates_and_active_jobs(client, remote_transport):
+    from app.models import Node
+
+    for name, address in [('protected', '10.8.22.92'), ('other', '10.8.22.93')]:
+        body = {'name': name, 'url': address}
+        if name == 'protected':
+            body['password'] = 'test-password'
+        assert client.post('/api/connections', json=body).status_code == 201
+
+    path = '/api/nodes/protected/connections/address'
+    valid_password = {'operation_password': 'test-password'}
+    assert client.patch(path, json={'address': '10.8.22.94'}).status_code == 403
+    assert client.patch(path, json={'address': '10.8.22.94:1234', **valid_password}).status_code == 422
+    assert client.patch(path, json={'address': '10.8.22.93', **valid_password}).status_code == 409
+    active = new_job(client, model='demo:progress', steps=5)
+    with app_db.Session.begin() as db:
+        job = db.get(Job, active['id'])
+        job.node_id, job.status = 'protected', 'unknown'
+    blocked = client.patch(path, json={'address': '10.8.22.94', **valid_password})
+    assert blocked.status_code == 409
+    assert blocked.json()['detail']['code'] == 'host_address_busy'
+    with app_db.Session.begin() as db:
+        assert db.get(Node, 'protected').connection_host == '10.8.22.92'
+        db.get(Job, active['id']).status = 'completed'
+    saved = client.patch(path, json={'address': 'gpu-lab.test', **valid_password})
+    assert saved.status_code == 200, saved.text
+    assert saved.json()['connection_host'] == 'gpu-lab.test'
+
 
 
 def test_add_remote_connection_persists_and_uses_central_slot(client, remote_transport):

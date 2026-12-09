@@ -5,6 +5,7 @@ from sqlalchemy import select
 
 from .. import cluster_service, job_service
 from .. import db as database
+from ..context_guard import ContextLengthExceededError, preflight_validate_context
 from ..errors import ApiError
 from ..job_records import job_queue_order, public_job_dict, record
 from ..models import (
@@ -13,6 +14,8 @@ from ..models import (
 from ..scheduler import (
     check_admission,
     compute_cache_routing_keys,
+    equivalent_llm_candidates,
+    model_family_key,
     normalize_model_key,
     pick_best_candidate_model,
 )
@@ -53,6 +56,17 @@ def create_job(body: JobInput):
             raise HTTPException(422, 'A prompt is required for ComfyUI image generation')
         cleaned_fallbacks: list[str] = []
     else:
+        if body.model in catalog and catalog[body.model].get('model_type', 'llm') == 'llm' and catalog[body.model].get('runtime') in ('ollama', 'lmstudio', 'vllm', 'llamacpp'):
+            equivalents = equivalent_llm_candidates(body.model, catalog)
+            if len(equivalents) > 1:
+                candidate_models = equivalents
+                with database.Session() as db:
+                    resolved_model = pick_best_candidate_model(
+                        db,
+                        candidate_models,
+                        source=body.source,
+                        preferred_node_id=body.preferred_node_id.strip() if body.preferred_node_id else None,
+                    )
         if body.model not in catalog:
             req = body.model.strip()
             if req.lower() == 'auto':
@@ -73,6 +87,7 @@ def create_job(body: JobInput):
                     and (
                         req in {m.get('name'), m.get('display_name'), m.get('runtime_model')}
                         or (req_norm and normalize_model_key(m.get('id')) == req_norm)
+                        or (req_norm and model_family_key(m.get('id')) == model_family_key(req))
                     )
                 ]
             if not matched_specs:
@@ -205,6 +220,10 @@ def create_job(body: JobInput):
                     params['stop'] = body.stop
                 if body.num_ctx is not None:
                     params['num_ctx'] = body.num_ctx
+                if body.draft_num_predict is not None:
+                    params['draft_num_predict'] = body.draft_num_predict
+                if body.context_overflow is not None:
+                    params['context_overflow'] = body.context_overflow
                 if body.reasoning_effort is not None:
                     params['reasoning_effort'] = body.reasoning_effort
                 if body.think is not None:
@@ -225,6 +244,16 @@ def create_job(body: JobInput):
             if body.session_id and body.session_id.strip():
                 params['session_id'] = body.session_id.strip()
             if not is_comfy:
+                try:
+                    params, ctx_meta = preflight_validate_context(
+                        db,
+                        candidate_models or [resolved_model],
+                        params,
+                    )
+                except ContextLengthExceededError as exc:
+                    raise ApiError(400, 'context_length_exceeded', str(exc)) from exc
+                if ctx_meta.get('truncated'):
+                    params['_context_truncated'] = ctx_meta
                 cache_keys = compute_cache_routing_keys(params)
                 if cache_keys.get('session_hash') or cache_keys.get('prefix_hashes'):
                     params['cache_routing'] = cache_keys

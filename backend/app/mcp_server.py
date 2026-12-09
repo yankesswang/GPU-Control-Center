@@ -267,6 +267,9 @@ def _compact_node(node: dict[str, Any], active_jobs_by_node: dict[str, list[dict
             'loaded_models': [m.get('name') for m in (comfy.get('loaded_models') or comfy.get('active_models') or [])],
         }
     holders = active_jobs_by_node.get(node['id']) or []
+    disk_free_b = metrics.get('disk_free_bytes')
+    disk_used_b = metrics.get('disk_used_bytes')
+    disk_total_b = metrics.get('disk_total_bytes')
     return {
         'id': node['id'],
         'name': node['name'],
@@ -281,6 +284,12 @@ def _compact_node(node: dict[str, Any], active_jobs_by_node: dict[str, list[dict
         'cpu_percent': metrics.get('cpu_percent'),
         'ram_percent': metrics.get('ram_percent'),
         'ram_total_gb': metrics.get('ram_total_gb'),
+        'disk_percent': metrics.get('disk_percent'),
+        'disk_free_gb': round(disk_free_b / 1024**3, 2) if isinstance(disk_free_b, (int, float)) else None,
+        'disk_used_gb': round(disk_used_b / 1024**3, 2) if isinstance(disk_used_b, (int, float)) else None,
+        'disk_total_gb': round(disk_total_b / 1024**3, 2) if isinstance(disk_total_b, (int, float)) else None,
+        'disk_inode_percent': metrics.get('disk_inode_percent'),
+        'disk_volumes': metrics.get('disk_volumes') if isinstance(metrics.get('disk_volumes'), list) else [],
         'gpus': gpus_out,
         'runtimes': runtimes,
         'active_job': holders[0] if holders else None,
@@ -497,6 +506,7 @@ async def run_inference(
     seed: Annotated[int, Field(ge=0, le=2147483647)] | None = None,
     stop: str | list[str] | None = None,
     num_ctx: Annotated[int, Field(ge=256, le=262144)] | None = None,
+    draft_num_predict: Annotated[int, Field(ge=0, le=32, strict=True)] | None = None,
     reasoning_effort: Literal['off', 'on', 'low', 'medium', 'high'] | None = None,
     think: bool | None = None,
     name: Annotated[str, Field(min_length=1, max_length=120)] = 'Agent inference',
@@ -513,6 +523,7 @@ async def run_inference(
     """Submit a text inference prompt through the central dynamic GPU scheduler, wait for completion, and return the generated text.
 
     If `model` is omitted, automatically picks an available LLM matching an online host's preferred runtime.
+    For compatible Ollama models, `draft_num_predict` sets the draft token count (0 disables drafting).
     Optional LM Studio / LLM sampling parameters (`system_prompt`, `temperature`, `top_p`, `top_k`, `min_p`, `repeat_penalty`, `presence_penalty`, `frequency_penalty`, `seed`, `stop`, `num_ctx`, `reasoning_effort`, `think`) tune generation.
     Optional scheduling hints (`sla_class`, `deadline_seconds`, `preferred_node_id`, `fallback_models`, `allow_defer`) guide dynamic routing.
     If the job does not finish within `timeout_seconds`, it remains queued/running and its job_id + wait explanation are returned.
@@ -540,6 +551,7 @@ async def run_inference(
         ('seed', seed),
         ('stop', stop),
         ('num_ctx', num_ctx),
+        ('draft_num_predict', draft_num_predict),
         ('reasoning_effort', reasoning_effort),
         ('think', think),
     ):
@@ -576,6 +588,7 @@ async def submit_job(
     seed: Annotated[int, Field(ge=0, le=2147483647)] | None = None,
     stop: str | list[str] | None = None,
     num_ctx: Annotated[int, Field(ge=256, le=262144)] | None = None,
+    draft_num_predict: Annotated[int, Field(ge=0, le=32, strict=True)] | None = None,
     reasoning_effort: Literal['off', 'on', 'low', 'medium', 'high'] | None = None,
     think: bool | None = None,
     source: Annotated[str, Field(min_length=1, max_length=80)] = 'mcp',
@@ -587,7 +600,10 @@ async def submit_job(
     fallback_models: list[str] | None = None,
     allow_defer: bool | None = None,
 ) -> dict[str, Any]:
-    """Queue inference on an exact model id from list_models or list_resources. Real LLM models require a prompt. Returns immediately."""
+    """Queue inference on an exact model id from list_models or list_resources. Real LLM models require a prompt. Returns immediately.
+
+    For compatible Ollama models, `draft_num_predict` sets the draft token count (0 disables drafting).
+    """
     require_role('infer')
     payload: dict[str, Any] = dict(
         name=name,
@@ -610,6 +626,7 @@ async def submit_job(
         ('seed', seed),
         ('stop', stop),
         ('num_ctx', num_ctx),
+        ('draft_num_predict', draft_num_predict),
         ('reasoning_effort', reasoning_effort),
         ('think', think),
     ):
@@ -764,6 +781,7 @@ async def chat(
     seed: Annotated[int, Field(ge=0, le=2147483647)] | None = None,
     stop: str | list[str] | None = None,
     num_ctx: Annotated[int, Field(ge=256, le=262144)] | None = None,
+    draft_num_predict: Annotated[int, Field(ge=0, le=32, strict=True)] | None = None,
     reasoning_effort: Literal['off', 'on', 'low', 'medium', 'high'] | None = None,
     think: bool | None = None,
     session_id: Annotated[str, Field(max_length=128)] | None = None,
@@ -784,6 +802,7 @@ async def chat(
     Append the returned `text` as an assistant turn to continue the conversation. Reuse the same `session_id`
     across turns so the scheduler can prefer the host that already holds this conversation's KV cache.
     If `model` is omitted, an available LLM is picked automatically.
+    For compatible Ollama models, `draft_num_predict` sets the draft token count (0 disables drafting).
     """
     require_role('infer')
     cleaned: list[dict[str, str]] = []
@@ -813,6 +832,7 @@ async def chat(
         ('seed', seed),
         ('stop', stop),
         ('num_ctx', num_ctx),
+        ('draft_num_predict', draft_num_predict),
         ('reasoning_effort', reasoning_effort),
         ('think', think),
         ('sla_class', sla_class),
@@ -1038,7 +1058,7 @@ async def manage_model(
 ) -> dict[str, Any]:
     """Load or unload a model on a specific host through the central queue. Requires 'admin' role.
 
-    Supports optional `gpu_indices`, `replace=True`, LM Studio `load_config` (`context_length`, `gpu_offload_ratio`, `eval_batch_size`, `flash_attention`, `offload_kv_cache_to_gpu`, `kv_cache_quantization`, `keep_model_in_memory`, `try_mmap`, `seed`), and ComfyUI options (`weight_dtype`, `clip_type`, `clip_device`).
+    Supports optional `gpu_indices`, `replace=True`, LM Studio / direct llama-server `load_config` (`context_length`, `gpu_offload_ratio`, `eval_batch_size`, `parallel_slots`, `mtp_draft_tokens`, `prompt_cache`, `cache_reuse`, `kv_cache_ram_mb`, `flash_attention`, `offload_kv_cache_to_gpu`, `kv_cache_quantization`, `keep_model_in_memory`, `try_mmap`, `seed`), and ComfyUI options (`weight_dtype`, `clip_type`, `clip_device`).
     If the host has operation-password protection enabled, pass `host_password` to unlock via the sanctioned auth API.
     """
     require_role('admin')

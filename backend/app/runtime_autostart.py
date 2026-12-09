@@ -1,17 +1,25 @@
-"""Start a host's preferred LLM runtime (LM Studio or Ollama) when it is offline.
+"""Start a host's preferred LLM runtime (LM Studio, Ollama or llama.cpp) when it is offline.
 
 Local hosts: the native agent launches the runtime itself.
 Remote hosts: the central API runs a fixed start command over the host's
 existing SSH telemetry session. Workers never get SSH access.
+When LM Studio cannot start on a remote Linux/macOS host (no app or daemon,
+e.g. an AppImage install without a desktop session), the API starts a
+llama.cpp router there instead: LM Studio's bundled llama-server serving the
+GGUF models LM Studio downloaded, behind a per-host API key.
 Every attempt is rate-limited per host so a broken install cannot loop.
 """
 from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
+import hmac
 import ipaddress
 import logging
+import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -23,8 +31,9 @@ from urllib.parse import urlsplit
 
 log = logging.getLogger(__name__)
 
-AUTOSTART_RUNTIMES = ('lmstudio', 'ollama')
-DEFAULT_PORTS = {'lmstudio': 1234, 'ollama': 11434}
+AUTOSTART_RUNTIMES = ('lmstudio', 'ollama', 'llamacpp')
+DEFAULT_PORTS = {'lmstudio': 1234, 'ollama': 11434, 'llamacpp': 8080}
+LOCAL_AUTOSTART_RUNTIMES = ('lmstudio', 'ollama')  # The native agent runs llama.cpp itself (direct_llama).
 COOLDOWN_S = 90.0
 LOOP_INTERVAL_S = 10.0
 LOCAL_START_TIMEOUT_S = 90
@@ -33,6 +42,18 @@ REMOTE_START_TIMEOUT_S = 90
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def llamacpp_router_key(node_id: str) -> str | None:
+    """The API key of the llama.cpp router GCC starts on a remote host.
+
+    Derived from AGENT_TOKEN, which the API and its remote workers share, so it
+    is never stored and never crosses a command line.
+    """
+    secret = os.getenv('AGENT_TOKEN', '')
+    if not secret:
+        return None
+    return hmac.new(secret.encode(), b'gcc-llamacpp-router:' + node_id.encode(), hashlib.sha256).hexdigest()
 
 
 def runtime_is_up(runtime: str, metrics: dict | None) -> bool:
@@ -185,7 +206,7 @@ class LocalAutostart:
         if not settings or not settings.get('runtime_autostart'):
             return
         runtime = settings.get('default_runtime')
-        if runtime not in AUTOSTART_RUNTIMES or runtime_is_up(runtime, metrics):
+        if runtime not in LOCAL_AUTOSTART_RUNTIMES or runtime_is_up(runtime, metrics):
             return
         if not self._busy.acquire(blocking=False):
             return
@@ -275,10 +296,14 @@ def plan_remote_starts(nodes: list[dict], fresh_after: datetime) -> list[dict]:
         if runtime_is_up(runtime, node['metrics']):
             continue
         services = dict(node['connection_services'] or {})
+        llamacpp = (node['metrics'] or {}).get('llamacpp')
+        if (runtime == 'lmstudio' and 'llamacpp' in services and runtime_is_up('llamacpp', node['metrics'])
+                and isinstance(llamacpp, dict) and llamacpp.get('router')):
+            continue  # The fallback router already serves LM Studio's models.
         url = services.get(runtime) or remote_service_url(node['connection_host'], runtime)
         _, port = url_host_port(url, runtime)
         plans.append({
-            'node_id': node['id'], 'runtime': runtime, 'port': port,
+            'node_id': node['id'], 'host': node['connection_host'], 'runtime': runtime, 'port': port,
             'bind': remote_bind_address(node['connection_host']),
             'register_url': None if runtime in services else url,
         })
@@ -306,15 +331,106 @@ def _register_service(node_id: str, runtime: str, url: str) -> None:
     from .models import Node
     with database.Session.begin() as db:
         node = db.get(Node, node_id, with_for_update=True)
-        if node and runtime not in (node.connection_services or {}):
+        if node and node.connection_host == urlsplit(url).hostname and runtime not in (node.connection_services or {}):
             # Reassign so SQLAlchemy sees the JSON change; the worker supervisor restarts on it.
             node.connection_services = {**(node.connection_services or {}), runtime: url}
+
+
+def remote_router_command(platform: str) -> str:
+    if platform not in ('linux', 'darwin'):
+        return 'echo UNSUPPORTED'  # Windows hosts: no router fallback yet.
+    program = Path(__file__).with_name('remote_llama_router.py').read_text(encoding='utf-8')
+    return 'python3 -c ' + shlex.quote(program)
+
+
+def start_remote_router(node_id: str, bind: str, port: int) -> tuple[str, str | None]:
+    """Start GCC's llama.cpp router on a connected remote host. Returns (result, detail)."""
+    from . import ssh_telemetry as ssh_mod
+    key = llamacpp_router_key(node_id)
+    if key is None:
+        return 'failed', 'AGENT_TOKEN is not set'
+    params = json.dumps({'bind': bind, 'port': int(port), 'api_key': key}).encode()
+    try:
+        output = ssh_mod.ssh_telemetry.run_command(
+            node_id, remote_router_command, REMOTE_START_TIMEOUT_S, stdin_data=params,
+        ).decode('utf-8', 'replace').strip()
+    except Exception as exc:  # SSH errors may echo remote text; keep only the type.
+        return 'failed', type(exc).__name__
+    if output == 'OK':
+        return 'started', None
+    if output in ('NOT_INSTALLED', 'UNSUPPORTED'):
+        return 'not_installed', output.lower()
+    if output == 'NO_MODELS':
+        return 'failed', 'no GGUF models found'
+    # The script prints only fixed tokens; never relay anything else.
+    reason = output[len('FAILED '):] if output.startswith('FAILED ') else ''
+    return 'failed', reason if reason in ('bad_input', 'exited', 'timeout') else None
+
+
+INSTANCE_ACTIONS = ('instances', 'instance_load', 'instance_unload')
+INSTANCE_TIMEOUT_S = 60
+
+
+def remote_instance_action(node_id: str, host: str, action: str, *, model: str | None = None,
+                           gpu_indices: list[int] | None = None, context_length: int | None = None,
+                           replica: bool = False, parallel_slots: int | None = None,
+                           kv_cache_quantization: str | None = None, flash_attention: bool | None = None) -> dict:
+    """List, load or unload GCC's per-GPU llama-server instances on a connected remote host over SSH."""
+    from . import ssh_telemetry as ssh_mod
+    if action not in INSTANCE_ACTIONS:
+        raise ValueError('unsupported instance action')
+    key = llamacpp_router_key(node_id)
+    if key is None:
+        return {'ok': False, 'error': 'agent_token_missing'}
+    params: dict = {'action': action, 'bind': remote_bind_address(host), 'api_key': key}
+    if model is not None:
+        params['model'] = model
+    if gpu_indices:
+        params['gpu_indices'] = [int(i) for i in gpu_indices]
+    if context_length is not None:
+        params['context_length'] = int(context_length)
+    if replica:
+        params['replica'] = True
+    if parallel_slots is not None:
+        params['parallel_slots'] = int(parallel_slots)
+    if kv_cache_quantization is not None:
+        params['kv_cache_quantization'] = kv_cache_quantization
+    if flash_attention is not None:
+        params['flash_attention'] = bool(flash_attention)
+    output = ssh_mod.ssh_telemetry.run_command(
+        node_id, remote_router_command, INSTANCE_TIMEOUT_S, stdin_data=json.dumps(params).encode(),
+    ).decode('utf-8', 'replace').strip()
+    if output == 'UNSUPPORTED':
+        return {'ok': False, 'error': 'unsupported_platform'}
+    try:
+        data = json.loads(output.splitlines()[-1]) if output else None
+    except ValueError:
+        data = None
+    if not isinstance(data, dict):
+        return {'ok': False, 'error': 'invalid_response'}
+    return data
+
+
+def _start_router_for(node_id: str, host: str, requested: str) -> bool:
+    """Start the router and register its URL; records the outcome under ``requested``."""
+    port = DEFAULT_PORTS['llamacpp']
+    result, detail = start_remote_router(node_id, remote_bind_address(host), port)
+    if result != 'started':
+        remote_throttle.record(node_id, requested, result, detail)
+        return False
+    _register_service(node_id, 'llamacpp', remote_service_url(host, 'llamacpp'))
+    remote_throttle.record(node_id, requested, 'started', 'llamacpp_router' if requested != 'llamacpp' else None)
+    log.info('Started llama.cpp router on remote host %s', node_id)
+    return True
 
 
 def execute_remote_start(plan: dict) -> None:
     from . import ssh_telemetry as ssh_mod
     node_id, runtime = plan['node_id'], plan['runtime']
     remote_throttle.record(node_id, runtime, 'starting')
+    if runtime == 'llamacpp':
+        _start_router_for(node_id, plan['host'], runtime)
+        return
     try:
         output = ssh_mod.ssh_telemetry.run_command(
             node_id, lambda platform: remote_start_command(platform, runtime, plan['bind'], plan['port']),
@@ -323,11 +439,12 @@ def execute_remote_start(plan: dict) -> None:
     except Exception as exc:  # SSH errors may echo remote text; keep only the type.
         remote_throttle.record(node_id, runtime, 'failed', type(exc).__name__)
         return
-    if 'NOT_INSTALLED' in output:
-        remote_throttle.record(node_id, runtime, 'not_installed')
-        return
     if 'OK' not in output:
-        remote_throttle.record(node_id, runtime, 'failed')
+        # LM Studio's CLI cannot start without its app or daemon; serve its models with llama.cpp instead.
+        if runtime == 'lmstudio' and _start_router_for(node_id, plan['host'], runtime):
+            return
+        if runtime != 'lmstudio':
+            remote_throttle.record(node_id, runtime, 'not_installed' if 'NOT_INSTALLED' in output else 'failed')
         return
     if plan['register_url']:
         _register_service(node_id, runtime, plan['register_url'])
@@ -335,11 +452,34 @@ def execute_remote_start(plan: dict) -> None:
     log.info('Autostarted %s on remote host %s', runtime, node_id)
 
 
+# Remote routers this API process has re-run the start script for. A router that stays up across a deploy
+# would otherwise keep the old preset (models, GPUs, resident-model cap) until it next goes down.
+_routers_synced: set[str] = set()
+
+
+def plan_router_syncs(nodes: list[dict], fresh_after: datetime, synced: set[str]) -> list[dict]:
+    """Pure selection: running GCC routers not yet re-synced by this process (the script is a no-op if unchanged)."""
+    plans = []
+    for node in nodes:
+        llamacpp = (node['metrics'] or {}).get('llamacpp')
+        if (node['id'] in synced or node['maintenance'] or not node['ssh_connected'] or node['last_seen'] < fresh_after
+                or not isinstance(llamacpp, dict) or not llamacpp.get('router')
+                or not runtime_is_up('llamacpp', node['metrics'])):
+            continue
+        plans.append({'node_id': node['id'], 'host': node['connection_host'], 'runtime': 'llamacpp'})
+    return plans
+
+
 def remote_autostart_tick() -> None:
     from datetime import timedelta
     fresh_after = datetime.now(timezone.utc) - timedelta(seconds=20)
-    for plan in plan_remote_starts(_remote_nodes_snapshot(), fresh_after):
+    nodes = _remote_nodes_snapshot()
+    for plan in plan_remote_starts(nodes, fresh_after):
         if remote_throttle.claim(plan['node_id']):
+            threading.Thread(target=execute_remote_start, args=(plan,), daemon=True).start()
+    for plan in plan_router_syncs(nodes, fresh_after, _routers_synced):
+        if remote_throttle.claim(plan['node_id']):
+            _routers_synced.add(plan['node_id'])
             threading.Thread(target=execute_remote_start, args=(plan,), daemon=True).start()
 
 

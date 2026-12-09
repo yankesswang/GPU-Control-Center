@@ -174,6 +174,10 @@ def explain_job_scheduling(db, job_id: str, *, now_ts: datetime | None = None) -
             reason = 'nodes_blocked'
             summary = f"有空閒主機但觸發系統保護條件（{'、'.join(guards)}），任務目前自動暫緩。"
             decision_action = 'deferred'
+        elif compatible and all('context_length_exceeded' in n['blockers'] for n in compatible):
+            reason = 'context_length_exceeded'
+            summary = '提示詞長度超過所有相容主機目前載入的上下文上限（Context Length），請縮短輸入、調高模型 Context Length 或啟用 context_overflow="truncate"。'
+            decision_action = 'context_length_exceeded'
         else:
             reason, summary = 'nodes_blocked', '符合能力的主機目前無法接單，請查看各主機的阻擋原因。'
             decision_action = 'waiting_slot'
@@ -416,10 +420,13 @@ def build_scheduler_state(db, *, decision_limit: int = 30, now_ts: datetime | No
             'node_id': st.node.id,
             'name': st.node.name,
             'mode': st.node.mode,
+            'is_remote': st.is_remote,
             'online': st.online,
             'maintenance': st.maintenance,
             'ready_slot': st.ready_slot,
             'ready_gpu_slot': st.ready_gpu_slot,
+            'ready_batch_slot': st.ready_batch_slot,
+            'warm_model_slots': dict(st.warm_model_slots),
             'gpu_slots_total': len(st.gpu_slots),
             'occupied_gpu_indices': sorted(st.occupied_gpu_indices),
             'free_gpu_indices': list(st.free_gpu_indices),
@@ -456,6 +463,9 @@ def build_scheduler_state(db, *, decision_limit: int = 30, now_ts: datetime | No
             'ram_available_gb': st.ram_available_gb,
             'ram_used_pct': st.ram_used_pct,
             'memory_psi_some_avg10': st.memory_psi_some_avg10,
+            'disk_used_pct': st.disk_used_pct,
+            'disk_free_gb': st.disk_free_gb,
+            'disk_total_gb': st.disk_total_gb,
             'resource_guard_blockers': st.resource_guard_blockers,
             'resource_recovery_supported': 'resource.recovery' in (st.node.capabilities or []),
             'health_notes': st.health_notes,

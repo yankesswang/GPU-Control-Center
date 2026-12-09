@@ -173,6 +173,119 @@ def collect_memory_psi() -> float | None:
     return None
 
 
+_IGNORED_FSTYPES = frozenset({
+    'squashfs', 'tmpfs', 'devtmpfs', 'overlay', 'efivarfs', 'proc', 'sysfs',
+    'cgroup', 'cgroup2', 'debugfs', 'tracefs', 'securityfs', 'pstore',
+    'mqueue', 'hugetlbfs', 'fusectl', 'configfs', 'autofs', 'devpts',
+    'ramfs', 'nsfs', 'rpc_pipefs', 'binfmt_misc', 'iso9660', 'udf',
+})
+_IGNORED_MOUNT_PREFIXES = (
+    '/snap/', '/run/', '/proc', '/sys', '/dev', '/boot/efi',
+    '/var/lib/docker/', '/var/lib/containerd/',
+)
+_MAX_DISK_VOLUMES = 12
+
+
+def _collect_inode_percent(path: str) -> float | None:
+    """POSIX inode utilization percentage; None on platforms without statvfs or synthetic FS."""
+    statvfs_fn = getattr(os, 'statvfs', None)
+    if not callable(statvfs_fn):
+        return None
+    try:
+        st = statvfs_fn(path)
+        if st.f_files > 0:
+            used_inodes = max(0, st.f_files - st.f_ffree)
+            return round(min(100.0, max(0.0, 100.0 * used_inodes / st.f_files)), 1)
+    except OSError:
+        pass
+    return None
+
+
+def _is_relevant_mount(mountpoint: str, fstype: str, system_root: str) -> bool:
+    if mountpoint == system_root:
+        return True
+    ft = (fstype or '').lower()
+    if ft in _IGNORED_FSTYPES:
+        return False
+    if sys.platform == 'darwin' and mountpoint.startswith('/System/Volumes/') and mountpoint != '/System/Volumes/Data':
+        return False
+    if any(mountpoint == p.rstrip('/') or mountpoint.startswith(p) for p in _IGNORED_MOUNT_PREFIXES):
+        return False
+    return True
+
+
+def collect_disk_volumes(system_root: str | None = None, *, root_usage: Any = None) -> list[dict[str, Any]]:
+    """Collect local mounted filesystem usage, system root first, capped at 12 volumes."""
+    root = system_root or os.path.abspath(os.sep)
+    volumes: list[dict[str, Any]] = []
+    seen_devs: set[Any] = set()
+    seen_mounts: set[str] = set()
+
+    def _add_mount(mount: str, device: str, fstype: str, is_system: bool, preloaded_usage: Any = None) -> bool:
+        if mount in seen_mounts or len(volumes) >= _MAX_DISK_VOLUMES:
+            return False
+        try:
+            st_dev = os.stat(mount).st_dev
+        except OSError:
+            st_dev = None
+        if not is_system and st_dev is not None and st_dev in seen_devs:
+            return False
+        if preloaded_usage is not None:
+            usage = preloaded_usage
+        else:
+            try:
+                usage = psutil.disk_usage(mount)
+            except OSError:
+                return False
+        total = getattr(usage, 'total', None)
+        used = getattr(usage, 'used', None)
+        free = getattr(usage, 'free', None)
+        pct = getattr(usage, 'percent', None)
+        if not isinstance(total, (int, float)) or total <= 0:
+            return False
+        # Skip tiny non-system helper partitions (e.g. /boot < 2 GiB)
+        if not is_system and total < 2 * 1024**3:
+            return False
+        seen_mounts.add(mount)
+        if st_dev is not None:
+            seen_devs.add(st_dev)
+        entry: dict[str, Any] = {
+            'mount': mount[:160],
+            'device': (device or '')[:120],
+            'fstype': (fstype or '')[:32],
+            'total_bytes': int(total),
+            'used_bytes': int(used) if isinstance(used, (int, float)) else None,
+            'free_bytes': int(free) if isinstance(free, (int, float)) else None,
+            'percent': round(float(pct), 1) if isinstance(pct, (int, float)) else None,
+            'is_system': is_system,
+        }
+        inode_pct = _collect_inode_percent(mount)
+        if inode_pct is not None:
+            entry['inode_percent'] = inode_pct
+        volumes.append(entry)
+        return True
+
+    try:
+        parts = psutil.disk_partitions(all=False)
+    except OSError:
+        parts = []
+
+    # Match system root first so it always appears at index 0; if system usage lacks capacity details, skip partition scan.
+    root_part = next((p for p in parts if os.path.abspath(p.mountpoint) == root), None)
+    if not _add_mount(root, root_part.device if root_part else '', root_part.fstype if root_part else '', True, preloaded_usage=root_usage):
+        return volumes
+
+    for p in parts:
+        mp = p.mountpoint
+        if not mp or os.path.abspath(mp) == root:
+            continue
+        if not _is_relevant_mount(mp, p.fstype, root):
+            continue
+        _add_mount(mp, p.device, p.fstype, False)
+
+    return volumes
+
+
 def collect_host_metrics() -> dict[str, Any]:
     """Collect host CPU, memory, disk, and GPU telemetry across Linux, macOS, and Windows."""
     memory = psutil.virtual_memory()
@@ -204,13 +317,16 @@ def collect_host_metrics() -> dict[str, Any]:
     except (AttributeError, OSError):
         pass
 
+    system_root = os.path.abspath(os.sep)
     disk_percent = None
     disk = None
     try:
-        disk = psutil.disk_usage(os.path.abspath(os.sep))
+        disk = psutil.disk_usage(system_root)
         disk_percent = round(disk.percent, 1)
     except OSError:
         pass
+    disk_inode_percent = _collect_inode_percent(system_root)
+    disk_volumes = collect_disk_volumes(system_root, root_usage=disk)
 
     return dict(
         cpu_percent=psutil.cpu_percent(),
@@ -227,6 +343,8 @@ def collect_host_metrics() -> dict[str, Any]:
         disk_total_bytes=getattr(disk, 'total', None) if disk else None,
         disk_used_bytes=getattr(disk, 'used', None) if disk else None,
         disk_free_bytes=getattr(disk, 'free', None) if disk else None,
+        disk_inode_percent=disk_inode_percent,
+        disk_volumes=disk_volumes,
         gpus=gpus,
         platform_os=platform.system().lower(),
         platform_arch=platform.machine().lower(),

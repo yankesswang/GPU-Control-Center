@@ -211,6 +211,8 @@ class HardwareSample(Base):
     ram_used_gb: Mapped[float | None] = mapped_column(Float, nullable=True)
     ram_total_gb: Mapped[float | None] = mapped_column(Float, nullable=True)
     disk_percent: Mapped[float | None] = mapped_column(Float, nullable=True)
+    disk_free_gb: Mapped[float | None] = mapped_column(Float, nullable=True)
+    disk_total_gb: Mapped[float | None] = mapped_column(Float, nullable=True)
     gpu_count: Mapped[int] = mapped_column(Integer, default=0)
     avg_gpu_util: Mapped[float | None] = mapped_column(Float, nullable=True)
     max_gpu_util: Mapped[float | None] = mapped_column(Float, nullable=True)
@@ -270,6 +272,8 @@ class SchedulerPolicy(Base):
     ram_guard_pct: Mapped[float] = mapped_column(Float, default=92.0, server_default='92.0')
     ram_min_available_gb: Mapped[float] = mapped_column(Float, default=4.0, server_default='4.0')
     memory_psi_guard_pct: Mapped[float] = mapped_column(Float, default=20.0, server_default='20.0')
+    disk_guard_pct: Mapped[float] = mapped_column(Float, default=95.0, server_default='95.0')
+    disk_min_free_gb: Mapped[float] = mapped_column(Float, default=10.0, server_default='10.0')
     protect_display_gpu: Mapped[bool] = mapped_column(Boolean, default=True, server_default='true')
     auto_resource_recovery: Mapped[bool] = mapped_column(Boolean, default=True, server_default='true')
     recovery_idle_s: Mapped[int] = mapped_column(Integer, default=30, server_default='30')
@@ -280,6 +284,9 @@ class SchedulerPolicy(Base):
     routing_margin: Mapped[float] = mapped_column(Float, default=1.0, server_default='1.0')
     circuit_breaker_threshold: Mapped[int] = mapped_column(Integer, default=3, server_default='3')
     circuit_breaker_cooldown_s: Mapped[int] = mapped_column(Integer, default=60, server_default='60')
+    host_preference: Mapped[str] = mapped_column(String(32), default='auto', server_default='auto')
+    host_preference_order: Mapped[list] = mapped_column(JSON, default=list, server_default='[]')
+    weight_host_preference: Mapped[float] = mapped_column(Float, default=3.0, server_default='3.0')
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 

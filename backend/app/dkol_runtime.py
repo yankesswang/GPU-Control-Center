@@ -112,7 +112,7 @@ def execute(job, report, upload_artifact, *, stop=None):
                 events.put(line)
         reader = threading.Thread(target=read_output, daemon=True)
         reader.start()
-        result, error, cancelled = None, '', False
+        result, error, cancelled, resource_wait = None, '', False, False
         state, progress = {'phase': 'loading', 'message': f'載入模型{gpu_tag}', 'gpu_index': assigned_gpu}, 0.0
         started, last_report = time.monotonic(), 0.0
         try:
@@ -128,6 +128,7 @@ def execute(job, report, upload_artifact, *, stop=None):
                     result = event['result']
                 elif event.get('type') == 'error':
                     error, cancelled = event.get('message', ''), bool(event.get('cancelled'))
+                    resource_wait = event.get('resource_wait') is True
                 if time.monotonic() - last_report >= 1:
                     ack = report(status='running', progress=progress, runtime_state=state)
                     last_report = time.monotonic()
@@ -142,6 +143,9 @@ def execute(job, report, upload_artifact, *, stop=None):
             reader.join(timeout=2)
         if cancelled:
             report(status='cancelled', runtime_state={'phase': 'cancelled'}, message='已確認 Digital KOL runner 與生圖服務停止。')
+            return
+        if resource_wait:
+            report(status='resource_wait', message=error or '生圖資源不足，等待重新派送。')
             return
         if proc.returncode or not isinstance(result, dict):
             raise RuntimeError(error or f'Digital KOL runner 未回傳結果（exit {proc.returncode}）。')

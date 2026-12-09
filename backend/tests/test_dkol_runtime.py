@@ -6,7 +6,7 @@ from uuid import uuid4
 import pytest
 
 from app import dkol_runtime as runner
-from test_scheduler import client, AUTH
+from test_scheduler import client, AUTH, claim_job, register_gpu_host
 
 
 def register(client, node_id, caps):
@@ -59,6 +59,46 @@ def test_idempotent_replay_reuses_job_after_host_capability_disappears(client):
     assert replay.json()['reused'] is True
     assert replay.json()['job_id'] == created.json()['job_id']
     assert len(client.get('/api/jobs').json()) == 1
+
+
+def test_minimax_waits_for_vram_and_requeues_the_same_job_on_another_gpu(client):
+    gpus = [
+        {'index': 0, 'uuid': 'GPU-first', 'name': 'RTX 4090', 'memory_used_mb': 19000,
+         'memory_total_mb': 24576, 'utilization': 0, 'temperature_c': 40},
+        {'index': 1, 'uuid': 'GPU-second', 'name': 'RTX 4090', 'memory_used_mb': 19000,
+         'memory_total_mb': 24576, 'utilization': 0, 'temperature_c': 40},
+    ]
+
+    def heartbeat():
+        register_gpu_host(client, 'dual', models=['dkol:minimax'], gpus_override=gpus,
+                          extra_metrics={'ram_available_gb': 32.0})
+
+    heartbeat()
+    job_id = submit(client).json()['job_id']
+    assert claim_job(client, 'dual') is None
+    assert client.get(f'/api/v1/jobs/{job_id}').json()['status'] == 'queued'
+    gpus[0]['memory_used_mb'] = 2000
+    heartbeat()
+    first = claim_job(client, 'dual')
+    assert first['id'] == job_id and first['assigned_gpu_index'] == 0
+    report = {'node_id': 'dual', 'attempt_id': first['attempt_id'], 'status': 'resource_wait',
+              'progress': 8, 'message': '等待生圖顯存'}
+    response = client.post(f'/api/agent/jobs/{job_id}/report', headers=AUTH, json=report)
+    assert response.json() == {'status': 'queued', 'terminal': False}
+    saved = client.get(f'/api/v1/jobs/{job_id}').json()
+    assert saved['progress'] == 0 and saved['node_id'] is None and saved['error'] is None
+    assert saved['runtime_state']['phase'] == 'waiting_resources'
+    assert claim_job(client, 'dual') is None
+    gpus[1]['memory_used_mb'] = 2500
+    heartbeat()
+    second = claim_job(client, 'dual')
+    assert second['id'] == job_id and second['assigned_gpu_index'] == 1
+    assert second['attempt_id'] != first['attempt_id']
+    assert client.post(f'/api/agent/jobs/{job_id}/report', headers=AUTH, json=report).status_code == 409
+    client.post(f'/api/v1/jobs/{job_id}/cancel')
+    report['attempt_id'] = second['attempt_id']
+    cancelled = client.post(f'/api/agent/jobs/{job_id}/report', headers=AUTH, json=report)
+    assert cancelled.json() == {'status': 'cancelled', 'terminal': True}
 
 
 def test_missing_runner_is_explicit_and_does_not_create_an_unexecutable_job(client):

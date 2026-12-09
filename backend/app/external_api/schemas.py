@@ -47,6 +47,8 @@ class OpenAIChatRequest(BaseModel):
     reasoning_effort: str | None = Field(default=None, max_length=32)
     think: bool | None = None
     num_ctx: int | None = Field(default=None, ge=256, le=262144)
+    draft_num_predict: int | None = Field(default=None, ge=0, le=32, strict=True)
+    context_overflow: Literal['reject', 'truncate'] | None = None
     # Optional GCC extensions in body
     name: str | None = Field(default=None, max_length=120)
     source: str | None = Field(default=None, max_length=80)
@@ -57,7 +59,8 @@ class OpenAIChatRequest(BaseModel):
     fallback_models: list[str] | None = Field(default=None, max_length=5)
     allow_defer: bool | None = None
     session_id: str | None = Field(default=None, max_length=128)
-    timeout_seconds: float | None = Field(default=None, ge=5.0, le=600.0)
+    timeout_seconds: float | None = Field(default=None, ge=5.0, le=1800.0)
+    context_overflow: Literal['reject', 'truncate'] | None = None
     webhook_url: str | None = Field(default=None, max_length=1000)
     webhook_secret: str | None = Field(default=None, max_length=256)
 
@@ -104,6 +107,7 @@ class AnthropicMessageRequest(BaseModel):
     allow_defer: bool | None = None
     session_id: str | None = Field(default=None, max_length=128)
     timeout_seconds: float | None = Field(default=None, ge=5.0, le=600.0)
+    context_overflow: Literal['reject', 'truncate'] | None = None
 
 
 class AnthropicCountTokensRequest(BaseModel):
@@ -168,6 +172,8 @@ class NativeTextGenerateRequest(BaseModel):
     reasoning_effort: str | None = Field(default=None, max_length=32)
     think: bool | None = None
     num_ctx: int | None = Field(default=None, ge=256, le=262144)
+    draft_num_predict: int | None = Field(default=None, ge=0, le=32, strict=True)
+    context_overflow: Literal['reject', 'truncate'] | None = None
     name: str | None = Field(default=None, max_length=120)
     source: str | None = Field(default=None, max_length=80)
     priority: int = Field(default=0, ge=0, le=10)
@@ -231,7 +237,7 @@ class UnifiedJobSubmitRequest(BaseModel):
     fallback_models: list[str] | None = Field(default=None, max_length=5)
     allow_defer: bool | None = None
     session_id: str | None = Field(default=None, max_length=128)
-    timeout_seconds: float | None = Field(default=None, ge=5.0, le=600.0)
+    timeout_seconds: float | None = Field(default=None, ge=5.0, le=3600.0)  # comfy_workflow video jobs; text/image runners clamp their own
     webhook_url: str | None = Field(default=None, max_length=1000)
     webhook_secret: str | None = Field(default=None, max_length=256)
     # Text params
@@ -251,6 +257,8 @@ class UnifiedJobSubmitRequest(BaseModel):
     reasoning_effort: str | None = Field(default=None, max_length=32)
     think: bool | None = None
     num_ctx: int | None = Field(default=None, ge=256, le=262144)
+    draft_num_predict: int | None = Field(default=None, ge=0, le=32, strict=True)
+    context_overflow: Literal['reject', 'truncate'] | None = None
     # Image / ComfyUI params
     negative_prompt: str | None = Field(default=None, max_length=16000)
     width: int = Field(default=1024, ge=256, le=2048)

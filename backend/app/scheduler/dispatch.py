@@ -1,12 +1,14 @@
 """Claim-time dispatch: cluster snapshot, routing/yield, admission, resource recovery."""
 from __future__ import annotations
 
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from sqlalchemy import desc, func, select
 
 from ..config import demo_enabled
+from ..context_guard import estimate_needed_context_tokens
 from ..energy import get_or_create_tariff, rate_at_timestamp
 from ..models import Event, Job, Node, SchedulerDecision, SchedulerPolicy, now
 from .evaluation import _job_compatible_model_for_node, evaluate_job_on_node
@@ -210,6 +212,14 @@ def _cache_hit_label_zh(cache_hit: str | None) -> str | None:
     return None
 
 
+HOST_PREFERENCE_TAGS_ZH = {
+    'local_first': '本機優先',
+    'remote_first': '遠端優先',
+    'compute_first': '算力主機優先',
+    'custom': '自訂主機順序',
+}
+
+
 def _summarize_dispatch_reason(cand: CandidateEval, policy: SchedulerPolicy, service_usage: dict[str, ServiceUsage]) -> str:
     tags: list[str] = []
     params = cand.job.parameters or {}
@@ -217,9 +227,14 @@ def _summarize_dispatch_reason(cand: CandidateEval, policy: SchedulerPolicy, ser
         return f"模型控制任務優先派送至指定主機 {cand.node_state.node.name}。"
     if cand.assigned_gpu_index is not None:
         tags.append(f'GPU {cand.assigned_gpu_index}')
+    if cand.concurrent_llm_slots > 1:
+        shared_in_flight = sum(1 for h in cand.node_state.holders if getattr(h, 'assigned_gpu_index', None) is None)
+        tags.append(f'並發批次 {shared_in_flight + 1}/{cand.concurrent_llm_slots}')
     sla = get_job_sla_class(params)
     if sla != 'standard':
         tags.append(f'SLA={sla}')
+    if float(cand.breakdown.get('host_preference', 0.0)) > 0.0:
+        tags.append(HOST_PREFERENCE_TAGS_ZH.get(getattr(policy, 'host_preference', 'auto'), '主機優先順序'))
     if cand.warm_hit:
         tags.append('常駐模型熱命中')
     elif cand.model_fit == 'cold_fits':
@@ -265,6 +280,7 @@ def _summarize_yield_factors(claiming: CandidateEval, preferred: CandidateEval) 
         (float(preferred.breakdown.get('node_health', 0.0)) - float(claiming.breakdown.get('node_health', 0.0)), '溫控／健康度更佳'),
         (float(preferred.breakdown.get('reliability', 0.0)) - float(claiming.breakdown.get('reliability', 0.0)), '節點穩定度較高'),
         (float(preferred.breakdown.get('preference', 0.0)) - float(claiming.breakdown.get('preference', 0.0)), '偏好指定主機'),
+        (float(preferred.breakdown.get('host_preference', 0.0)) - float(claiming.breakdown.get('host_preference', 0.0)), '符合主機優先順序設定'),
     ]
     reasons = [label for delta, label in sorted(diffs, key=lambda x: -x[0]) if delta >= 0.25][:2]
     return '、'.join(reasons) if reasons else '綜合節點適配度較高'
@@ -409,7 +425,7 @@ def select_job_for_claim(
         node_states[claiming_node.id] = claiming_state
         _normalize_cluster_compute_scores(node_states)
 
-    if not (claiming_state.ready_slot or claiming_state.ready_gpu_slot) or not queued_jobs:
+    if not (claiming_state.ready_slot or claiming_state.ready_gpu_slot or claiming_state.ready_batch_slot) or not queued_jobs:
         return None
 
     # Completion is not proof that RAM/VRAM was reclaimed. Require a subsequent
@@ -427,10 +443,14 @@ def select_job_for_claim(
 
     other_ready_states = [
         st for nid, st in node_states.items()
-        if nid != claiming_node.id and (st.ready_slot or st.ready_gpu_slot)
+        if nid != claiming_node.id and (st.ready_slot or st.ready_gpu_slot or st.ready_batch_slot)
     ]
 
     runnable_candidates: list[CandidateEval] = []
+    untargeted_llm_demand = Counter(
+        job.model for job in queued_jobs if job.model.startswith('lmstudio:')
+        and not any((job.parameters or {}).get(k) for k in ('target_node_id', 'model_action', 'storage_delete', 'resource_recovery'))
+    )
 
     for job in queued_jobs:
         params = job.parameters or {}
@@ -526,7 +546,18 @@ def select_job_for_claim(
         ):
             created_at = _ensure_utc(job.created_at) or ts
             wait_s = max(0.0, (ts - created_at).total_seconds())
-            if wait_s < float(policy.route_reservation_s):
+            # Reserve enough work for the faster hosts without leaving usable capacity
+            # idle through the reservation window when the same model has a backlog.
+            other_capacity = sum(
+                max(len(st.free_gpu_indices), st.warm_model_slots.get(job.model, 1) - len(st.holders), 1)
+                for st in other_ready_states
+                if job.model in (st.node.capabilities or [])
+            ) if job.model in untargeted_llm_demand else 0
+            spread_backlog = (
+                not params.get('target_node_id') and cand.effective_model == job.model
+                and 0 < other_capacity < untargeted_llm_demand.get(job.model, 0)
+            )
+            if not spread_backlog and wait_s < float(policy.route_reservation_s):
                 best_other: CandidateEval | None = None
                 for other_st in other_ready_states:
                     other_eval = evaluate_job_on_node(
@@ -622,6 +653,22 @@ def select_job_for_claim(
                 locked.parameters = new_params
                 locked.model = cand.effective_model
 
+        # Queue lookahead for the same model: lets adaptive runtimes size context once for a burst
+        # (anti-thrashing) and detect short-request bursts eligible for baseline auto-revert.
+        lookahead_needed_tokens = 0
+        queued_same_model_short_count = 0
+        for qj in queued_jobs:
+            if qj.id == locked.id or qj.model != cand.effective_model:
+                continue
+            q_params = qj.parameters if isinstance(qj.parameters, dict) else {}
+            if q_params.get('model_action') or q_params.get('storage_delete') or q_params.get('resource_recovery'):
+                continue
+            q_needed, _, _ = estimate_needed_context_tokens(q_params)
+            if q_needed > lookahead_needed_tokens:
+                lookahead_needed_tokens = q_needed
+            if q_needed <= 4096:
+                queued_same_model_short_count += 1
+
         reason = _summarize_dispatch_reason(cand, policy, service_usage)
         meta = {
             'score': cand.score,
@@ -645,7 +692,13 @@ def select_job_for_claim(
             'max_temp_c': claiming_state.max_temp_c,
             'assigned_gpu_index': cand.assigned_gpu_index,
             'assigned_gpu_uuid': cand.assigned_gpu_uuid,
+            'concurrent_llm_slots': cand.concurrent_llm_slots,
+            'needs_ctx_expand': cand.needs_ctx_expand,
+            'lookahead_needed_tokens': lookahead_needed_tokens,
+            'queued_same_model_short_count': queued_same_model_short_count,
         }
+        if cand.replica_load_config is not None:
+            meta['replica_load_config'] = cand.replica_load_config
         _record_decision(
             db,
             action='dispatch',

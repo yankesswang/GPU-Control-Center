@@ -152,6 +152,42 @@ def test_ssh_maps_loaded_model_to_observed_gpu_without_double_counting(ssh_clien
     assert all(not m['observed_gpus'] for m in ambiguous['lmstudio']['loaded_models'])
 
 
+def test_ssh_maps_llamacpp_model_to_lmstudio_engine_across_gpus(ssh_client):
+    manager, _, fingerprint = ssh_client
+    manager.connect('remote', 'host', login(fingerprint))
+    split = [{'index': 0, 'memory_used_mb': 10280}, {'index': 1, 'memory_used_mb': 9247}]
+    manager.sessions['remote'].metrics['_compute_processes'] = {
+        26260: {'pid': 26260, 'process_name': 'LM Studio', 'cmdline': 'llmworker', 'gpus': split},
+        456: {'pid': 456, 'process_name': 'other', 'gpus': [{'index': 0, 'memory_used_mb': 128}]},
+    }
+    raw = {
+        'lmstudio': {'loaded_models_status': 'online', 'loaded_models': []},
+        'llamacpp': {'loaded_models_status': 'online', 'loaded_models': [{'name': 'qwen3.8-27b'}]},
+    }
+    observed = manager.overlay('remote', raw, include_placement=True)
+    model = observed['llamacpp']['loaded_models'][0]
+    assert model['observed_gpus'] == split
+    assert model['observed_status'] == 'observed'
+    # The worker is now shown as the model, not as an unlabelled "other" process.
+    assert [p['pid'] for p in observed['gpus'][0]['other_processes']] == [456]
+
+
+def test_ssh_llamacpp_does_not_steal_worker_claimed_by_lmstudio(ssh_client):
+    manager, _, fingerprint = ssh_client
+    manager.connect('remote', 'host', login(fingerprint))
+    manager.sessions['remote'].metrics['_compute_processes'] = {
+        123: {'pid': 123, 'process_name': 'LM Studio', 'cmdline': 'llmworker',
+              'gpus': [{'index': 0, 'memory_used_mb': 1024}]},
+    }
+    raw = {
+        'lmstudio': {'loaded_models_status': 'online', 'loaded_models': [{'name': 'model-a'}]},
+        'llamacpp': {'loaded_models_status': 'online', 'loaded_models': [{'name': 'model-b'}]},
+    }
+    observed = manager.overlay('remote', raw, include_placement=True)
+    assert observed['lmstudio']['loaded_models'][0]['observed_gpus']
+    assert observed['llamacpp']['loaded_models'][0]['observed_gpus'] == []
+
+
 @pytest.mark.parametrize('failure', ['disconnect', 'expired', 'stale', 'poll_error'])
 def test_missing_or_expired_data_never_looks_current(ssh_client, failure):
     manager, state, fingerprint = ssh_client

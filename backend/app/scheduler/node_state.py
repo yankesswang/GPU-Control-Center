@@ -7,6 +7,7 @@ from typing import Any
 
 from sqlalchemy import select
 
+from ..context_guard import extract_node_model_context_limits
 from ..models import Job, Node, SchedulerPolicy
 from .policy import _ensure_utc, _finite
 from .throughput import ThroughputStats, _evaluate_circuit_state, _ttft_latency_score, estimate_hardware_compute_rating
@@ -57,6 +58,9 @@ class NodeState:
     ram_available_gb: float | None
     ram_used_pct: float | None
     memory_psi_some_avg10: float | None
+    disk_used_pct: float | None = None
+    disk_free_gb: float | None = None
+    disk_total_gb: float | None = None
     resource_guard_blockers: list[str] = field(default_factory=list)
     health_notes: list[str] = field(default_factory=list)
     # Dynamic compute, Peak-EWMA TTFT, idle & circuit-breaker telemetry
@@ -80,12 +84,35 @@ class NodeState:
     max_gpu_total_vram_mb: float | None = None
     vram_handoff_enabled: bool = False
     ollama_has_loaded_models: bool = False
+    direct_llama_has_loaded_models: bool = False
     comfyui_has_vram_cache: bool = False
+    llm_has_loaded_models: bool = False
+    # VRAM pressure comes only from an idle ComfyUI's own model cache (no LLM runtime holds a model): ComfyUI
+    # evicts that cache itself when the next workflow loads different weights, so it must not block ComfyUI jobs.
+    comfyui_owns_vram_pressure: bool = False
     has_exclusive_holder: bool = False
     occupied_gpu_indices: set[int] = field(default_factory=set)
     gpu_slots: list[GpuSlotInfo] = field(default_factory=list)
     free_gpu_indices: list[int] = field(default_factory=list)
     ready_gpu_slot: bool = False
+    warm_model_slots: dict[str, int] = field(default_factory=dict)
+    warm_model_ctx: dict[str, int] = field(default_factory=dict)
+    catalog_model_ctx: dict[str, int] = field(default_factory=dict)
+    active_batch_model: str | None = None
+    ready_batch_slot: bool = False
+    # Agent-managed llama-server layout: shared process GPUs (None = unknown placement) and per-GPU replicas.
+    shared_llm_gpus: frozenset[int] | None = frozenset()
+    shared_llm_models: frozenset[str] = frozenset()
+    replica_holder_counts: dict[int, int] = field(default_factory=dict)
+    replica_slot_caps: dict[int, int] = field(default_factory=dict)
+    # On-demand llama.cpp router (`--models-max`): loading a model beyond the cap evicts a resident one.
+    router_resident_cap: int | None = None
+    router_loaded_models: frozenset[str] = frozenset()
+    router_serves_lmstudio: bool = False
+    # Remote host whose router shares the cards with per-GPU replicas (see remote_router_replica_host).
+    router_replica_host: bool = False
+    router_reclaim_mb_per_gpu: float = 0.0
+    replica_models: frozenset[str] = frozenset()
 
 
 @dataclass
@@ -120,10 +147,89 @@ class CandidateEval:
     circuit_state: str = 'closed'
     assigned_gpu_index: int | None = None
     assigned_gpu_uuid: str | None = None
+    concurrent_llm_slots: int = 1
+    needs_ctx_expand: bool = False
+    replica_load_config: dict[str, Any] | None = None
 
     @property
     def runnable(self) -> bool:
         return not self.blockers and not self.guard_blockers
+
+
+def _online_router(metrics: dict[str, Any] | None) -> dict[str, Any] | None:
+    info = metrics.get('llamacpp') if isinstance(metrics, dict) else None
+    if isinstance(info, dict) and info.get('router') is True and info.get('status') == 'online':
+        return info
+    return None
+
+
+def remote_router_serves_lmstudio(metrics: dict[str, Any] | None) -> bool:
+    """A remote host without the LM Studio app serves `lmstudio:X` from its llama.cpp router as `llamacpp:X`."""
+    if not isinstance(metrics, dict) or not metrics.get('remote') or _online_router(metrics) is None:
+        return False
+    lms = metrics.get('lmstudio')
+    return isinstance(lms, dict) and lms.get('backend') == 'direct_llama'
+
+
+def _loaded_names(info: dict[str, Any] | None) -> list[str]:
+    if not isinstance(info, dict):
+        return []
+    return [item['name'].strip() for item in info.get('loaded_models') or []
+            if isinstance(item, dict) and isinstance(item.get('name'), str) and item['name'].strip()]
+
+
+def router_residency(metrics: dict[str, Any] | None) -> tuple[int | None, frozenset[str], bool]:
+    """(resident-model cap, models resident in the router, whether `lmstudio:` jobs also run there)."""
+    router = _online_router(metrics)
+    if router is None:
+        return None, frozenset(), False
+    cap = _positive_slot_int(router.get('max_resident_models'))
+    return cap, frozenset(_loaded_names(router)), remote_router_serves_lmstudio(metrics)
+
+
+def remote_router_replica_host(metrics: dict[str, Any] | None) -> bool:
+    """Remote host serving SSD models itself: per-GPU replicas for models that fit one card, the router for the rest.
+
+    The router's processes spread over every card and only compete for VRAM, so its requests run beside the
+    replicas instead of locking the whole host.
+    """
+    if not remote_router_serves_lmstudio(metrics):
+        return False
+    lms = metrics.get('lmstudio')
+    gpus = metrics.get('gpus')
+    return lms.get('cuda_replicas') is True and isinstance(gpus, list) and len(gpus) >= 2
+
+
+def is_router_holder(holder: Job, shared_models: frozenset[str]) -> bool:
+    """A request served by the on-demand router (not a replica, not a pinned shared instance)."""
+    model = holder.model or ''
+    return (
+        getattr(holder, 'assigned_gpu_index', None) is None
+        and model.split(':', 1)[0] in ('lmstudio', 'llamacpp')
+        and model not in shared_models
+    )
+
+
+ROUTER_FOOTPRINT_FACTOR = 2.5  # Kept in step with remote_llama_router: weights plus full-context KV cache.
+ROUTER_FOOTPRINT_PAD_MB = 1024.0
+
+
+def router_reclaim_mb_per_gpu(node: Node, metrics: dict[str, Any] | None, router_holders: list[Job]) -> float:
+    """VRAM per card an idle router frees when its models are unloaded before a replica cold load."""
+    router = _online_router(metrics)
+    gpus = metrics.get('gpus') if isinstance(metrics, dict) else None
+    if router is None or router_holders or not isinstance(gpus, list) or not gpus:
+        return 0.0
+    catalog = {item.get('id'): item for item in (node.model_catalog or []) if isinstance(item, dict)}
+    total = 0.0
+    for name in _loaded_names(router):
+        # The router's own catalog lists no file sizes; the SSD scan of the same files does.
+        size = max(
+            sum(_finite((catalog.get(f'{rt}:{name}') or {}).get(k)) or 0.0 for k in ('size_bytes', 'mmproj_size_bytes'))
+            for rt in ('llamacpp', 'lmstudio')
+        )
+        total += size / (1024.0 * 1024.0) * ROUTER_FOOTPRINT_FACTOR + ROUTER_FOOTPRINT_PAD_MB
+    return total / len(gpus)
 
 
 def extract_warm_models(metrics: dict[str, Any] | None) -> set[str]:
@@ -131,12 +237,11 @@ def extract_warm_models(metrics: dict[str, Any] | None) -> set[str]:
     if not isinstance(metrics, dict):
         return warm
     for runtime in ('ollama', 'lmstudio', 'vllm', 'llamacpp'):
-        info = metrics.get(runtime)
-        if not isinstance(info, dict):
-            continue
-        for item in info.get('loaded_models') or []:
-            if isinstance(item, dict) and isinstance(item.get('name'), str) and item['name'].strip():
-                warm.add(f"{runtime}:{item['name'].strip()}")
+        for name in _loaded_names(metrics.get(runtime)):
+            warm.add(f'{runtime}:{name}')
+    if remote_router_serves_lmstudio(metrics):
+        for name in _loaded_names(metrics.get('llamacpp')):
+            warm.add(f'lmstudio:{name}')
     comfy = metrics.get('comfyui')
     if isinstance(comfy, dict):
         for key in ('loaded_models', 'active_models'):
@@ -144,6 +249,132 @@ def extract_warm_models(metrics: dict[str, Any] | None) -> set[str]:
                 if isinstance(item, dict) and isinstance(item.get('name'), str) and item['name'].strip():
                     warm.add(f"comfyui:{item['name'].strip()}")
     return warm
+
+
+_PARALLEL_LLM_RUNTIMES = frozenset({'ollama', 'lmstudio', 'vllm', 'llamacpp'})
+
+
+def _positive_slot_int(raw: Any) -> int | None:
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 1:
+        return min(32, raw)
+    return None
+
+
+def extract_warm_model_parallel_slots(metrics: dict[str, Any] | None) -> dict[str, int]:
+    """Return max concurrent slots per warm LLM model reported in node metrics."""
+    slots: dict[str, int] = {}
+    if not isinstance(metrics, dict):
+        return slots
+    for runtime in ('ollama', 'lmstudio', 'vllm', 'llamacpp'):
+        info = metrics.get(runtime)
+        if not isinstance(info, dict):
+            continue
+        rt_slots = _positive_slot_int(info.get('parallel_slots'))
+        for item in info.get('loaded_models') or []:
+            if not isinstance(item, dict):
+                continue
+            name = item.get('name')
+            if not isinstance(name, str) or not name.strip():
+                continue
+            model_id = f'{runtime}:{name.strip()}'
+            load_cfg = item.get('load_config') if isinstance(item.get('load_config'), dict) else {}
+            cap = (
+                _positive_slot_int(item.get('parallel_slots'))
+                or _positive_slot_int(load_cfg.get('parallel_slots'))
+                or rt_slots
+                or 1
+            )
+            slots[model_id] = max(slots.get(model_id, 1), cap)
+    if remote_router_serves_lmstudio(metrics):
+        for model_id, cap in list(slots.items()):
+            if model_id.startswith('llamacpp:'):
+                alias = 'lmstudio:' + model_id.split(':', 1)[1]
+                slots[alias] = max(slots.get(alias, 1), cap)
+    return slots
+
+
+def is_direct_replica_holder(holder: Job) -> bool:
+    """A request served by a single-GPU llama-server replica (scheduler-assigned GPU)."""
+    return (holder.model or '').startswith('lmstudio:') and getattr(holder, 'assigned_gpu_index', None) is not None
+
+
+def _direct_llama_entries(metrics: dict[str, Any] | None) -> list[dict[str, Any]]:
+    runtime = metrics.get('lmstudio') if isinstance(metrics, dict) else None
+    if not isinstance(runtime, dict) or runtime.get('backend') != 'direct_llama':
+        return []
+    return [item for item in runtime.get('loaded_models') or [] if isinstance(item, dict)]
+
+
+def shared_direct_llama_placement(metrics: dict[str, Any] | None) -> tuple[frozenset[int] | None, frozenset[str]]:
+    """GPUs and models of agent-managed shared (non-replica) llama-server processes.
+
+    GPU set is None when any shared process's placement is unknown, so it cannot be isolated from replicas.
+    """
+    gpus: set[int] = set()
+    models: set[str] = set()
+    for item in _direct_llama_entries(metrics):
+        if item.get('replica_gpu_uuid'):
+            continue
+        name = item.get('name')
+        if isinstance(name, str) and name.strip():
+            models.add(f'lmstudio:{name.strip()}')
+        placement = item.get('configured_placement') if isinstance(item.get('configured_placement'), dict) else {}
+        if placement.get('mode') == 'cpu':
+            continue
+        indices = placement.get('gpu_indices')
+        if not isinstance(indices, list) or not indices:
+            return None, frozenset(models)
+        gpus.update(i for i in indices if isinstance(i, int) and not isinstance(i, bool))
+    return frozenset(gpus), frozenset(models)
+
+
+def is_confined_shared_holder(holder: Job, shared_gpus: frozenset[int] | None, shared_models: frozenset[str]) -> bool:
+    """A shared-instance request whose process is pinned to known GPUs, so the other GPUs stay usable."""
+    return (
+        getattr(holder, 'assigned_gpu_index', None) is None
+        and shared_gpus is not None
+        and (holder.model or '') in shared_models
+    )
+
+
+def _is_batchable_llm_holder(holder: Job) -> bool:
+    if holder.status == 'unknown' or getattr(holder, 'assigned_gpu_index', None) is not None:
+        return False
+    params = holder.parameters if isinstance(holder.parameters, dict) else {}
+    if params.get('model_action') or params.get('storage_delete') or params.get('resource_recovery'):
+        return False
+    model = holder.model or ''
+    if ':' not in model:
+        return False
+    runtime = model.split(':', 1)[0]
+    return runtime in _PARALLEL_LLM_RUNTIMES
+
+
+def active_llm_batch_model(metrics: dict[str, Any] | None, holders: list[Job]) -> tuple[str | None, int]:
+    """If all shared (non-GPU-pinned) holders use one warm parallel-capable LLM model, return (model_id, max_slots).
+
+    Single-GPU replica requests run in their own processes on other GPUs and do not consume shared batch slots.
+    """
+    holders = [h for h in holders if not is_direct_replica_holder(h)]
+    if not holders:
+        return None, 1
+    if not all(_is_batchable_llm_holder(h) for h in holders):
+        return None, 1
+    models = {h.model for h in holders}
+    if len(models) != 1:
+        return None, 1
+    model_id = next(iter(models))
+    max_slots = extract_warm_model_parallel_slots(metrics).get(model_id, 1)
+    if max_slots <= 1:
+        return None, 1
+    return model_id, max_slots
+
+
+def node_has_free_llm_batch_slot(metrics: dict[str, Any] | None, holders: list[Job]) -> bool:
+    """Fast-path check for /claim: whether active holders leave at least one same-model batch slot."""
+    model_id, max_slots = active_llm_batch_model(metrics, holders)
+    shared = [h for h in holders if not is_direct_replica_holder(h)]
+    return model_id is not None and len(shared) < max_slots
 
 
 def evaluate_node_state(
@@ -165,6 +396,10 @@ def evaluate_node_state(
 
     is_remote = bool(node.connection_host or metrics.get('remote'))
     warm_models = extract_warm_models(metrics)
+    warm_model_slots = extract_warm_model_parallel_slots(metrics)
+    router_cap, router_loaded, router_serves_lmstudio = router_residency(metrics)
+    warm_model_ctx, catalog_model_ctx = extract_node_model_context_limits(metrics, node.model_catalog)
+    active_batch_model, active_batch_cap = active_llm_batch_model(metrics, holders)
     gpus = metrics.get('gpus') if isinstance(metrics.get('gpus'), list) else []
 
     utils: list[float] = []
@@ -179,12 +414,27 @@ def evaluate_node_state(
     gpu_free_vrams: list[float] = []
     gpu_total_vrams: list[float] = []
     display_gpu_busy = False
-    has_exclusive_holder = any(getattr(h, 'assigned_gpu_index', None) is None for h in holders)
+    shared_gpus, shared_models = shared_direct_llama_placement(metrics)
+    shared_holders = [h for h in holders if getattr(h, 'assigned_gpu_index', None) is None]
+    router_replica_host = is_remote and remote_router_replica_host(metrics)
+    router_holders = [h for h in shared_holders if is_router_holder(h, shared_models)]
+    # Shared llama-server requests confined to known GPUs leave the host's other GPUs free for replicas.
+    has_exclusive_holder = any(
+        not is_confined_shared_holder(h, shared_gpus, shared_models)
+        and not (router_replica_host and is_router_holder(h, shared_models))
+        for h in shared_holders
+    )
     occupied_gpu_map: dict[int, str] = {}
+    replica_holder_counts: dict[int, int] = {}
     for h in holders:
         g_idx = getattr(h, 'assigned_gpu_index', None)
         if isinstance(g_idx, int) and not isinstance(g_idx, bool):
             occupied_gpu_map[g_idx] = h.id
+            if is_direct_replica_holder(h):
+                replica_holder_counts[g_idx] = replica_holder_counts.get(g_idx, 0) + 1
+    if shared_holders and not has_exclusive_holder and shared_gpus:
+        for g_idx in shared_gpus:
+            occupied_gpu_map.setdefault(g_idx, shared_holders[0].id)
     gpu_slots: list[GpuSlotInfo] = []
 
     for pos, g in enumerate(gpus):
@@ -262,11 +512,20 @@ def evaluate_node_state(
     comfy_pending = len(comfy.get('pending') or []) if comfy.get('status') == 'online' else 0
     ollama_info = metrics.get('ollama') if isinstance(metrics.get('ollama'), dict) else {}
     ollama_has_loaded = bool(ollama_info.get('loaded_models'))
+    lmstudio_info = metrics.get('lmstudio') if isinstance(metrics.get('lmstudio'), dict) else {}
+    direct_llama_has_loaded = bool(
+        lmstudio_info.get('backend') == 'llama_server_direct' and lmstudio_info.get('loaded_models')
+    )
     comfy_has_vram_cache = comfy.get('status') == 'online' and bool(
         comfy.get('loaded_models')
         or comfy.get('active_models')
         or any((_finite(d.get('torch_vram_total')) or 0.0) > 0 for d in (comfy.get('devices') or []) if isinstance(d, dict))
     )
+    llm_has_loaded = any(
+        bool((metrics.get(rt) or {}).get('loaded_models')) for rt in ('ollama', 'lmstudio', 'vllm', 'llamacpp')
+        if isinstance(metrics.get(rt), dict)
+    )
+    comfy_owns_vram_pressure = comfy_has_vram_cache and comfy_running == 0 and comfy_pending == 0 and not llm_has_loaded
     handoff_info = metrics.get('vram_handoff') if isinstance(metrics.get('vram_handoff'), dict) else {}
     vram_handoff_enabled = bool(handoff_info.get('enabled') is True)
 
@@ -318,6 +577,22 @@ def evaluate_node_state(
     ram_pct = ram_pct if ram_pct is not None and 0 <= ram_pct <= 100 else None
     ram_available = ram_available if ram_available is not None and ram_available >= 0 else None
     memory_psi = memory_psi if memory_psi is not None and 0 <= memory_psi <= 100 else None
+    disk_pct = _finite(metrics.get('disk_percent'))
+    disk_pct = round(disk_pct, 1) if disk_pct is not None and 0 <= disk_pct <= 100 else None
+    disk_free_b = _finite(metrics.get('disk_free_bytes'))
+    disk_total_b = _finite(metrics.get('disk_total_bytes'))
+    disk_free_gb = round(disk_free_b / (1024**3), 2) if disk_free_b is not None and disk_free_b >= 0 else None
+    disk_total_gb = round(disk_total_b / (1024**3), 2) if disk_total_b is not None and disk_total_b > 0 else None
+    disk_guard_pct = float(getattr(policy, 'disk_guard_pct', 95.0))
+    disk_min_free_gb = float(getattr(policy, 'disk_min_free_gb', 10.0))
+    if (disk_pct is not None and disk_pct >= 92.0) or (disk_free_gb is not None and disk_min_free_gb > 0 and disk_free_gb < disk_min_free_gb):
+        health_score -= 0.6
+        if disk_pct is not None:
+            health_notes.append(f'disk_critical:{disk_pct:.0f}%')
+    elif (disk_pct is not None and disk_pct >= 85.0) or (disk_free_gb is not None and disk_free_gb < 20.0):
+        health_score -= 0.25
+        if disk_pct is not None:
+            health_notes.append(f'disk_high:{disk_pct:.0f}%')
     resource_guards: list[str] = []
     if ram_pct is not None and ram_pct >= policy.ram_guard_pct:
         resource_guards.append('ram_pressure_guard')
@@ -325,6 +600,10 @@ def evaluate_node_state(
         resource_guards.append('ram_headroom_guard')
     if memory_psi is not None and policy.memory_psi_guard_pct > 0 and memory_psi >= policy.memory_psi_guard_pct:
         resource_guards.append('memory_stall_guard')
+    if disk_pct is not None and disk_pct >= disk_guard_pct:
+        resource_guards.append('disk_pressure_guard')
+    if disk_free_gb is not None and disk_min_free_gb > 0 and disk_free_gb < disk_min_free_gb:
+        resource_guards.append('disk_headroom_guard')
     if policy.protect_display_gpu and display_gpu_busy:
         resource_guards.append('display_gpu_guard')
     if comfy_running > 0:
@@ -332,9 +611,36 @@ def evaluate_node_state(
     health_notes.extend(resource_guards)
     if ram_pct is None and ram_available is None:
         health_notes.append('ram_telemetry_unavailable')
-    ready_slot = online and (not node.maintenance) and (len(holders) == 0)
+    # Router requests run beside the replicas, so the router is free whenever no shared request holds it.
+    ready_slot = online and (not node.maintenance) and (
+        len(holders) == 0 or (router_replica_host and not shared_holders)
+    )
     free_gpu_indices = [g.index for g in gpu_slots if g.occupied_by_job_id is None] if not has_exclusive_holder else []
-    ready_gpu_slot = online and (not node.maintenance) and (not is_remote) and (not has_exclusive_holder) and bool(free_gpu_indices)
+    ready_gpu_slot = (
+        online and (not node.maintenance) and (not is_remote or router_replica_host)
+        and (not has_exclusive_holder) and bool(free_gpu_indices)
+    )
+    uuid_to_index = {g.uuid: g.index for g in gpu_slots if g.uuid}
+    replica_slot_caps: dict[int, int] = {}
+    for item in _direct_llama_entries(metrics):
+        g_idx = uuid_to_index.get(item.get('replica_gpu_uuid'))
+        if g_idx is None:
+            continue
+        load_cfg = item.get('load_config') if isinstance(item.get('load_config'), dict) else {}
+        replica_slot_caps[g_idx] = (
+            _positive_slot_int(item.get('parallel_slots')) or _positive_slot_int(load_cfg.get('parallel_slots')) or 1
+        )
+    replica_spare = any(
+        count < replica_slot_caps.get(g_idx, 1) for g_idx, count in replica_holder_counts.items()
+    )
+    ready_batch_slot = (
+        online
+        and (not node.maintenance)
+        and (
+            (active_batch_model is not None and len(shared_holders) < active_batch_cap)
+            or replica_spare
+        )
+    )
 
     # Hardware compute rating + empirical throughput/TTFT + circuit breaker snapshot
     hw_rating, primary_gpu_name, unified_memory = estimate_hardware_compute_rating(gpus)
@@ -370,7 +676,11 @@ def evaluate_node_state(
                 health_notes.append(f'recent_failures:{consecutive_failures}')
 
     # True idle score in [0.0, 1.0]: accounts for active slot, peak/avg GPU util, external GPU VRAM, CPU/RAM & ComfyUI queue.
-    if holders and (has_exclusive_holder or not free_gpu_indices):
+    if holders and ready_batch_slot and active_batch_cap > 1:
+        free_batch = max(0, active_batch_cap - len(shared_holders))
+        idle_score = round(max(0.0, min(0.55, 0.45 * (free_batch / active_batch_cap))), 4)
+        idle_state = 'light'
+    elif holders and (has_exclusive_holder or not free_gpu_indices):
         idle_score = 0.0
         idle_state = 'occupied'
     elif holders and free_gpu_indices and gpu_slots:
@@ -455,6 +765,9 @@ def evaluate_node_state(
         ram_available_gb=ram_available,
         ram_used_pct=ram_pct,
         memory_psi_some_avg10=memory_psi,
+        disk_used_pct=disk_pct,
+        disk_free_gb=disk_free_gb,
+        disk_total_gb=disk_total_gb,
         resource_guard_blockers=resource_guards,
         health_notes=health_notes,
         primary_gpu_name=primary_gpu_name,
@@ -477,12 +790,34 @@ def evaluate_node_state(
         max_gpu_total_vram_mb=round(max(gpu_total_vrams), 1) if gpu_total_vrams else None,
         vram_handoff_enabled=vram_handoff_enabled,
         ollama_has_loaded_models=ollama_has_loaded,
+        direct_llama_has_loaded_models=direct_llama_has_loaded,
         comfyui_has_vram_cache=comfy_has_vram_cache,
+        llm_has_loaded_models=llm_has_loaded,
+        comfyui_owns_vram_pressure=comfy_owns_vram_pressure,
         has_exclusive_holder=has_exclusive_holder,
         occupied_gpu_indices=set(occupied_gpu_map.keys()),
         gpu_slots=gpu_slots,
         free_gpu_indices=free_gpu_indices,
         ready_gpu_slot=ready_gpu_slot,
+        warm_model_slots=warm_model_slots,
+        warm_model_ctx=warm_model_ctx,
+        catalog_model_ctx=catalog_model_ctx,
+        active_batch_model=active_batch_model,
+        ready_batch_slot=ready_batch_slot,
+        shared_llm_gpus=shared_gpus,
+        shared_llm_models=shared_models,
+        replica_holder_counts=replica_holder_counts,
+        router_resident_cap=router_cap,
+        router_loaded_models=router_loaded,
+        router_serves_lmstudio=router_serves_lmstudio,
+        router_replica_host=router_replica_host,
+        router_reclaim_mb_per_gpu=round(router_reclaim_mb_per_gpu(node, metrics, router_holders), 1)
+        if router_replica_host else 0.0,
+        replica_models=frozenset(
+            f"lmstudio:{item['name']}" for item in _direct_llama_entries(metrics)
+            if item.get('replica_gpu_uuid') and isinstance(item.get('name'), str)
+        ),
+        replica_slot_caps=replica_slot_caps,
     )
 
 

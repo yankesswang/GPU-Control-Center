@@ -78,9 +78,39 @@ def delete_file(entry_id, roots=None):
     return {'deleted': entry['name'], 'size_bytes': entry['size_bytes']}
 
 
-def require_idle(provider, metrics):
-    """File identities differ across runtimes; require the entire runtime idle."""
+def _require_known_and_empty(runtime):
+    if (runtime.get('loaded_models_status') != 'online'
+            or not isinstance(runtime.get('loaded_models'), list) or runtime.get('loaded_models')):
+        raise RuntimeError('Unload models first; runtime residency must be known and empty before deleting files.')
+
+
+def gcc_router(metrics):
+    """The llama.cpp router GCC starts on a remote host to serve LM Studio's files, if it is online."""
+    router = metrics.get('llamacpp') or {}
+    if metrics.get('remote') and router.get('router') and router.get('status') == 'online':
+        return router
+    return None
+
+
+def require_idle(provider, metrics, *, router_unloads=False):
+    """File identities differ across runtimes; require the entire runtime idle.
+
+    On a remote host whose LM Studio files GCC's llama.cpp router serves, the
+    router's residency counts too, and LM Studio's only while LM Studio runs.
+    ``router_unloads``: the deletion job unloads router models itself, so they
+    do not block offering or claiming it (the worker checks strictly after unloading).
+    """
     runtime = metrics.get(provider) or {}
+    router = gcc_router(metrics) if provider == 'lmstudio' else None
+    if router is not None:
+        if runtime.get('status') == 'online':
+            _require_known_and_empty(runtime)
+        if router_unloads:
+            if router.get('loaded_models_status') != 'online' or not isinstance(router.get('loaded_models'), list):
+                raise RuntimeError('Unload models first; runtime residency must be known and empty before deleting files.')
+        else:
+            _require_known_and_empty(router)
+        return
     if provider == 'comfyui':
         if (runtime.get('queue_status') != 'online'
                 or not isinstance(runtime.get('running'), list) or not isinstance(runtime.get('pending'), list)
@@ -89,9 +119,8 @@ def require_idle(provider, metrics):
                 or not isinstance(runtime.get('loaded_models'), list)
                 or runtime.get('loaded_models') or runtime.get('active_models')):
             raise RuntimeError('Unload ComfyUI models and stop its queue before deleting files; residency must be known.')
-    elif (runtime.get('loaded_models_status') != 'online'
-            or not isinstance(runtime.get('loaded_models'), list) or runtime.get('loaded_models')):
-        raise RuntimeError('Unload models first; runtime residency must be known and empty before deleting files.')
+    else:
+        _require_known_and_empty(runtime)
 
 
 if __name__ == '__main__':

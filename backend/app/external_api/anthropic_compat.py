@@ -14,6 +14,13 @@ from typing import Any
 from fastapi import APIRouter, Depends, Header, HTTPException
 from fastapi.responses import StreamingResponse
 
+from .. import db as database
+from ..context_guard import (
+    ContextLengthExceededError,
+    estimate_prompt_tokens,
+    is_context_overflow_job_snapshot,
+    preflight_validate_context,
+)
 from ..scheduler import compute_cache_routing_keys
 from .auth import ApiCaller, _resolve_source, require_api_role
 from .jobs import (
@@ -539,6 +546,29 @@ async def anthropic_messages(
         params['fallback_models'] = fallbacks
     if body.allow_defer is not None:
         params['allow_defer'] = body.allow_defer
+    if body.context_overflow is not None:
+        params['context_overflow'] = body.context_overflow
+
+    try:
+        with database.Session() as db:
+            params, ctx_meta = preflight_validate_context(
+                db,
+                candidate_models or [resolved_model],
+                params,
+            )
+    except ContextLengthExceededError as exc:
+        raise HTTPException(
+            400,
+            detail={
+                'type': 'error',
+                'error': {
+                    'type': 'invalid_request_error',
+                    'message': str(exc),
+                },
+            },
+        ) from exc
+    if ctx_meta.get('truncated'):
+        params['_context_truncated'] = ctx_meta
 
     job, _reused = _enqueue_external_job(
         name=job_name,
@@ -576,6 +606,18 @@ async def anthropic_messages(
         )
     status = final_job.get('status')
     if status != 'completed':
+        if status == 'failed' and is_context_overflow_job_snapshot(final_job):
+            raise HTTPException(
+                400,
+                detail={
+                    'type': 'error',
+                    'error': {
+                        'type': 'invalid_request_error',
+                        'message': final_job.get('error') or 'Prompt exceeds model context length',
+                    },
+                    'job_id': job['id'],
+                },
+            )
         code = 409 if status == 'cancelled' else 502
         raise HTTPException(
             code,
@@ -630,10 +672,7 @@ def anthropic_count_tokens(
     body: AnthropicCountTokensRequest,
     _caller: ApiCaller = Depends(require_api_role('read')),
 ):
-    """Lightweight approximate token counter for Anthropic SDK / Claude Code preflight checks."""
-    raw = json.dumps(
-        {'system': body.system, 'messages': body.messages, 'tools': body.tools},
-        ensure_ascii=False,
-    )
-    approx_tokens = max(1, (len(raw) + 3) // 4)
-    return {'input_tokens': approx_tokens}
+    """Lightweight CJK-aware token counter for Anthropic SDK / Claude Code preflight checks."""
+    messages = _anthropic_messages_to_openai(body.messages, body.system)
+    est_tokens, _ = estimate_prompt_tokens({'messages': messages, 'tools': body.tools or []})
+    return {'input_tokens': max(1, est_tokens)}

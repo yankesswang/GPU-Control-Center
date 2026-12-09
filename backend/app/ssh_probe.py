@@ -29,12 +29,61 @@ metrics = dict(
     swap_total_gb=round(mem.get('SwapTotal', 0) / 1024**2, 3),
     swap_used_gb=round((mem.get('SwapTotal', 0)-mem.get('SwapFree', 0)) / 1024**2, 3),
     load_avg_1m=os.getloadavg()[0], cpu_temp_c=None, memory_psi_some_avg10=None,
-    disk_percent=None, gpus=[],
+    disk_percent=None, disk_inode_percent=None, disk_volumes=[], gpus=[],
 )
+def _stat_volume(mount, device='', fstype='', is_system=False):
+    st = os.statvfs(mount)
+    total = st.f_blocks * st.f_frsize
+    if total <= 0:
+        return None
+    free = st.f_bavail * st.f_frsize
+    used = (st.f_blocks - st.f_bfree) * st.f_frsize
+    usable = used + free
+    pct = round(min(100.0, max(0.0, 100.0 * used / usable)), 1) if usable > 0 else round(100.0 * used / total, 1)
+    entry = dict(mount=mount[:160], device=device[:120], fstype=fstype[:32],
+                 total_bytes=int(total), used_bytes=int(used), free_bytes=int(free),
+                 percent=pct, is_system=is_system)
+    if st.f_files > 0:
+        entry['inode_percent'] = round(min(100.0, max(0.0, 100.0 * max(0, st.f_files - st.f_ffree) / st.f_files)), 1)
+    return entry
+
 try:
-    disk = shutil.disk_usage('/')
-    metrics['disk_percent'] = round(100 * disk.used / disk.total, 1)
-    metrics.update(disk_total_bytes=disk.total, disk_used_bytes=disk.used, disk_free_bytes=disk.free)
+    root_vol = _stat_volume('/', '', '', True)
+    if root_vol:
+        metrics['disk_percent'] = root_vol['percent']
+        metrics['disk_inode_percent'] = root_vol.get('inode_percent')
+        metrics.update(disk_total_bytes=root_vol['total_bytes'], disk_used_bytes=root_vol['used_bytes'], disk_free_bytes=root_vol['free_bytes'])
+        seen_devs = {os.stat('/').st_dev}
+        vols = [root_vol]
+        DISK_FS = {'ext2', 'ext3', 'ext4', 'xfs', 'btrfs', 'zfs', 'ntfs', 'ntfs3', 'fuseblk', 'exfat', 'f2fs', 'jfs', 'bcachefs', 'nfs', 'nfs4', 'cifs', 'smb3'}
+        SKIP_PFX = ('/snap/', '/run/', '/proc', '/sys', '/dev', '/boot/efi', '/var/lib/docker/', '/var/lib/containerd/')
+        try:
+            for line in Path('/proc/mounts').read_text(encoding='utf-8', errors='ignore').splitlines():
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                dev, mp, ft = parts[0], parts[1].replace('\\040', ' '), parts[2].lower()
+                if mp == '/':
+                    root_vol['device'] = dev[:120]
+                    root_vol['fstype'] = ft[:32]
+                    continue
+                if ft not in DISK_FS or any(mp == p.rstrip('/') or mp.startswith(p) for p in SKIP_PFX):
+                    continue
+                if len(vols) >= 12:
+                    break
+                try:
+                    sd = os.stat(mp).st_dev
+                    if sd in seen_devs:
+                        continue
+                    vol = _stat_volume(mp, dev, ft, False)
+                    if vol and vol['total_bytes'] >= 2 * 1024**3:
+                        seen_devs.add(sd)
+                        vols.append(vol)
+                except OSError:
+                    continue
+        except OSError:
+            pass
+        metrics['disk_volumes'] = vols
 except OSError:
     pass
 try:
@@ -268,13 +317,53 @@ try:
 except (OSError, ValueError, subprocess.SubprocessError):
     pass
 used = total - available if available is not None else None
-disk = shutil.disk_usage('/')
+def _mac_vol(mount, is_system=False):
+    st = os.statvfs(mount)
+    tot = st.f_blocks * st.f_frsize
+    if tot <= 0:
+        return None
+    fr = st.f_bavail * st.f_frsize
+    us = (st.f_blocks - st.f_bfree) * st.f_frsize
+    usable = us + fr
+    pct = round(min(100.0, max(0.0, 100.0 * us / usable)), 1) if usable > 0 else round(100.0 * us / tot, 1)
+    entry = dict(mount=mount[:160], device='', fstype='apfs' if is_system else '',
+                 total_bytes=int(tot), used_bytes=int(us), free_bytes=int(fr),
+                 percent=pct, is_system=is_system)
+    if st.f_files > 0:
+        entry['inode_percent'] = round(min(100.0, max(0.0, 100.0 * max(0, st.f_files - st.f_ffree) / st.f_files)), 1)
+    return entry
+
+root_vol = _mac_vol('/', True)
+vols = [root_vol] if root_vol else []
+seen_devs = {os.stat('/').st_dev} if root_vol else set()
+try:
+    for name in sorted(os.listdir('/Volumes')):
+        mp = os.path.join('/Volumes', name)
+        if not os.path.isdir(mp) or os.path.islink(mp) or len(vols) >= 12:
+            continue
+        try:
+            sd = os.stat(mp).st_dev
+            if sd in seen_devs:
+                continue
+            v = _mac_vol(mp, False)
+            if v and v['total_bytes'] >= 2 * 1024**3:
+                seen_devs.add(sd)
+                vols.append(v)
+        except OSError:
+            continue
+except OSError:
+    pass
 metrics = dict(
     platform_os='darwin', platform_arch=platform.machine(), cpu_percent=cpu,
     ram_total_gb=round(total / 1024**3, 3), ram_used_gb=round(used / 1024**3, 3) if used is not None else None,
     ram_percent=round(100 * used / total, 1) if used is not None else None,
-    disk_percent=round(100 * disk.used / disk.total, 1), load_avg_1m=os.getloadavg()[0], gpus=[],
-    disk_total_bytes=disk.total, disk_used_bytes=disk.used, disk_free_bytes=disk.free,
+    disk_percent=root_vol['percent'] if root_vol else None,
+    disk_inode_percent=root_vol.get('inode_percent') if root_vol else None,
+    disk_volumes=vols,
+    load_avg_1m=os.getloadavg()[0], gpus=[],
+    disk_total_bytes=root_vol['total_bytes'] if root_vol else None,
+    disk_used_bytes=root_vol['used_bytes'] if root_vol else None,
+    disk_free_bytes=root_vol['free_bytes'] if root_vol else None,
 )
 # vm_stat approximates memory usage; leave scheduler RAM headroom unknown.
 try:
@@ -296,25 +385,27 @@ print(json.dumps(metrics, allow_nan=False))
 
 
 WINDOWS_PROBE = r'''$ErrorActionPreference='Stop';[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
-$os=Get-CimInstance Win32_OperatingSystem
-$cs=@(Get-CimInstance Win32_Processor|?{$null -ne $_.LoadPercentage})
-$cpu=if($cs.Count){($cs|Measure -Property LoadPercentage -Average).Average}else{$null}
-$t=[double]$os.TotalVisibleMemorySize;$f=[double]$os.FreePhysicalMemory;$u=$t-$f
-$g=@();$at='';$ph=@{};$pm=@{}
-function N($v){$n=0.0;if([double]::TryParse($v.Trim(),[Globalization.NumberStyles]::Float,[Globalization.CultureInfo]::InvariantCulture,[ref]$n)-and $n -ge 0 -and -not[double]::IsInfinity($n)){$n}}
-if(Get-Command nvidia-smi.exe -EA SilentlyContinue){
-$r=& nvidia-smi.exe --query-gpu=index,uuid,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw --format=csv,noheader,nounits 2>$null
-if($LASTEXITCODE -eq 0){$g=@($r|ConvertFrom-Csv -Header i,u,n,ut,us,to,te,po|%{@{index=[int]$_.i;uuid=$_.u.Trim();name=$_.n.Trim();vendor='nvidia';unified_memory=$false;utilization=(N $_.ut);memory_used_mb=(N $_.us);memory_total_mb=(N $_.to);temperature_c=(N $_.te);power_w=(N $_.po)}})}
-if($g.Count){$ar=@(& nvidia-smi.exe --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader,nounits 2>$null)
-if($LASTEXITCODE -eq 0 -and $ar.Count){$at=($ar -join "`n");if($at.Length -gt 24000){$at=$at.Substring(0,24000)}
-$pids=@($ar|%{$p=($_-split',');if($p.Length -ge 2 -and $p[1].Trim()-match'^\d+$'){[int]$p[1].Trim()}}|Select -Unique)
-foreach($pv in $pids){$c='';try{$c=[string](Get-CimInstance Win32_Process -Filter "ProcessId=$pv" -EA SilentlyContinue).CommandLine}catch{};if(-not $c){continue}
-$l=$c.ToLowerInvariant();$m=@{}
-if($l-match'systemresourcesworker'){$m.hint='systemresourcesworker';$ph["$pv"]='systemresourcesworker'}elseif($l-match'llmworker'){$m.hint='llmworker';$ph["$pv"]='llmworker'}elseif($l-match'ollama'-and $l-match'runner'){$m.hint='ollama runner';$ph["$pv"]='ollama runner'}elseif($l-match'comfyui'){$m.hint='comfyui'}
+$os=gcim Win32_OperatingSystem;$cs=@(gcim Win32_Processor|?{$null-ne$_.LoadPercentage})
+$cpu=if($cs.Count){($cs|measure LoadPercentage -Av).Average}else{$null}
+$t=[double]$os.TotalVisibleMemorySize;$f=[double]$os.FreePhysicalMemory;$u=$t-$f;$g=@();$at='';$ph=@{};$pm=@{};$rx='^[A-Za-z0-9._-]{1,48}$'
+function R($v,$d){[Math]::Round($v,$d)}
+function N($v){$n=0.0;if([double]::TryParse($v,511,[cultureinfo]'',[ref]$n)-and$n-ge 0-and$n-lt 1e300){$n}}
+$ns='nvidia-smi.exe';$nf='--format=csv,noheader,nounits'
+if(gcm $ns -EA 0){
+$r=& $ns --query-gpu=index,uuid,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw $nf 2>$null
+if(!$LASTEXITCODE){$g=@($r|ConvertFrom-Csv -H i,u,n,ut,us,to,te,po|%{@{index=[int]$_.i;uuid=$_.u.Trim();name=$_.n.Trim();vendor='nvidia';unified_memory=$false;utilization=(N $_.ut);memory_used_mb=(N $_.us);memory_total_mb=(N $_.to);temperature_c=(N $_.te);power_w=(N $_.po)}})}
+if($g.Count){$ar=@(& $ns --query-compute-apps=gpu_uuid,pid,process_name,used_memory $nf 2>$null)
+if(!$LASTEXITCODE-and$ar.Count){$at=$ar-join"`n";if($at.Length-gt 24000){$at=$at.Substring(0,24000)}
+$pids=@($ar|%{$p=$_-split',';if($p.Length-ge 2-and$p[1].Trim()-match'^\d+$'){[int]$p[1].Trim()}}|select -u)
+foreach($pv in $pids){$c='';try{$c=[string](gcim Win32_Process -Filter "ProcessId=$pv" -EA 0).CommandLine}catch{};if(!$c){continue}
+$l=$c.ToLower();$m=@{};$h=if($l-match'systemresourcesworker'){'systemresourcesworker'}elseif($l-match'llmworker'){'llmworker'}elseif($l-match'ollama'-and$l-match'runner'){'ollama runner'}elseif($l-match'comfyui'){'comfyui'}
+if($h){$m.hint=$h;if($h-ne'comfyui'){$ph["$pv"]=$h}}
 if($c-match'(?:--port|-p|--listenport|--listen-port)[=\s]+(\d{2,5})\b'){$m.port=$Matches[1]}
-if($c-match'--model[=\s]+"?([^"\s]+)"?'){$mb=[IO.Path]::GetFileName($Matches[1].TrimEnd('/','\'));if($mb-match'^[A-Za-z0-9._-]{1,48}$'){$m.model=$mb}}
-if($c-match'\s([A-Za-z0-9._\\/: -]+\.py)\b'){$sb=[IO.Path]::GetFileName($Matches[1].Trim());if($sb-match'^[A-Za-z0-9._-]{1,48}$'){$m.script=$sb}}
+if($c-match'--model[=\s]+"?([^"\s]+)"?'){$mb=[IO.Path]::GetFileName($Matches[1].TrimEnd('/','\'));if($mb-match$rx){$m.model=$mb}}
+if($c-match'\s([A-Za-z0-9._\\/: -]+\.py)\b'){$sb=[IO.Path]::GetFileName($Matches[1].Trim());if($sb-match$rx){$m.script=$sb}}
 if($m.Count){$pm["$pv"]=$m}}}}}
-if(-not $g.Count){$g=@(Get-CimInstance Win32_VideoController -EA SilentlyContinue|%{$x=0}{@{index=$x;name=$_.Name;vendor='unknown';unified_memory=$false;utilization=$null;memory_used_mb=$null;memory_total_mb=$null;temperature_c=$null;power_w=$null};$x++})}
-@{platform_os='windows';platform_arch=$env:PROCESSOR_ARCHITECTURE;cpu_percent=$cpu;ram_total_gb=[Math]::Round($t/1MB,3);ram_available_gb=[Math]::Round($f/1MB,3);ram_used_gb=[Math]::Round($u/1MB,3);ram_percent=[Math]::Round(100*$u/$t,1);gpus=$g;_compute_apps=$at;_process_hints=$ph;_process_meta=$pm}|ConvertTo-Json -Compress -Depth 4
+if(!$g.Count){$g=@(gcim Win32_VideoController -EA 0|%{$x=0}{@{index=$x;name=$_.Name;vendor='unknown';unified_memory=$false};$x++})}
+$dt=$du=$df=$dp=$null;$dv=@()
+try{gcim Win32_LogicalDisk -Filter DriveType=3 -EA 0|? Size|%{$s=[int64]$_.Size;$fr=[int64]$_.FreeSpace;$us=$s-$fr;$pc=R(100*$us/$s)1;$sy=$_.DeviceID-eq$env:SystemDrive;if($sy){$dt=$s;$du=$us;$df=$fr;$dp=$pc};if($dv.Count-lt 12){$dv+=@{mount="$($_.DeviceID)\";device=$_.DeviceID;fstype=$_.FileSystem;total_bytes=$s;used_bytes=$us;free_bytes=$fr;percent=$pc;is_system=$sy}}}}catch{}
+@{platform_os='windows';platform_arch=$env:PROCESSOR_ARCHITECTURE;cpu_percent=$cpu;ram_total_gb=(R($t/1MB)3);ram_available_gb=(R($f/1MB)3);ram_used_gb=(R($u/1MB)3);ram_percent=(R(100*$u/$t)1);disk_total_bytes=$dt;disk_used_bytes=$du;disk_free_bytes=$df;disk_percent=$dp;disk_volumes=$dv;gpus=$g;_compute_apps=$at;_process_hints=$ph;_process_meta=$pm}|ConvertTo-Json -Compress -D 4
 '''

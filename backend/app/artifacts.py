@@ -18,6 +18,9 @@ ALLOWED_MIME_TYPES: dict[str, str] = {
     'image/jpeg': '.jpg',
     'image/webp': '.webp',
     'image/gif': '.gif',
+    # ComfyUI workflow outputs (SaveVideo) — stored as-is, no dimension sniffing.
+    'video/mp4': '.mp4',
+    'video/webm': '.webm',
 }
 
 _SAFE_ID_RE = re.compile(r'^[a-zA-Z0-9_-]{1,128}$')

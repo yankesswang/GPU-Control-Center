@@ -12,6 +12,7 @@ from typing import Any, Callable
 
 import httpx
 
+from .context_guard import clamp_max_tokens, estimate_prompt_tokens
 from .runtimes import ExecutionUncertain, apply_openai_reasoning_controls
 
 
@@ -36,6 +37,8 @@ def _build_catalog_spec(
     runtime: str,
     model_id: str,
     max_context_length: int | None,
+    *,
+    loaded: bool = True,
 ) -> dict[str, Any]:
     model_type = _classify_model_type(model_id)
     label = 'vLLM' if runtime == 'vllm' else ('llama.cpp' if runtime == 'llamacpp' else runtime)
@@ -49,22 +52,35 @@ def _build_catalog_spec(
         'capability': full_id,
         'model_type': model_type,
         'description': f'{label} · {model_id} · {model_type}',
-        'loaded': True,
+        'loaded': loaded,
         'max_context_length': max_context_length,
     }
 
 
-def _build_runtime_info(runtime: str, specs: list[dict[str, Any]]) -> dict[str, Any]:
-    return {
+def _build_runtime_info(
+    runtime: str,
+    specs: list[dict[str, Any]],
+    *,
+    parallel_slots: int | None = None,
+) -> dict[str, Any]:
+    loaded_models = []
+    for s in specs:
+        if not s.get('loaded', True):
+            continue  # A llama.cpp router lists models it can load on demand.
+        entry: dict[str, Any] = {'name': s['name'], 'model_id': s['id'], 'runtime': runtime}
+        if parallel_slots is not None and parallel_slots > 1 and s.get('model_type', 'llm') == 'llm':
+            entry['parallel_slots'] = parallel_slots
+        loaded_models.append(entry)
+    info: dict[str, Any] = {
         'status': 'online',
         'models': len(specs),
         'gpu_placement_supported': False,
         'loaded_models_status': 'online',
-        'loaded_models': [
-            {'name': s['name'], 'model_id': s['id'], 'runtime': runtime}
-            for s in specs
-        ],
+        'loaded_models': loaded_models,
     }
+    if parallel_slots is not None and parallel_slots > 0:
+        info['parallel_slots'] = parallel_slots
+    return info
 
 
 def vllm_inventory(
@@ -124,7 +140,16 @@ def vllm_inventory(
         )
         specs.append(_build_catalog_spec('vllm', model_id, max_ctx))
 
-    return specs, _build_runtime_info('vllm', specs)
+    raw_vllm_slots = os.getenv('VLLM_MAX_CONCURRENT_JOBS', '').strip()
+    vllm_slots: int | None = None
+    if raw_vllm_slots:
+        try:
+            parsed_slots = int(raw_vllm_slots)
+            if parsed_slots > 0:
+                vllm_slots = max(1, min(32, parsed_slots))
+        except ValueError:
+            vllm_slots = None
+    return specs, _build_runtime_info('vllm', specs, parallel_slots=vllm_slots)
 
 
 def _fetch_llamacpp_props(client: httpx.Client) -> dict[str, Any] | None:
@@ -181,7 +206,10 @@ def llamacpp_inventory(
 
     props = _fetch_llamacpp_props(client)
     props_n_ctx = _props_context_length(props)
+    props_total_slots = _positive_int(props.get('total_slots')) if isinstance(props, dict) else None
     props_valid = _props_has_llamacpp_signature(props)
+    # Router mode (`--models-dir`/`--models-preset`) serves many models and loads them on demand.
+    router = isinstance(props, dict) and props.get('role') == 'router'
 
     if raw_models is None:
         if props_valid and isinstance(props, dict):
@@ -195,7 +223,7 @@ def llamacpp_inventory(
             specs: list[dict[str, Any]] = []
             if candidate and len(candidate) <= 90:
                 specs.append(_build_catalog_spec('llamacpp', candidate, props_n_ctx))
-            return specs, _build_runtime_info('llamacpp', specs)
+            return specs, _build_runtime_info('llamacpp', specs, parallel_slots=props_total_slots)
         if models_err is not None:
             raise models_err
         raise ValueError('Invalid llama.cpp model inventory')
@@ -228,11 +256,22 @@ def llamacpp_inventory(
             props_n_ctx
             or _positive_int(item.get('max_context_length'))
             or _positive_int(item.get('max_model_len'))
+            or _positive_int(item.get('context_length'))
             or _positive_int(meta.get('n_ctx_train'))
         )
-        specs.append(_build_catalog_spec('llamacpp', model_id, max_ctx))
+        status = item.get('status')
+        # A router model that is still loading already holds its file and VRAM.
+        loaded = not isinstance(status, dict) or status.get('value') in ('loaded', 'loading')
+        specs.append(_build_catalog_spec('llamacpp', model_id, max_ctx, loaded=loaded))
 
-    return specs, _build_runtime_info('llamacpp', specs)
+    info = _build_runtime_info('llamacpp', specs, parallel_slots=props_total_slots)
+    if router:
+        info['router'] = True
+        # `--models-max`: loading one more model evicts the least recently used resident one.
+        max_instances = _positive_int(props.get('max_instances')) if isinstance(props, dict) else None
+        if max_instances is not None:
+            info['max_resident_models'] = max_instances
+    return specs, info
 
 
 def _build_messages(job: dict[str, Any], params: dict[str, Any]) -> list[dict[str, Any]]:
@@ -271,16 +310,30 @@ def _build_messages(job: dict[str, Any], params: dict[str, Any]) -> list[dict[st
     return messages
 
 
-def _extract_usage(usage: Any, prompt_tokens: int | None, completion_tokens: int | None) -> tuple[int | None, int | None]:
-    if not isinstance(usage, dict):
-        return prompt_tokens, completion_tokens
-    raw_pt = usage.get('prompt_tokens')
-    if isinstance(raw_pt, int) and not isinstance(raw_pt, bool) and raw_pt >= 0:
-        prompt_tokens = raw_pt
-    raw_ct = usage.get('completion_tokens')
-    if isinstance(raw_ct, int) and not isinstance(raw_ct, bool) and raw_ct >= 0:
-        completion_tokens = raw_ct
-    return prompt_tokens, completion_tokens
+def _extract_usage(
+    usage: Any,
+    prompt_tokens: int | None,
+    completion_tokens: int | None,
+    cached_tokens: int | None = None,
+    timings: Any = None,
+) -> tuple[int | None, int | None, int | None]:
+    if isinstance(usage, dict):
+        raw_pt = usage.get('prompt_tokens')
+        if isinstance(raw_pt, int) and not isinstance(raw_pt, bool) and raw_pt >= 0:
+            prompt_tokens = raw_pt
+        raw_ct = usage.get('completion_tokens')
+        if isinstance(raw_ct, int) and not isinstance(raw_ct, bool) and raw_ct >= 0:
+            completion_tokens = raw_ct
+        p_details = usage.get('prompt_tokens_details')
+        if isinstance(p_details, dict):
+            raw_cached = p_details.get('cached_tokens')
+            if isinstance(raw_cached, int) and not isinstance(raw_cached, bool) and raw_cached >= 0:
+                cached_tokens = max(cached_tokens or 0, raw_cached)
+    if isinstance(timings, dict):
+        raw_cache_n = timings.get('cache_n')
+        if isinstance(raw_cache_n, int) and not isinstance(raw_cache_n, bool) and raw_cache_n >= 0:
+            cached_tokens = max(cached_tokens or 0, raw_cache_n)
+    return prompt_tokens, completion_tokens, cached_tokens
 
 
 def _merge_stream_tool_calls(acc: dict[int, dict[str, Any]], raw_calls: Any) -> None:
@@ -337,6 +390,7 @@ def generate_openai_compat(
     report: Callable,
     *,
     runtime_name: str,
+    context_length: int | None = None,
 ) -> None:
     """Execute a chat completion against an OpenAI-compatible runtime (vLLM / llama-server)."""
     model_full = job['model']
@@ -345,12 +399,19 @@ def generate_openai_compat(
     label = 'vLLM' if runtime_name == 'vllm' else ('llama.cpp' if runtime_name == 'llamacpp' else runtime_name)
 
     messages = _build_messages(job, params)
+    requested_max_tokens = int(params.get('max_tokens', 256))
+    est_prompt_tokens, _ = estimate_prompt_tokens(params)
+    effective_max_tokens, clamped_from = clamp_max_tokens(
+        requested_max_tokens,
+        est_prompt_tokens,
+        context_length,
+    )
     payload: dict[str, Any] = {
         'model': raw_model,
         'messages': messages,
         'stream': True,
         'stream_options': {'include_usage': True},
-        'max_tokens': params.get('max_tokens', 256),
+        'max_tokens': effective_max_tokens,
     }
     for float_key in ('temperature', 'top_p', 'min_p', 'repeat_penalty', 'presence_penalty', 'frequency_penalty'):
         raw_val = params.get(float_key)
@@ -378,6 +439,10 @@ def generate_openai_compat(
         if isinstance(params.get('parallel_tool_calls'), bool):
             payload['parallel_tool_calls'] = params['parallel_tool_calls']
     apply_openai_reasoning_controls(payload, params)
+    if isinstance(params.get('cache_prompt'), bool):
+        payload['cache_prompt'] = params['cache_prompt']
+    elif runtime_name == 'llamacpp':
+        payload['cache_prompt'] = True
 
     raw_timeout = params.get('timeout_seconds', 180)
     if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool) and raw_timeout > 0:
@@ -402,13 +467,14 @@ def generate_openai_compat(
     chunks = 0
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
+    cached_tokens: int | None = None
     started = last = time.monotonic()
     first_token_at: float | None = None
     done = False
     cancel = False
 
     def _consume_response(req_payload: dict[str, Any]) -> bool:
-        nonlocal text, thinking, finish_reason, chunks, prompt_tokens, completion_tokens, last, first_token_at, done, cancel
+        nonlocal text, thinking, finish_reason, chunks, prompt_tokens, completion_tokens, cached_tokens, last, first_token_at, done, cancel
         with client.stream(
             'POST',
             '/v1/chat/completions',
@@ -439,8 +505,8 @@ def generate_openai_compat(
                         thinking += msg.get('reasoning_content') or msg.get('reasoning') or ''
                         if msg.get('tool_calls'):
                             _merge_stream_tool_calls(tool_calls_acc, msg['tool_calls'])
-                prompt_tokens, completion_tokens = _extract_usage(
-                    part.get('usage'), prompt_tokens, completion_tokens
+                prompt_tokens, completion_tokens, cached_tokens = _extract_usage(
+                    part.get('usage'), prompt_tokens, completion_tokens, cached_tokens, part.get('timings')
                 )
                 done = True
                 return True
@@ -479,8 +545,8 @@ def generate_openai_compat(
                             if first_token_at is None:
                                 first_token_at = time.monotonic()
                             chunks += 1
-                prompt_tokens, completion_tokens = _extract_usage(
-                    part.get('usage'), prompt_tokens, completion_tokens
+                prompt_tokens, completion_tokens, cached_tokens = _extract_usage(
+                    part.get('usage'), prompt_tokens, completion_tokens, cached_tokens, part.get('timings')
                 )
                 if time.monotonic() - last > 0.5:
                     ack_mid = report(
@@ -542,6 +608,16 @@ def generate_openai_compat(
     }
     if final_tool_calls:
         result['tool_calls'] = final_tool_calls
+    if cached_tokens is not None:
+        result['cached_tokens'] = cached_tokens
+        if isinstance(prompt_tokens, int) and prompt_tokens > 0:
+            result['cache_hit_ratio'] = round(min(1.0, cached_tokens / prompt_tokens), 3)
+    if clamped_from is not None:
+        result['max_tokens_clamped_from'] = clamped_from
+        result['max_tokens_effective'] = effective_max_tokens
+    if isinstance(params.get('_context_truncated'), dict) and params['_context_truncated'].get('truncated'):
+        result['context_truncated'] = True
+        result['context_truncation'] = params['_context_truncated']
     report(
         status='cancelled' if cancel else 'completed',
         progress=100,

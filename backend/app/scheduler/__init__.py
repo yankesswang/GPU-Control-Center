@@ -65,7 +65,9 @@ from .throughput import (  # noqa: F401
     _evaluate_circuit_state,
     _ttft_latency_score,
     compute_cluster_throughput,
+    equivalent_llm_candidates,
     estimate_hardware_compute_rating,
+    model_family_key,
     normalize_model_key,
 )
 
@@ -88,6 +90,8 @@ __all__ = [
     'ThroughputStats',
     '_GPU_TIER_PATTERNS',
     'normalize_model_key',
+    'model_family_key',
+    'equivalent_llm_candidates',
     'estimate_hardware_compute_rating',
     '_ttft_latency_score',
     '_evaluate_circuit_state',

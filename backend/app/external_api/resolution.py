@@ -11,7 +11,7 @@ from sqlalchemy import select
 from .. import cluster_service
 from .. import db as database
 from ..models import Node, now
-from ..scheduler import normalize_model_key, pick_best_candidate_model
+from ..scheduler import equivalent_llm_candidates, model_family_key, normalize_model_key, pick_best_candidate_model
 
 TERMINAL_STATUSES = frozenset({'completed', 'failed', 'cancelled', 'unknown'})
 
@@ -214,36 +214,44 @@ def _resolve_llm_candidates(
         return primary, ordered
 
     by_id = {m['id']: m for m in catalog}
+    def _pick(candidate_ids: list[str]) -> tuple[str, list[str]]:
+        with database.Session() as db:
+            primary = pick_best_candidate_model(
+                db,
+                candidate_ids,
+                source=source,
+                preferred_node_id=preferred_node_id,
+                session_id=session_id,
+                sla_class=sla_class,
+            )
+        return primary, [primary] + [mid for mid in candidate_ids if mid != primary]
+
     if req in by_id:
         spec = by_id[req]
         if spec.get('model_type', 'llm') != 'llm':
             raise HTTPException(422, f"Model '{req}' does not support text generation")
+        # The same model published under another name on another host (e.g. 'qwen/qwen3.8-27b') shares the load.
+        candidate_ids = equivalent_llm_candidates(spec['id'], catalog)
+        if len(candidate_ids) > 1:
+            return _pick(candidate_ids)
         return spec['id'], [spec['id']]
 
     req_norm = normalize_model_key(req)
+    req_family = model_family_key(req)
     llm_matches = [
         m for m in catalog
         if m.get('model_type', 'llm') == 'llm'
         and (
             req in {m.get('name'), m.get('display_name'), m.get('runtime_model')}
             or (req_norm and normalize_model_key(m.get('id')) == req_norm)
+            or (req_family and model_family_key(m.get('id')) == req_family)
         )
     ]
     if llm_matches:
         llm_matches.sort(key=sort_key)
         candidate_ids = [m['id'] for m in llm_matches]
         if len(candidate_ids) > 1:
-            with database.Session() as db:
-                primary = pick_best_candidate_model(
-                    db,
-                    candidate_ids,
-                    source=source,
-                    preferred_node_id=preferred_node_id,
-                    session_id=session_id,
-                    sla_class=sla_class,
-                )
-            ordered = [primary] + [mid for mid in candidate_ids if mid != primary]
-            return primary, ordered
+            return _pick(candidate_ids)
         return candidate_ids[0], candidate_ids
 
     non_llm_matches = [

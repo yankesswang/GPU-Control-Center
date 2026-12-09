@@ -5,7 +5,7 @@ import time
 from datetime import timedelta
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 
@@ -31,13 +31,14 @@ from ..node_views import node_dict
 from ..scheduler import (
     select_job_for_claim,
 )
-from ..schemas import AgentArtifactUpload, Heartbeat, Report
+from ..schemas import AgentArtifactUpload, Heartbeat, LlamaInstanceRequest, Report
 from ..ssh_telemetry import TelemetryError
 
 router = APIRouter()
 
 
 STORAGE_DELETE_CLAIM_S = 90  # > SSH command timeout; a stale claim may be retried
+DKOL_RESOURCE_RETRY_S = 60
 
 
 @router.post('/api/agent/jobs/{job_id}/storage-delete', dependencies=[Depends(agent_auth)])
@@ -68,7 +69,7 @@ def execute_remote_storage_delete(job_id: str, body: Report):
         if isinstance(started, (int, float)) and time.time() - started < STORAGE_DELETE_CLAIM_S:
             raise ApiError(409, 'storage_delete_in_progress', 'This deletion is already in progress.')
         try:
-            require_idle(entry['provider'], node_dict(node)['metrics'])
+            require_idle(entry['provider'], node_dict(node)['metrics'], router_unloads=True)
         except RuntimeError as exc:
             raise ApiError(409, 'runtime_busy', str(exc)) from exc
         job.runtime_state = {**state, 'storage_delete_started_at': time.time()}
@@ -96,14 +97,61 @@ def execute_remote_storage_delete(job_id: str, body: Report):
     return result
 
 
+@router.post('/api/agent/nodes/{node_id}/llama-instances', dependencies=[Depends(agent_auth)])
+def remote_llama_instances(node_id: str, body: LlamaInstanceRequest):
+    """Run GCC's per-GPU llama-server actions on a remote host over SSH (the remote agent cannot reach its shell)."""
+    from ..runtime_autostart import remote_instance_action
+    with database.Session.begin() as db:
+        node = db.get(Node, node_id)
+        if not node or not node.connection_host:
+            raise ApiError(409, 'remote_host_required', 'Remote host required.')
+        host = node.connection_host
+        if body.action != 'instances':
+            # Starting or stopping processes is bound to the running model-action job that asked for it.
+            job = db.get(Job, body.job_id) if body.job_id else None
+            # A load attempt may also stop the instance it started (timeout or failed start).
+            allowed = ('load',) if body.action == 'instance_load' else ('load', 'unload')
+            active = (job is not None and job.node_id == node_id and job.attempt_id == body.attempt_id
+                      and job.status == 'running' and job.model == f'lmstudio:{body.model}')
+            if body.replica:
+                # An inference request may start (or stop its failed start of) a replica only on the GPU it was assigned.
+                active = (active and not (job.parameters or {}).get('model_action')
+                          and job.assigned_gpu_index is not None and body.gpu_indices == [job.assigned_gpu_index])
+            else:
+                active = active and job.parameters.get('model_action') in allowed
+            if not active:
+                raise ApiError(409, 'attempt_not_active', 'Model action attempt is no longer active.')
+    try:
+        result = remote_instance_action(node_id, host, body.action, model=body.model,
+                                        gpu_indices=body.gpu_indices, context_length=body.context_length,
+                                        replica=body.replica, parallel_slots=body.parallel_slots,
+                                        kv_cache_quantization=body.kv_cache_quantization,
+                                        flash_attention=body.flash_attention)
+    except TelemetryError as exc:
+        raise ApiError(409, exc.code, str(exc)) from exc
+    except Exception as exc:  # SSH errors may echo remote text; never relay it.
+        raise ApiError(502, 'ssh_command_failed', 'The SSH command did not complete.') from exc
+    if body.action != 'instances':
+        ssh_mod.ssh_telemetry.trigger_poll(node_id)
+    return result
+
+
+def remote_address_matches(node: Node, worker_host: str | None) -> bool:
+    # Legacy workers are accepted until an address change requires a fresh worker.
+    return (worker_host == node.connection_host if worker_host is not None
+            else not (node.metrics or {}).get('remote_address_pending'))
+
+
 @router.put('/api/agent/nodes/{node_id}', dependencies=[Depends(agent_auth)])
-def heartbeat(node_id: str, body: Heartbeat):
+def heartbeat(node_id: str, body: Heartbeat, x_remote_host: str | None = Header(default=None)):
     if len(node_id) > 100 or not node_id:
         raise HTTPException(422, 'Invalid node ID')
     with database.Session.begin() as db:
         existing = db.get(Node, node_id, with_for_update=True)
         if existing and bool(existing.connection_host) != bool(body.metrics.get('remote')):
             raise ApiError(409, 'node_id_conflict', 'This host ID is already used by a different connection type.')
+        if existing and existing.connection_host and not remote_address_matches(existing, x_remote_host):
+            raise ApiError(409, 'host_address_changed', 'The worker is using a previous host address.')
         ts = now()
         values = dict(id=node_id, **body.model_dump(), last_seen=ts, maintenance=False)
         if existing and existing.name_customized:
@@ -123,21 +171,48 @@ def heartbeat(node_id: str, body: Heartbeat):
 
 
 @router.post('/api/agent/nodes/{node_id}/claim', dependencies=[Depends(agent_auth)])
-def claim(node_id: str):
+def claim(node_id: str, x_remote_host: str | None = Header(default=None)):
     with database.Session.begin() as db:
         node = db.get(Node, node_id, with_for_update=True)
         if not node or node.maintenance or node.last_seen < now() - timedelta(seconds=20):
             return {'job': None}
         if node.connection_host:
+            if (node.metrics or {}).get('remote_address_pending') or not remote_address_matches(node, x_remote_host):
+                return {'job': None}
             node.metrics = ssh_mod.ssh_telemetry.overlay(node_id, node.metrics)
         active_holders = db.scalars(
             select(Job).where(Job.node_id == node_id, Job.status.in_(ACTIVE))
         ).all()
         if active_holders:
-            if any(h.assigned_gpu_index is None for h in active_holders):
-                return {'job': None}
+            # Fast path only; select_job_for_claim re-evaluates every blocker. A host can still take work when
+            # its shared batch has a free slot, a replica has a free slot, or a GPU is not in use at all.
+            from ..scheduler.node_state import (
+                is_confined_shared_holder,
+                is_direct_replica_holder,
+                is_router_holder,
+                node_has_free_llm_batch_slot,
+                remote_router_replica_host,
+                shared_direct_llama_placement,
+            )
+            shared = [h for h in active_holders if h.assigned_gpu_index is None]
+            shared_gpus, shared_models = shared_direct_llama_placement(node.metrics)
+            router_host = bool(node.connection_host) and remote_router_replica_host(node.metrics)
+            if router_host:
+                # Router requests share cards with replicas by VRAM only, and the router itself may be free.
+                router_busy = any(is_router_holder(h, shared_models) for h in shared)
+                shared = [h for h in shared if not is_router_holder(h, shared_models)]
+            confined = all(is_confined_shared_holder(h, shared_gpus, shared_models) for h in shared)
             node_gpus = (node.metrics or {}).get('gpus') if isinstance(node.metrics, dict) else []
-            if node.connection_host or not isinstance(node_gpus, list) or len(active_holders) >= len(node_gpus):
+            busy_gpus = {h.assigned_gpu_index for h in active_holders if h.assigned_gpu_index is not None}
+            if shared and confined:
+                busy_gpus |= set(shared_gpus or ())
+            gpu_free = (
+                (not node.connection_host or router_host) and isinstance(node_gpus, list) and (not shared or confined)
+                and len(busy_gpus) < len(node_gpus)
+            ) or (router_host and not router_busy and not shared)
+            replica_busy = any(is_direct_replica_holder(h) for h in active_holders)
+            can_batch = (bool(shared) and node_has_free_llm_batch_slot(node.metrics, active_holders)) or replica_busy
+            if not (gpu_free or can_batch):
                 return {'job': None}
         picked = select_job_for_claim(db, node)
         if not picked:
@@ -234,8 +309,29 @@ def report(job_id: str, body: Report):
         if job.status not in ACTIVE:
             return {'status': job.status, 'terminal': True}
         prev_status = job.status
+        slots = (job.runtime_state or {}).get('resource_wait_slots', [])
+        if body.status == 'resource_wait':
+            if (job.parameters or {}).get('task_type') != 'dkol_image' or job.status == 'unknown':
+                raise HTTPException(409, 'Only a confirmed Digital KOL execution can wait for resources')
+            if not job.cancel_requested and job.status != 'cancelling':
+                timestamp = now().timestamp()
+                slots = [entry for entry in slots if entry['retry_at'] > timestamp and
+                         (entry['node_id'], entry['gpu_index']) != (job.node_id, job.assigned_gpu_index)]
+                slots.append({'node_id': job.node_id, 'gpu_index': job.assigned_gpu_index,
+                              'retry_at': timestamp + DKOL_RESOURCE_RETRY_S})
+                message = body.message or '生圖資源不足，等待重新派送。'
+                job.status = 'queued'
+                job.runtime_state = {'phase': 'waiting_resources', 'message': message, 'resource_wait_slots': slots}
+                job.node_id = job.assigned_gpu_index = job.attempt_id = job.lease_until = None
+                job.started_at = job.finished_at = job.error = job.result = None
+                job.progress = 0
+                record(db, job, message)
+                return {'status': 'queued', 'terminal': False}
+            body.status = 'cancelled'
         if body.runtime_state is not None:
-            job.runtime_state = body.runtime_state
+            job.runtime_state = {key: value for key, value in body.runtime_state.items() if key != 'resource_wait_slots'}
+            if slots:
+                job.runtime_state = {**job.runtime_state, 'resource_wait_slots': slots}
         if job.cancel_requested and body.status == 'running':
             job.status = 'cancelling'
             job.lease_until = now() + timedelta(seconds=30)

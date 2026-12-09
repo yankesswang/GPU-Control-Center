@@ -129,7 +129,7 @@ def _register_llm_host(client: TestClient, node_id: str = 'gpu-node-01'):
     return llm
 
 
-def _register_comfyui_host(client: TestClient, node_id: str = 'comfy-node-01'):
+def _register_comfyui_host(client: TestClient, node_id: str = 'comfy-node-01', extra_caps: tuple[str, ...] = ()):
     ckpt = {
         'id': 'comfyui:sdxl.safetensors',
         'name': 'sdxl.safetensors',
@@ -147,6 +147,7 @@ def _register_comfyui_host(client: TestClient, node_id: str = 'comfy-node-01'):
             'comfyui.txt2img',
             'comfyui.workflow',
             'comfyui:sdxl.safetensors',
+            *extra_caps,
         ],
         'model_catalog': [ckpt],
         'metrics': {
@@ -1493,3 +1494,30 @@ def test_capability_alias_routing(env):
     assert reasoning_primary == 'ollama:deepseek-r1:14b'
     fast_primary, _ = _resolve_llm_candidates('auto:fast')
     assert fast_primary == 'ollama:qwen3-vl:8b'
+
+
+def test_comfy_workflow_is_placed_only_on_hosts_with_its_diffusion_model(env):
+    from app.services import comfyui_workflow_required_models
+
+    client, _ = env
+    _register_comfyui_host(client, 'comfy-sdxl-only')
+    video_wf = {
+        'unet': {'class_type': 'UNETLoader', 'inputs': {'unet_name': 'h3_fl2va.safetensors', 'weight_dtype': 'default'}},
+        'clip': {'class_type': 'CLIPLoader', 'inputs': {'clip_name': 'te.safetensors', 'type': 'minimax'}},
+        'img': {'class_type': 'LoadImage', 'inputs': {'image': 'key.png'}},
+    }
+    assert comfyui_workflow_required_models(video_wf) == ['comfyui:h3_fl2va.safetensors']
+
+    res = client.post('/api/v1/jobs', json={'task_type': 'comfy_workflow', 'workflow': video_wf, 'timeout_seconds': 1800})
+    assert res.status_code == 201, res.text
+    job = res.json()
+    assert job['parameters']['required_capabilities'] == ['comfyui:h3_fl2va.safetensors']
+    assert job['parameters']['timeout_seconds'] == 1800
+
+    # A ComfyUI host without the video weights must never claim it.
+    for _ in range(5):
+        claimed = client.post('/api/agent/nodes/comfy-sdxl-only/claim', headers=AGENT_HEADERS).json().get('job')
+        assert claimed is None or claimed['id'] != job['id']
+
+    _register_comfyui_host(client, 'comfy-h3', extra_caps=('comfyui:h3_fl2va.safetensors',))
+    assert _claim_until_found(client, 'comfy-h3')['id'] == job['id']

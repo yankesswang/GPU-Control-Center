@@ -300,6 +300,12 @@ def _is_lmstudio_worker(proc: dict[str, Any]) -> bool:
     return 'llmworker' in cmd or (('.lmstudio' in name or 'lm-studio' in name) and 'crashpad' not in cmd)
 
 
+def _is_llama_server(proc: dict[str, Any]) -> bool:
+    name = proc.get('process_name', '').lower()
+    cmd = proc.get('cmdline', '').lower()
+    return ('llama-server' in name or 'llama-server' in cmd) and not _is_ollama_runner(proc)
+
+
 def _is_ollama_runner(proc: dict[str, Any]) -> bool:
     name = proc.get('process_name', '').lower()
     cmd = proc.get('cmdline', '').lower()
@@ -588,12 +594,26 @@ def attach_lmstudio_observations(
     processes: dict[int, dict[str, Any]] | None,
     model_paths: dict[str, str] | None = None,
     matched_pids: set[int] | None = None,
+    *,
+    include_llama_server: bool = False,
 ) -> list[dict[str, Any]]:
-    """Attach observed NVIDIA GPU usage to LM Studio loaded model entries."""
+    """Attach observed NVIDIA GPU usage to LM Studio (or llama.cpp server) loaded model entries.
+
+    With include_llama_server, plain llama-server processes also count as workers (llama.cpp
+    runtimes are often served by LM Studio's bundled engine), and PIDs already attributed to
+    another runtime are skipped.
+    """
     paths_by_id = model_paths or {}
     if processes is None:
         return [{**m, 'observed_gpus': [], 'observed_status': 'unavailable'} for m in loaded_models]
-    workers = [p for p in processes.values() if _is_lmstudio_worker(p)]
+    if include_llama_server:
+        claimed = matched_pids or set()
+        workers = [
+            p for p in processes.values()
+            if (_is_lmstudio_worker(p) or _is_llama_server(p)) and p.get('pid') not in claimed
+        ]
+    else:
+        workers = [p for p in processes.values() if _is_lmstudio_worker(p)]
     path_counts: dict[str, int] = {}
     for m in loaded_models:
         mp = paths_by_id.get(m.get('instance_id') or '') or m.get('model_path')

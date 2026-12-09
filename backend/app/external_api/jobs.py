@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 
 from .. import db as database
 from ..artifacts import load_artifact_bytes
+from ..context_guard import is_context_overflow_job_snapshot
 from ..job_records import public_job_dict, record
 from ..models import Job, JobArtifact
 from ..scheduler import check_admission
@@ -240,11 +241,12 @@ async def _stream_openai_chat(job_id: str, model_label: str, timeout_seconds: fl
             yield 'data: [DONE]\n\n'
             return
         if status in ('failed', 'cancelled', 'unknown'):
+            is_ctx = status == 'failed' and is_context_overflow_job_snapshot(snap)
             err = {
                 'error': {
                     'message': snap.get('error') or f'Job {status}',
-                    'type': 'server_error',
-                    'code': status,
+                    'type': 'invalid_request_error' if is_ctx else 'server_error',
+                    'code': 'context_length_exceeded' if is_ctx else status,
                     'job_id': job_id,
                 }
             }
@@ -370,6 +372,11 @@ def _build_image_parameters(
     }
     if is_workflow:
         params['workflow'] = workflow
+        from ..services import comfyui_workflow_required_models
+        required = comfyui_workflow_required_models(workflow)
+        if required:
+            # The scheduler places the workflow only on hosts that advertise these weights.
+            params['required_capabilities'] = required
         if prompt:
             params['prompt'] = prompt
         if overrides:

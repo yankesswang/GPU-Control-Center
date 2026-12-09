@@ -9,6 +9,7 @@ from sqlalchemy import select, text
 
 from . import db as database
 from .models import Node
+from .runtime_autostart import llamacpp_router_key
 
 log = logging.getLogger(__name__)
 
@@ -30,9 +31,14 @@ def worker_environment(node):
     ):
         env.pop(key, None)
     env.update(API_URL=os.getenv('REMOTE_WORKER_API_URL', 'http://127.0.0.1:8000'),
-               NODE_ID=node.id, GCC_REMOTE_CONFIG=json.dumps({'name': node.name, 'services': node.connection_services}))
+               NODE_ID=node.id, GCC_REMOTE_CONFIG=json.dumps({'name': node.name, 'host': getattr(node, 'connection_host', None), 'services': node.connection_services}))
     for provider in ('lmstudio', 'ollama', 'comfyui', 'vllm', 'llamacpp'):
         env[provider.upper() + '_URL'] = node.connection_services.get(provider, 'http://127.0.0.1:1')
+    if 'llamacpp' in (node.connection_services or {}):
+        # Authenticates to the router GCC may start on this host; a keyless llama-server ignores it.
+        key = llamacpp_router_key(node.id)
+        if key:
+            env['LLAMACPP_API_KEY'] = key
     return env
 
 
@@ -71,9 +77,9 @@ async def supervise_remote_connections():
                                 await stop_worker(workers.pop(node_id))
                                 signatures.pop(node_id, None)
                         for node in nodes:
-                            signature = json.dumps(node.connection_services or {}, sort_keys=True)
+                            signature = json.dumps([node.connection_host, node.connection_services or {}], sort_keys=True)
                             if node.id in workers and workers[node.id].returncode is None and signatures.get(node.id) != signature:
-                                # A newly registered runtime (e.g. by autostart) needs a worker with its URL.
+                                # Recreate the worker with the current host and runtime URLs.
                                 await stop_worker(workers.pop(node.id))
                             if node.id not in workers or workers[node.id].returncode is not None:
                                 workers[node.id] = await asyncio.create_subprocess_exec(

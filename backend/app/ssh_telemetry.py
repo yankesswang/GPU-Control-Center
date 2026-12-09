@@ -126,7 +126,8 @@ INSTALL_KEY_COMMANDS = {
 HARDWARE_KEYS = frozenset({
     'cpu_percent', 'cpu_temp_c', 'ram_percent', 'ram_total_gb', 'ram_used_gb',
     'ram_available_gb', 'swap_used_gb', 'swap_total_gb', 'memory_psi_some_avg10',
-    'disk_total_bytes', 'disk_used_bytes', 'disk_free_bytes', 'disk_percent', 'load_avg_1m', 'gpus', 'platform_os', 'platform_arch',
+    'disk_total_bytes', 'disk_used_bytes', 'disk_free_bytes', 'disk_percent',
+    'disk_inode_percent', 'disk_volumes', 'load_avg_1m', 'gpus', 'platform_os', 'platform_arch',
     'resource_metrics_sampled_at',
 })
 
@@ -391,9 +392,35 @@ def read_metrics(client, platform: str) -> dict:
             raise ValueError('Unexpected platform')
         clean = {k: v for k, v in data.items() if k in HARDWARE_KEYS}
         for key, value in clean.items():
-            if key not in ('gpus', 'platform_os', 'platform_arch') and value is not None:
+            if key not in ('gpus', 'disk_volumes', 'platform_os', 'platform_arch') and value is not None:
                 if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
                     raise ValueError('Invalid metric')
+        if 'disk_volumes' in clean and clean['disk_volumes'] is not None:
+            raw_vols = clean['disk_volumes']
+            if not isinstance(raw_vols, list) or len(raw_vols) > 16:
+                raise ValueError('Invalid disk volumes')
+            sanitized_vols = []
+            for vol in raw_vols:
+                if not isinstance(vol, dict) or not isinstance(vol.get('mount'), str) or not vol['mount']:
+                    raise ValueError('Invalid disk volume entry')
+                for k in ('total_bytes', 'used_bytes', 'free_bytes', 'percent', 'inode_percent'):
+                    v = vol.get(k)
+                    if v is not None and (isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0):
+                        raise ValueError('Invalid disk volume metric')
+                entry = {
+                    'mount': vol['mount'][:160],
+                    'device': str(vol.get('device') or '')[:120],
+                    'fstype': str(vol.get('fstype') or '')[:32],
+                    'total_bytes': int(vol['total_bytes']) if vol.get('total_bytes') is not None else None,
+                    'used_bytes': int(vol['used_bytes']) if vol.get('used_bytes') is not None else None,
+                    'free_bytes': int(vol['free_bytes']) if vol.get('free_bytes') is not None else None,
+                    'percent': round(float(vol['percent']), 1) if vol.get('percent') is not None else None,
+                    'is_system': bool(vol.get('is_system')),
+                }
+                if vol.get('inode_percent') is not None:
+                    entry['inode_percent'] = round(float(vol['inode_percent']), 1)
+                sanitized_vols.append(entry)
+            clean['disk_volumes'] = sanitized_vols
         if not isinstance(clean.get('gpus'), list) or len(clean['gpus']) > 64:
             raise ValueError('Invalid GPUs')
         for gpu in clean['gpus']:
@@ -433,6 +460,7 @@ class SSHTelemetry:
     def __init__(self):
         self.sessions: dict[str, SSHSession] = {}
         self.last_errors: dict[str, str] = {}
+        self._replacement_hosts: dict[str, str] = {}
         self._retry_after: dict[str, float] = {}
         self._retry_backoff: dict[str, float] = {}
         self.lock = threading.RLock()
@@ -514,7 +542,7 @@ class SSHTelemetry:
         except Exception:
             client.close()
             raise
-        self._store_session(node_id, SSHSession(client, metrics, platform, auth_mode='key', expires=float('inf')))
+        self._store_session(node_id, host, SSHSession(client, metrics, platform, auth_mode='key', expires=float('inf')))
 
     def connect(self, node_id: str, host: str, login: SSHLogin, *, trusted_keys: bool = False) -> None:
         mode = login.resolved_auth_mode()
@@ -554,10 +582,13 @@ class SSHTelemetry:
         except Exception:
             client.close()
             raise
-        self._store_session(node_id, SSHSession(client, metrics, platform, auth_mode='password'))
+        self._store_session(node_id, host, SSHSession(client, metrics, platform, auth_mode='password'))
 
-    def _store_session(self, node_id: str, session: SSHSession) -> None:
+    def _store_session(self, node_id: str, host: str, session: SSHSession) -> None:
         with self.lock:
+            if self._replacement_hosts.get(node_id, host) != host:
+                session.client.close()
+                raise TelemetryError('host_address_changed', 'The host address changed. Try again.')
             previous = self.sessions.pop(node_id, None)
             self.sessions[node_id] = session
             self.last_errors.pop(node_id, None)
@@ -566,8 +597,10 @@ class SSHTelemetry:
         if previous:
             previous.client.close()
 
-    def disconnect(self, node_id: str) -> None:
+    def disconnect(self, node_id: str, *, replacement_host: str | None = None) -> None:
         with self.lock:
+            if replacement_host is not None:
+                self._replacement_hosts[node_id] = replacement_host
             session = self.sessions.pop(node_id, None)
             self.last_errors.pop(node_id, None)
             self._retry_after.pop(node_id, None)
@@ -596,16 +629,36 @@ class SSHTelemetry:
                 processes = None
         if processes is not None:
             matched: set[int] = set()
-            for provider in ('lmstudio', 'ollama'):
+            for provider in ('lmstudio', 'ollama', 'llamacpp'):
                 runtime = clean.get(provider)
                 if not isinstance(runtime, dict) or runtime.get('loaded_models_status') != 'online':
                     continue
                 loaded = runtime.get('loaded_models')
                 if not loaded:
                     continue
-                observed = (attach_lmstudio_observations(loaded, processes, matched_pids=matched)
-                            if provider == 'lmstudio' else
-                            attach_ollama_observations(loaded, processes, {}, matched_pids=matched))
+                if provider in ('lmstudio', 'llamacpp') and any(isinstance(m.get('pid'), int) for m in loaded):
+                    # GCC's own per-GPU llama-server instances report their PID: match it exactly.
+                    observed = []
+                    for m in loaded:
+                        pid = m.get('pid')
+                        proc = processes.get(pid) if isinstance(pid, int) else None
+                        if proc is None:
+                            observed.append({**m, 'observed_gpus': [], 'observed_status': 'unmatched'})
+                            continue
+                        matched.add(pid)
+                        gpus = proc.get('gpus') or []
+                        observed.append({**m, 'observed_gpus': gpus, 'observed_status': 'observed' if gpus else 'cpu_only'})
+                    clean[provider] = {**runtime, 'loaded_models': observed}
+                    continue
+                if provider == 'lmstudio':
+                    observed = attach_lmstudio_observations(loaded, processes, matched_pids=matched)
+                elif provider == 'llamacpp':
+                    # llama.cpp endpoints are usually LM Studio's engine or a bare llama-server.
+                    observed = attach_lmstudio_observations(
+                        loaded, processes, matched_pids=matched, include_llama_server=True,
+                    )
+                else:
+                    observed = attach_ollama_observations(loaded, processes, {}, matched_pids=matched)
                 clean[provider] = {**runtime, 'loaded_models': observed}
             if isinstance(clean.get('comfyui'), dict):
                 clean['comfyui'] = merge_comfyui_active_models(
@@ -640,7 +693,7 @@ class SSHTelemetry:
             raise TelemetryError('ssh_storage_invalid', 'Invalid storage response.')
         return data
 
-    def run_command(self, node_id: str, build_command: Callable[[str], str], timeout: int) -> bytes:
+    def run_command(self, node_id: str, build_command: Callable[[str], str], timeout: int, *, stdin_data: bytes | None = None) -> bytes:
         """Run a fixed, server-built command on a connected host (the builder receives its platform)."""
         with self.lock:
             session = self.sessions.get(node_id)
@@ -650,7 +703,7 @@ class SSHTelemetry:
         if not session.lock.acquire(timeout=timeout):
             raise TelemetryError('ssh_session_busy', 'SSH session is busy.')
         try:
-            return read_command(session.client, command, timeout)
+            return read_command(session.client, command, timeout, stdin_data=stdin_data)
         finally:
             session.lock.release()
 
@@ -716,15 +769,11 @@ class SSHTelemetry:
         try:
             self.connect_with_key(node_id, host, username, port, trusted_keys=True)
             return node_id
-        except TelemetryError as exc:
+        except Exception as exc:
             with self.lock:
-                self.last_errors[node_id] = exc.code
-                delay = min(AUTOCONNECT_BACKOFF_MAX, self._retry_backoff.get(node_id, AUTOCONNECT_BACKOFF_INITIAL / 2) * 2)
-                self._retry_backoff[node_id] = delay
-                self._retry_after[node_id] = time.monotonic() + delay
-        except Exception:
-            with self.lock:
-                self.last_errors[node_id] = 'ssh_connection_failed'
+                if self._replacement_hosts.get(node_id, host) != host:
+                    return None
+                self.last_errors[node_id] = exc.code if isinstance(exc, TelemetryError) else 'ssh_connection_failed'
                 delay = min(AUTOCONNECT_BACKOFF_MAX, self._retry_backoff.get(node_id, AUTOCONNECT_BACKOFF_INITIAL / 2) * 2)
                 self._retry_backoff[node_id] = delay
                 self._retry_after[node_id] = time.monotonic() + delay

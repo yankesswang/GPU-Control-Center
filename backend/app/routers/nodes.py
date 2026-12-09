@@ -1,5 +1,7 @@
 """Hosts: catalog, connections, SSH telemetry, host passwords, settings, storage and model control."""
+import asyncio
 from datetime import timedelta
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from sqlalchemy import or_, select
@@ -8,7 +10,9 @@ from sqlalchemy.exc import IntegrityError
 from .. import cluster_service
 from .. import db as database
 from .. import ssh_telemetry as ssh_mod
-from ..connections import AddConnectionInput, ConnectionInput, discover_services
+from ..connections import (
+    AddConnectionInput, ConnectionInput, RemoteAddressUpdate, discover_services, move_service_origins, probe_service,
+)
 from ..errors import ApiError
 from ..host_auth import (
     check_rate_limit,
@@ -65,15 +69,17 @@ async def test_connection(body: ConnectionInput):
 
 @router.post('/api/connections', status_code=201)
 async def add_connection(body: AddConnectionInput, request: Request):
+    if body.ssh_setup and urlsplit(body.url).port is not None:
+        # Autostart registers runtimes on their default ports only.
+        raise HTTPException(422, 'SSH setup takes a host address without a port.')
     discovered = await discover_services(body.url)
-    if not discovered['ok']:
+    if not discovered['ok'] and not body.ssh_setup:
         raise HTTPException(422, discovered['message'])
     services = {s['provider']: s['url'] for s in discovered['services']}
     try:
         with database.Session.begin() as db:
             # The normalized host, independent of an optional explicit port,
             # represents one scheduler slot even if it exposes several services.
-            from urllib.parse import urlsplit
             host = (urlsplit(body.url).hostname or '').lower()  # validated by AddConnectionInput
             if db.get(Node, body.name) or db.scalar(select(Node.id).where(Node.connection_host == host)):
                 raise ApiError(409, 'host_already_registered', 'This host name or address is already registered.')
@@ -93,6 +99,119 @@ async def add_connection(body: AddConnectionInput, request: Request):
             return node_dict(node, request)
     except IntegrityError:
         raise ApiError(409, 'host_already_registered', 'This host name or address is already registered.') from None
+
+
+@router.patch('/api/nodes/{node_id}/connections/address')
+def update_remote_address(node_id: str, body: RemoteAddressUpdate, request: Request):
+    try:
+        with database.Session.begin() as db:
+            node = db.get(Node, node_id, with_for_update=True)
+            if not node:
+                raise ApiError(404, 'node_not_found', 'Node not found.')
+            if node.mode == 'demo' or not node.connection_host:
+                raise ApiError(422, 'remote_host_required', 'Only registered remote hosts have an editable address.')
+            if node.auth_password_hash and get_node_unlock_expiry(request, node) is None:
+                if body.operation_password is None:
+                    raise ApiError(403, 'host_locked', 'Unlock this host before changing its address.',
+                                   headers={'X-Host-Auth-Required': 'true'})
+                verify_host_unlock_password(request, node, body.operation_password.get_secret_value())
+            if node.connection_host == body.address:
+                return node_dict(node, request)
+            if db.scalar(select(Job.id).where(Job.node_id == node_id, Job.status.in_(ACTIVE)).limit(1)):
+                raise ApiError(409, 'host_address_busy', 'Wait for this host’s active or unconfirmed work to finish before changing its address.')
+
+            node.connection_host = body.address
+            node.connection_services = move_service_origins(node.connection_services or {}, body.address)
+            node.capabilities = []
+            node.model_catalog = []
+            # A worker for the new address must report before it can claim work.
+            node.metrics = {'remote': True, 'simulated': False, 'gpus': [], 'remote_address_pending': True}
+            db.flush()  # Check uniqueness before discarding the old SSH session.
+            ssh_mod.ssh_telemetry.disconnect(node_id, replacement_host=body.address)
+            remote_throttle.reset(node_id)
+            return node_dict(node, request)
+    except IntegrityError:
+        raise ApiError(409, 'host_already_registered', 'This address is already registered.') from None
+
+
+@router.post('/api/nodes/{node_id}/connections/rediscover')
+async def rediscover_connection(node_id: str, request: Request):
+    """Probe a registered remote host's default ports again and add newly reachable services.
+
+    For a runtime installed after the host was added (e.g. ComfyUI). Known
+    services are kept even when a probe fails: they may be briefly down, and a
+    GCC-started llama.cpp router answers probes with 401.
+    """
+    with database.Session() as db:
+        node = db.get(Node, node_id)
+        if not node:
+            raise HTTPException(404, 'Node not found')
+        if node.mode == 'demo' or not node.connection_host:
+            raise HTTPException(422, 'Only remote service hosts can be rediscovered.')
+        if node.auth_password_hash and get_node_unlock_expiry(request, node) is None:
+            raise ApiError(403, 'host_locked', 'Unlock this host before changing its services.',
+                           headers={'X-Host-Auth-Required': 'true'})
+        host = node.connection_host
+    discovered = await discover_services('http://' + (f'[{host}]' if ':' in host else host))
+    found = {s['provider']: s['url'] for s in discovered['services']}
+    with database.Session.begin() as db:
+        node = db.get(Node, node_id, with_for_update=True)
+        if not node:
+            raise HTTPException(404, 'Node not found')
+        if node.connection_host != host:
+            raise ApiError(409, 'host_address_changed', 'The host address changed. Try again.')
+        current = dict(node.connection_services or {})
+        added = sorted(p for p in found if p not in current)
+        if added:
+            # Reassign so SQLAlchemy sees the JSON change; the worker supervisor restarts on it.
+            node.connection_services = {**current, **{p: found[p] for p in added}}
+        return {'added': added, 'checks': discovered['checks'], 'node': node_dict(node, request)}
+
+
+@router.post('/api/nodes/{node_id}/connections/retest')
+async def retest_connection(node_id: str, request: Request):
+    """Probe a remote host's registered services now and retry SSH key auto-connect immediately.
+
+    Read-only toward the host record: it changes no services or settings, so it
+    needs no unlock. Node status still follows the worker's next heartbeat; this
+    reports what is reachable right now and skips any SSH retry backoff.
+    """
+    with database.Session() as db:
+        node = db.get(Node, node_id)
+        if not node:
+            raise HTTPException(404, 'Node not found')
+        if node.mode == 'demo' or not node.connection_host:
+            raise HTTPException(422, 'Only remote service hosts can be retested.')
+        host = node.connection_host
+        services = dict(node.connection_services or {})
+        ssh_target_info = (
+            (node.connection_host, node.ssh_username, node.ssh_port or 22)
+            if node.ssh_auto_connect and node.ssh_username else None
+        )
+    checks = await asyncio.gather(*(probe_service(p, url) for p, url in sorted(services.items())))
+    ssh_result = {'attempted': False, 'connected': False, 'code': None}
+    if ssh_target_info is not None:
+        host, username, port = ssh_target_info
+        ssh_result['attempted'] = True
+        connected = await asyncio.to_thread(
+            ssh_mod.ssh_telemetry._connect_target, (node_id, host, username, port))
+        ssh_result['connected'] = connected is not None
+        if not ssh_result['connected']:
+            ssh_result['code'] = ssh_mod.ssh_telemetry.last_errors.get(node_id)
+    with database.Session.begin() as db:
+        node = db.get(Node, node_id, with_for_update=True)
+        if not node:
+            raise HTTPException(404, 'Node not found')
+        if node.connection_host != host:
+            raise ApiError(409, 'host_address_changed', 'The host address changed. Try again.')
+        if ssh_result['connected']:
+            node.metrics = ssh_mod.ssh_telemetry.overlay(node_id, node.metrics)
+        return {
+            'reachable': any(c['ok'] for c in checks),
+            'checks': list(checks),
+            'ssh': ssh_result,
+            'node': node_dict(node, request),
+        }
 
 
 def verify_host_unlock_password(request: Request, node: Node, password: str) -> None:
@@ -123,6 +242,7 @@ def save_ssh_metrics(
     node_id: str,
     request: Request,
     *,
+    expected_host: str,
     ssh_config: tuple[str, int, bool] | None = None,
     disable_auto_connect: bool = False,
 ):
@@ -131,9 +251,12 @@ def save_ssh_metrics(
         if not node:
             ssh_mod.ssh_telemetry.disconnect(node_id)
             raise HTTPException(404, 'Node not found')
+        if node.connection_host != expected_host:
+            raise ApiError(409, 'host_address_changed', 'The host address changed. Try again.')
         if ssh_config is not None:
             node.ssh_username, node.ssh_port, node.ssh_auto_connect = ssh_config
         elif disable_auto_connect:
+            ssh_mod.ssh_telemetry.disconnect(node_id)
             node.ssh_auto_connect = False
         node.metrics = ssh_mod.ssh_telemetry.overlay(node_id, node.metrics)
         return node_dict(node, request)
@@ -197,14 +320,13 @@ def run_ssh_login(node_id: str, host: str, body: SSHLogin, request: Request, *, 
         raise HTTPException(status_code, detail={'code': exc.code, 'message': exc.message}) from None
     clear_auth_failures(request, rate_key)
     ssh_config = (body.username, body.port, True) if mode in ('key', 'install_key') else None
-    return {'connected': True, 'node': save_ssh_metrics(node_id, request, ssh_config=ssh_config)}
+    return {'connected': True, 'node': save_ssh_metrics(node_id, request, expected_host=host, ssh_config=ssh_config)}
 
 
 @router.delete('/api/nodes/{node_id}/ssh-telemetry')
 def disconnect_ssh_telemetry(node_id: str, request: Request):
-    ssh_target(node_id, request)
-    ssh_mod.ssh_telemetry.disconnect(node_id)
-    return save_ssh_metrics(node_id, request, disable_auto_connect=True)
+    host = ssh_target(node_id, request)
+    return save_ssh_metrics(node_id, request, expected_host=host, disable_auto_connect=True)
 
 
 @router.post('/api/nodes/{node_id}/auth/unlock')
@@ -411,7 +533,7 @@ def storage_snapshot(node, remote_snapshot: dict | None = None):
         entry['delete_reason'] = ''
         try:
             from ..model_storage import require_idle
-            require_idle(entry['provider'], metrics)
+            require_idle(entry['provider'], metrics, router_unloads=True)
         except RuntimeError as exc:
             entry['deletable'] = False
             entry['delete_reason'] = str(exc)

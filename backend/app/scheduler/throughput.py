@@ -7,6 +7,7 @@ from typing import Any
 
 from sqlalchemy import desc, func, select
 
+from ..context_guard import is_client_input_error_job
 from ..models import Job, SchedulerPolicy
 from .cache import PREFIX_CACHE_TTL_S, compute_cache_routing_keys
 from .policy import _ensure_utc, _finite
@@ -126,6 +127,45 @@ def normalize_model_key(model_id: str | None) -> str:
             text = text[len(prefix):]
             break
     return text.strip().lower()
+
+
+def model_family_key(model_id: str | None) -> str:
+    """Runtime- and publisher-agnostic key: 'lmstudio:qwen/qwen3.8-27b' and 'lmstudio:qwen3.8-27b' match."""
+    return normalize_model_key(model_id).rsplit('/', 1)[-1]
+
+
+def model_equivalence_enabled() -> bool:
+    import os
+
+    return os.getenv('GCC_MODEL_EQUIVALENCE', 'true').strip().lower() not in ('0', 'false', 'off', 'no')
+
+
+def equivalent_llm_candidates(model_id: str, catalog: Any) -> list[str]:
+    """[model_id] plus the same model published under another name on the same runtime (e.g. 'lmstudio:qwen3.8-27b'
+    and 'lmstudio:qwen/qwen3.8-27b' on another host), so equivalent copies share the load.
+
+    An explicit runtime prefix is honoured: cross-runtime matching stays limited to unprefixed requests.
+    """
+    if not model_equivalence_enabled() or ':' not in model_id:
+        return [model_id]
+    runtime = model_id.split(':', 1)[0]
+    family = model_family_key(model_id)
+    specs = catalog.values() if isinstance(catalog, dict) else catalog
+    out = [model_id]
+    for spec in specs or []:
+        if not isinstance(spec, dict):
+            continue
+        mid = spec.get('id')
+        if (
+            isinstance(mid, str) and mid not in out
+            and spec.get('available') and not spec.get('hidden')
+            and spec.get('model_type', 'llm') == 'llm'
+            and spec.get('runtime') == runtime
+            and mid.startswith(f'{runtime}:')
+            and family and model_family_key(mid) == family
+        ):
+            out.append(mid)
+    return out
 
 
 def estimate_hardware_compute_rating(gpus: list[dict[str, Any]]) -> tuple[float | None, str | None, bool]:
@@ -286,12 +326,14 @@ def compute_cluster_throughput(
         if is_control:
             continue
 
-        # 1. Circuit-breaker trailing failure streaks (cancelled is user-initiated, not a node failure).
+        # 1. Circuit-breaker trailing failure streaks (cancelled and client input errors like context overflow are not node failures).
         mkey = (nid, j.model)
         if j.status == 'completed':
             node_streak_done.add(nid)
             model_streak_done.add(mkey)
         elif j.status in ('failed', 'unknown'):
+            if j.status == 'failed' and is_client_input_error_job(j):
+                continue
             age_s = max(0.0, (now_ts - (fin or now_ts)).total_seconds())
             if age_s <= failure_window_s:
                 if nid not in node_streak_done:

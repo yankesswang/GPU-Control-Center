@@ -45,6 +45,8 @@ class JobInput(BaseModel):
     seed: int | None = Field(default=None, ge=0, le=2147483647)
     stop: str | list[str] | None = None
     num_ctx: int | None = Field(default=None, ge=256, le=262144)
+    draft_num_predict: int | None = Field(default=None, ge=0, le=32, strict=True)
+    context_overflow: Literal['reject', 'truncate'] | None = None
     reasoning_effort: Literal['off', 'on', 'low', 'medium', 'high'] | None = None
     think: bool | None = None
     # ComfyUI image / workflow parameters
@@ -113,6 +115,8 @@ class SchedulerPolicyUpdate(BaseModel):
     ram_guard_pct: float = Field(default=92.0, ge=50.0, le=100.0, allow_inf_nan=False)
     ram_min_available_gb: float = Field(default=4.0, ge=0.0, le=1024.0, allow_inf_nan=False)
     memory_psi_guard_pct: float = Field(default=20.0, ge=0.0, le=100.0, allow_inf_nan=False)
+    disk_guard_pct: float = Field(default=95.0, ge=50.0, le=100.0, allow_inf_nan=False)
+    disk_min_free_gb: float = Field(default=10.0, ge=0.0, le=2048.0, allow_inf_nan=False)
     protect_display_gpu: bool = True
     auto_resource_recovery: bool = True
     recovery_idle_s: int = Field(default=30, ge=10, le=3600)
@@ -123,9 +127,18 @@ class SchedulerPolicyUpdate(BaseModel):
     routing_margin: float = Field(default=1.0, ge=0.1, le=20.0)
     circuit_breaker_threshold: int = Field(default=3, ge=0, le=20)
     circuit_breaker_cooldown_s: int = Field(default=60, ge=5, le=3600)
+    host_preference: Literal['auto', 'local_first', 'remote_first', 'compute_first', 'custom'] = 'auto'
+    host_preference_order: list[str] = Field(default_factory=list, max_length=100)
+    weight_host_preference: float = Field(default=3.0, ge=0.0, le=10.0, allow_inf_nan=False)
 
     @model_validator(mode='after')
     def validate_policy(self):
+        order: list[str] = []
+        for raw in self.host_preference_order or []:
+            node_id = str(raw).strip()[:100]
+            if node_id and node_id not in order:
+                order.append(node_id)
+        self.host_preference_order = order
         if self.thermal_hard_c <= self.thermal_soft_c:
             raise ValueError('thermal_hard_c must be greater than thermal_soft_c')
         cleaned: dict[str, float] = {}
@@ -166,7 +179,9 @@ class ModelSpec(BaseModel):
     capability: str = Field(min_length=1, max_length=100)
     description: str = Field(default='', max_length=500)
     size_bytes: int | None = Field(default=None, ge=0)
+    mmproj_size_bytes: int | None = Field(default=None, ge=0)
     max_context_length: int | None = Field(default=None, ge=1)
+    mtp_supported: bool | None = None
 
 
 class Heartbeat(BaseModel):
@@ -233,10 +248,25 @@ class Report(BaseModel):
     node_id: str
     attempt_id: str
     progress: float = Field(ge=0, le=100)
-    status: Literal['running', 'completed', 'cancelled', 'failed', 'unknown'] = 'running'
+    status: Literal['running', 'completed', 'cancelled', 'failed', 'unknown', 'resource_wait'] = 'running'
     message: str | None = Field(default=None, max_length=2000)
     result: dict | None = None
     runtime_state: dict | None = None
+
+
+class LlamaInstanceRequest(BaseModel):
+    """A remote agent's request for GCC's per-GPU llama-server instances on its SSH-connected host."""
+    action: Literal['instances', 'instance_load', 'instance_unload']
+    job_id: str | None = Field(default=None, max_length=64)
+    attempt_id: str | None = Field(default=None, max_length=64)
+    model: str | None = Field(default=None, min_length=1, max_length=200)
+    gpu_indices: list[int] | None = Field(default=None, max_length=16)
+    context_length: int | None = Field(default=None, ge=256, le=1_048_576)
+    # A single-GPU replica of the model for a scheduler-assigned request (several cards may each hold one).
+    replica: bool = False
+    parallel_slots: int | None = Field(default=None, ge=1, le=16)
+    kv_cache_quantization: Literal['f16', 'q8_0', 'q4_0'] | None = None
+    flash_attention: bool | None = None
 
 
 def _normalize_currency_code(code: str) -> str:

@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 
 from .. import cluster_service, job_service
 from .. import db as database
+from ..context_guard import ContextLengthExceededError, preflight_validate_context
 from ..errors import ApiError
 from ..host_auth import (
     check_rate_limit,
@@ -253,6 +254,10 @@ async def api_v1_text_generate(
         params['think'] = body.think
     if body.num_ctx is not None:
         params['num_ctx'] = body.num_ctx
+    if body.draft_num_predict is not None:
+        params['draft_num_predict'] = body.draft_num_predict
+    if body.context_overflow is not None:
+        params['context_overflow'] = body.context_overflow
     if body.sla_class is not None:
         params['sla_class'] = body.sla_class
     if body.deadline_seconds is not None:
@@ -263,6 +268,18 @@ async def api_v1_text_generate(
         params['fallback_models'] = fallbacks
     if body.allow_defer is not None:
         params['allow_defer'] = body.allow_defer
+
+    try:
+        with database.Session() as db:
+            params, ctx_meta = preflight_validate_context(
+                db,
+                candidate_models or [resolved_model],
+                params,
+            )
+    except ContextLengthExceededError as exc:
+        raise ApiError(400, 'context_length_exceeded', str(exc)) from exc
+    if ctx_meta.get('truncated'):
+        params['_context_truncated'] = ctx_meta
 
     job, reused = _enqueue_external_job(
         name=job_name,
@@ -484,6 +501,8 @@ def api_v1_submit_job(
             params['think'] = body.think
         if body.num_ctx is not None:
             params['num_ctx'] = body.num_ctx
+        if body.draft_num_predict is not None:
+            params['draft_num_predict'] = body.draft_num_predict
         if body.sla_class is not None:
             params['sla_class'] = body.sla_class
         if body.deadline_seconds is not None:

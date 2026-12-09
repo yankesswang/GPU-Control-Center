@@ -1,4 +1,6 @@
 import json
+from contextlib import contextmanager
+from types import SimpleNamespace
 import httpx
 import pytest
 from app.placement import (
@@ -14,6 +16,8 @@ from app.placement import (
 )
 from app.runtimes import control_ollama, generate_ollama, resident_ollama, ExecutionUncertain
 from app.services import (
+    _lmstudio_sdk_load_mtp,
+    _lmstudio_sdk_read_mtp,
     lmstudio_inventory,
     control_lmstudio,
     generate_lmstudio,
@@ -32,6 +36,73 @@ def client_for(handler):
 def inventory(loaded=False):
     return {'models':[{'key':'test','type':'llm','display_name':'Test',
                        'loaded_instances':[{'id':'real-instance-id'}] if loaded else []}]}
+
+
+@pytest.mark.parametrize('draft_tokens', [0, 2])
+def test_lmstudio_sdk_loads_and_reads_mtp_config(draft_tokens):
+    class Namespace:
+        @contextmanager
+        def _create_channel(self, endpoint):
+            self.fields = endpoint.creation_params['loadConfigStack']['layers'][0]['config']['fields']
+            yield SimpleNamespace(wait_for_result=lambda: SimpleNamespace(identifier='test'))
+
+        def remote_call(self, endpoint, params):
+            assert endpoint == 'getLoadConfig'
+            assert params.to_dict()['specifier']['query']['identifier'] == 'test'
+            return {'fields': self.fields}
+
+    namespace = Namespace()
+    assert _lmstudio_sdk_load_mtp(namespace, 'test', {'contextLength': 4096}, draft_tokens) == 'test'
+    fields = {field['key']: field['value'] for field in namespace.fields}
+    assert fields['llm.load.contextLength'] == 4096
+    assert fields['llm.load.llama.speculativeDecoding.draftMtp'] is bool(draft_tokens)
+    assert fields['llm.load.speculativeDecoding.draftMtp'] is bool(draft_tokens)
+    if draft_tokens:
+        assert fields['llm.load.llama.speculativeDecoding.draftMtpMaxTokens'] == draft_tokens
+        assert fields['llm.load.speculativeDecoding.draftMaxTokens'] == draft_tokens
+    assert _lmstudio_sdk_read_mtp(namespace, 'test') == draft_tokens
+
+
+def test_lmstudio_mtp_missing_bundled_head_returns_download_prerequisite(monkeypatch):
+    from lmstudio.json_api import LMStudioServerError
+
+    from app import services
+    from app.runtimes import MtpPrerequisiteError
+
+    @contextmanager
+    def sdk_factory(_):
+        yield SimpleNamespace(llm=object())
+
+    def load(*_):
+        raise LMStudioServerError('MTP speculative decoding requires a GGUF model with a bundled supported MTP head.')
+
+    monkeypatch.setattr(services, '_lmstudio_sdk_load_mtp', load)
+    with client_for(lambda _: httpx.Response(200, json=inventory())) as client:
+        with pytest.raises(MtpPrerequisiteError) as exc:
+            control_lmstudio(
+                client,
+                {'model': 'lmstudio:test', 'parameters': {
+                    'model_action': 'load', 'load_config': {'mtp_draft_tokens': 2},
+                }},
+                lambda **_: {'status': 'running'},
+                sdk_client_factory=sdk_factory,
+            )
+    assert exc.value.prerequisite == 'model'
+
+
+def test_lmstudio_mtp_requires_sdk_before_unloading():
+    def handler(request):
+        assert request.method == 'GET'
+        return httpx.Response(200, json=inventory(loaded=True))
+
+    with client_for(handler) as client, pytest.raises(RuntimeError, match='LM Studio SDK'):
+        control_lmstudio(
+            client,
+            {'model': 'lmstudio:test', 'parameters': {
+                'model_action': 'load', 'replace': True, 'load_config': {'mtp_draft_tokens': 2},
+            }},
+            lambda **_: {'status': 'running'},
+        )
 
 
 @pytest.mark.parametrize('action', ['load', 'unload'])
@@ -1204,6 +1275,8 @@ def test_lmstudio_generate_sends_enable_thinking_false_when_think_disabled():
             lambda **p: reports.append(p) or {'status': 'running'},
         )
     assert captured[0]['chat_template_kwargs'] == {'enable_thinking': False, 'thinking': False}
+    # The LM Studio app ignores chat_template_kwargs; only reasoning_effort="none" stops thinking there.
+    assert captured[0]['reasoning_effort'] == 'none'
     assert reports[-1]['result']['text'] == '2'
 
 
@@ -1247,3 +1320,17 @@ def test_streaming_http_error_is_reported_with_detail_and_never_crashes_formatte
     unread = httpx.Response(500, request=req, stream=httpx.ByteStream(b'{"error":"boom"}'))
     exc = httpx.HTTPStatusError('500', request=req, response=unread)
     assert _format_agent_error(exc) == '推論服務回應錯誤（HTTP 500）。'
+
+
+def test_lmstudio_json_object_mode_is_sent_as_json_schema():
+    from app.services import lmstudio_response_format
+
+    assert lmstudio_response_format({'type': 'json_object'}) == {
+        'type': 'json_schema',
+        'json_schema': {'name': 'json_object', 'strict': False, 'schema': {'type': 'object'}},
+    }
+    schema = {'type': 'object', 'properties': {'score': {'type': 'number'}}}
+    assert lmstudio_response_format({'type': 'json_object', 'schema': schema})['json_schema']['schema'] == schema
+    passthrough = {'type': 'json_schema', 'json_schema': {'name': 'x', 'schema': schema}}
+    assert lmstudio_response_format(passthrough) is passthrough
+    assert lmstudio_response_format({'type': 'text'}) == {'type': 'text'}
