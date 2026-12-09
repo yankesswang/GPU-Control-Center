@@ -54,6 +54,9 @@ log = logging.getLogger('agent')
 
 host_metrics = collect_host_metrics
 
+# httpx logs every request at INFO; with ~1 s claim polling this floods journald/syslog.
+logging.getLogger('httpx').setLevel(logging.WARNING)
+logging.getLogger('httpcore').setLevel(logging.WARNING)
 
 def _format_agent_error(exc: Exception) -> str:
     if isinstance(exc, httpx.HTTPStatusError):
