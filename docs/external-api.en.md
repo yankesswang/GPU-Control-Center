@@ -6,6 +6,13 @@ GPU Control Center exposes a standard **OpenAI-compatible API (`/v1/*`)** alongs
 
 ---
 
+## MTP acceleration
+
+- **Ollama** supports `draft_num_predict` in the job form, OpenAI-compatible Chat Completions, native text and unified job APIs, and the MCP `chat`, `run_inference`, and `submit_job` tools. Start with `1` on a compatible model and runtime. Use `0` to disable drafting or omit the field to use the model default. Ollama selects the draft mechanism from its model configuration. [Ollama API options](https://github.com/ollama/ollama/blob/main/api/types.go)
+- **Native LM Studio** accepts MTP Draft Tokens in the GPU Control Center load dialog, or `load_config.mtp_draft_tokens` in the model load API and the MCP `manage_model` tool. Use a compatible model and engine with a local SDK connection. If LM Studio exposes an Engine Protocol switch, enable it before loading. Use `0` to disable MTP or leave it blank to use defaults. If a required model or runtime is missing, the console asks before opening LM Studio’s official download resources. [LM Studio MTP release notes](https://lmstudio.ai/changelog/lmstudio/lmstudio-v0.4.14)
+- **Managed llama-server** uses the host agent setting `LLAMA_DIRECT_MTP_TOKENS` when the GGUF has embedded MTP layers and the binary supports the MTP flags. Set it in the agent environment, restart the agent, and load the model. The load dialog can override this value for an individual model instance. [llama.cpp speculative decoding](https://github.com/ggml-org/llama.cpp/blob/master/docs/speculative.md)
+- **External runtimes** configure MTP at startup. Use `--spec-type draft-mtp --spec-draft-n-max 1` for llama-server or `--speculative-config '{"method":"mtp","num_speculative_tokens":1}'` for vLLM with a compatible model. [llama-server options](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md) · [vLLM MTP](https://docs.vllm.ai/en/latest/features/speculative_decoding/mtp/)
+
 ## 1. Architecture & Central Scheduling Guarantees
 
 Every request from the External API, MCP agents, and the Web Console enters the **same FastAPI + PostgreSQL central job queue and dynamic scheduler** — never parallel queues fighting over the same GPU:

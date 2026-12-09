@@ -6,6 +6,13 @@ GPU Control Center 提供標準化的 **OpenAI 相容 API（`/v1/*`）** 與 **�
 
 ---
 
+## MTP 推論加速
+
+- **Ollama** 的「建立任務」表單、OpenAI 相容 Chat Completions、原生文字與統一任務 API，以及 MCP 的 `chat`、`run_inference` 和 `submit_job` 都可以傳入 `draft_num_predict`。請搭配支援 MTP 的 Ollama 版本及模型。可從 `1` 開始測試，`0` 停用草稿，留空沿用模型預設。這個欄位交由 Ollama 選擇模型配置的草稿機制。[Ollama 上游參數](https://github.com/ollama/ollama/blob/main/api/types.go)
+- **LM Studio 原生服務**可在 GPU Control Center 的「載入參數」設定「MTP 草稿 token 數」，或在模型載入 API／MCP `manage_model` 傳入 `load_config.mtp_draft_tokens`。需要支援內嵌 MTP 的模型、LM Studio 引擎與本機 SDK 連線。若 LM Studio 提供 Engine Protocol 開關，請啟用後再載入。輸入 `0` 關閉，留空沿用預設。控制台偵測到缺少相容模型或引擎時會顯示確認視窗，經使用者選擇後開啟官方下載入口。[LM Studio MTP 版本說明](https://lmstudio.ai/changelog/lmstudio/lmstudio-v0.4.14)
+- **GPU Control Center 管理的 llama-server** 可在主機 Agent 的環境設定 `LLAMA_DIRECT_MTP_TOKENS=1`，重新啟動 Agent 後載入 GGUF。Agent 會檢查 GGUF 的內嵌 MTP 層 metadata，以及執行檔是否提供 MTP 啟動參數；也可在載入參數調整單一模型實例。[llama.cpp 說明](https://github.com/ggml-org/llama.cpp/blob/master/docs/speculative.md)
+- **外部服務** 請在 llama-server 啟動時使用 `--spec-type draft-mtp --spec-draft-n-max 1`，或在 vLLM 啟動時設定 `--speculative-config '{"method":"mtp","num_speculative_tokens":1}'`。請依模型及服務版本的支援情況設定。[llama.cpp 伺服器選項](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md) · [vLLM MTP 文件](https://docs.vllm.ai/en/latest/features/speculative_decoding/mtp/)
+
 ## 1. 系統架構與中央排程特性
 
 所有外部 API、MCP Agent 與 Web Console 的操作都進入**同一套中央 FastAPI + PostgreSQL 任務佇列與動態排程器**，絕不建立平行佇列或各自搶卡：

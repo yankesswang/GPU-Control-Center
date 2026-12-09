@@ -50,8 +50,10 @@ flowchart TD
 | 任務類型 | 槽位模式 | `Job.assigned_gpu_index` | 並行規則 |
 | :--- | :--- | :--- | :--- |
 | `dkol:minimax`（原生獨立 `systemd-run` 行程，非控制操作） | **單卡綁定（GPU-pinned）** | `0`, `1`, … | 只要主機無獨占任務、尚有健康空閒 GPU 且系統 RAM 足夠，可每卡並行 1 筆 |
+| 本機多卡 CUDA 上由 Agent 管理的直接 llama-server 推論 | **單卡綁定（GPU-pinned）** | `0`, `1`, … | 同一模型可在每張有足夠 VRAM 的空閒卡上各跑 1 筆，每卡重用自己的模型副本 |
+| 遠端多卡主機（無 LM Studio App，由 GCC 從 SSD 直接執行）的 `lmstudio:` 推論 | **單卡綁定（GPU-pinned）** | `0`, `1`, … | 與本機相同：放得進單卡的模型每卡各一份副本，不切層分散；同一主機 llama.cpp router 的請求只與副本競爭 VRAM，可同時執行 |
 | `dkol:qwen`（單筆需 `MemoryMax=28G` 系統記憶體） | **主機獨占（Host-exclusive）** | `NULL` | 需等主機上所有活躍任務結束（`holders == 0`），執行期間阻擋全機其他任務 |
-| Ollama / LM Studio / vLLM / llama.cpp / ComfyUI / `model_action` / `storage_delete` / `resource_recovery` | **主機獨占（Host-exclusive）** | `NULL` | 需等主機上所有活躍任務結束，執行期間阻擋全機其他任務 |
+| 共用 Ollama / LM Studio / vLLM / llama.cpp / ComfyUI 與控制操作 | **主機槽** | `NULL` | 預設主機獨占，已載入且回報多個推論槽的 LLM 可併行同模型請求 |
 
 ### 3.1 單卡選卡順序（`_pick_free_gpu_slot`）
 當 `dkol:minimax` 符合單卡綁定條件時：
@@ -62,6 +64,12 @@ flowchart TD
    3. **溫度較低**（`temp_c`）
    4. **GPU 編號較小**（`index`）
 3. 認領時將 `assigned_gpu_index` 寫入資料庫，並從 `node.metrics.gpus` 解析該卡的 `uuid` 回傳為 `assigned_gpu_uuid`。Host Agent 啟動子行程時注入 `CUDA_DEVICE_ORDER=PCI_BUS_ID` 與 `CUDA_VISIBLE_DEVICES=<GPU_UUID>`，避免 PCI 與 CUDA 編號不一致。
+
+直接 llama-server 依請求的輸入、完整輸出預算與 `num_ctx` 估算單卡顯存。排程優先重用 context 足夠的副本，其次在合格空卡載入新副本。顯存不足時可量化 KV cache，仍無法單卡執行時走原有的主機槽與自適應載入流程。Agent 在主機無執行任務且副本閒置滿 120 秒時回收副本。
+
+遠端多卡主機的副本由中央 API 經 SSH 在指定 GPU 啟動（`remote_llama_router.py` 的 `instance_load` + `replica`）。已有副本的模型在副本全忙時排隊等副本槽，不會退回 router 再載入一份跨全部卡片的拷貝。冷載入時若剩餘 VRAM 不足、但 router 閒置且其模型佔用的顯存可回收，排程在 `replica_load_config.reclaim_router` 標記，Agent 先卸載 router 模型再載入副本；每卡另保留 512 MiB 給 router 的小模型（它們分散在所有卡上，每卡佔用很少）。遠端副本目前不會自動閒置回收。
+
+llama.cpp router 的常駐模型上限（`--models-max`）依 GPU 總顯存計算：每個模型以「權重 ×2.5 + 1 GiB」估算，從最大的開始累加，最壞情況全部同時常駐也不超過總顯存 90%。排程器從 router `/props` 讀取 `max_instances`；router 已滿時載入新模型會判為 `cold_evict`（需先卸載常駐模型），即使顯存仍有餘裕。遠端 router 已載入的 `llamacpp:X` 也視為 `lmstudio:X` 的熱模型。
 
 ### 3.2 並發安全與防重入
 - `/claim` 交易一開始以 `SELECT ... FOR UPDATE` 鎖住 `Node` 列，確保同主機兩個執行緒同時認領時嚴格串行，不會把同一張 GPU 分配給兩筆任務。
@@ -133,7 +141,7 @@ $$S_{\text{task}} = w_{\text{pri}} \cdot \text{priority} + w_{\text{pri}} \cdot 
   - 服務間依中位數／相對佔比正規化出 $P_{\text{fair}} \ge 0$，高流量批次服務會被扣分，防止餓死其他微服務。
 
 #### B. 節點適配度 $S_{\text{node\_fit}}$（亦用於多機讓位比較）
-$$S_{\text{node\_fit}} = T_{\text{warm}} + T_{\text{cache}} + T_{\text{compute}} + T_{\text{idle}} + T_{\text{health}} + T_{\text{reliability}} + T_{\text{pref}} + T_{\text{fallback}}$$
+$$S_{\text{node\_fit}} = T_{\text{warm}} + T_{\text{cache}} + T_{\text{compute}} + T_{\text{idle}} + T_{\text{health}} + T_{\text{reliability}} + T_{\text{pref}} + T_{\text{host}} + T_{\text{fallback}}$$
 
 | 分項 | 計算方式 |
 | :--- | :--- |
@@ -144,6 +152,7 @@ $$S_{\text{node\_fit}} = T_{\text{warm}} + T_{\text{cache}} + T_{\text{compute}}
 | **$T_{\text{health}}$（溫控與顯存健康）** | $w_{\text{health}} \times (0.45\cdot\text{vram} + 0.20\cdot\text{util} + 0.35\cdot\text{temp})$；65°C 以下滿分，65–80°C 線性遞減，80–88°C 陡降，≥ 88°C 為 -1.2；高顯存冷載入再扣 2.5 |
 | **$T_{\text{reliability}}$（穩定度）** | `half_open` 扣 `-1.2`；有近期連續失敗則扣 `-0.35 * min(3, failures)` |
 | **$T_{\text{pref}}$ / $T_{\text{fallback}}$** | 命中 `preferred_node_id` 加 `+1.5`；使用降級備援模型扣 `-0.75` |
+| **$T_{\text{host}}$（全域主機優先順序）** | `weight_host_preference`（預設 3.0，0–10）× 係數。`host_preference`：`auto` 恆為 0；`local_first` 本機 1／遠端 0；`remote_first` 遠端 1／本機 0；`compute_first` 依線上主機 `compute_score` 排名，最快 1、最慢 0（同分同名次）；`custom` 依 `host_preference_order` 第 i 位得 $(n-i)/n$，未列入者 0。遠端判定：節點有 `connection_host` 或 metrics `remote=true` |
 
 ### 5.3 七種內建策略預設權重（`POLICY_PRESETS`）
 
@@ -164,8 +173,10 @@ $$S_{\text{node\_fit}} = T_{\text{warm}} + T_{\text{cache}} + T_{\text{compute}}
 ### 6.1 本機與遠端之間的讓位（`yield`）與自動溢流（Overflow）
 每次主機來 `/claim` 時，若任務尚未指定 `target_node_id`：
 - **讓位條件**：在 `wait_s < route_reservation_s`（預設 **8 秒**）期間，檢查其他**當下有空槽**（`ready_slot` 或 `ready_gpu_slot`）且可執行該任務的主機。若他機的 `node_fit_score` 高出自己達 `routing_margin`（預設 **1.5 分**）以上，本機主動記錄 `yield` 並讓位給更適合的主機。
+- **LM Studio 積壓**：同模型、未綁定主機的等待任務超過其他候選主機的可用槽位估計時，有餘裕的主機也可立即接單。
 - **立即溢流**：若較佳主機（例如本機）當下**正在忙、開維護模式、顯存／溫控觸發保護或熔斷**，則它不在 `other_ready_states` 清單內，遠端主機（例如 `Emily-PC`）**不會讓位，會立即接手執行**。
 - **逾時兜底**：等待超過 8 秒後不再讓位，哪一台先空出來就直接認領。
+- **主機優先順序（`host_preference`）**：$T_{\text{host}}$ 計入 `node_fit_score`，因此透過同一套讓位機制生效：偏好主機有空時，其他主機在讓位窗口內會讓給它；偏好主機忙碌、離線或觸發保護時照常溢流。強度須比他機在熱命中等分項上的優勢再多出 `routing_margin` 才會讓位；想近乎強制，可把強度調到 8–10。
 
 ### 6.2 跨引擎選型與備援模型降級（`fallback_models`）
 - 若任務帶有 `candidate_models`（例如不指定引擎的裸模型名），同一主機內依序比對：`熔斷未開 > 非顯存阻擋 > 熱命中 > 顯存容納 > 符合 default_runtime > 實測 tok/s 較快`。
