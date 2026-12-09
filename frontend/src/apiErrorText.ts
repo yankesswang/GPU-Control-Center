@@ -11,6 +11,8 @@ export const API_ERROR_ZH: Record<string, string> = {
   host_password_unsupported: '模擬主機不支援操作密碼設定。',
   current_password_invalid: '目前密碼錯誤。',
   host_locked: '此主機已啟用操作密碼保護，請先解鎖。',
+  host_address_busy: '此主機仍有執行中或待確認的工作，請在工作結束後再修改位址。',
+  host_address_changed: '主機位址已更新，請重試。',
   host_already_registered: '此主機名稱或位址已加入。',
   node_id_conflict: '主機識別名稱已由另一種連線方式使用。',
   node_not_found: '找不到這台主機。',

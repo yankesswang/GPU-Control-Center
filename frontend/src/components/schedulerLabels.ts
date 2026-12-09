@@ -5,6 +5,8 @@ export function resourceGuardLabel(code: string): string {
     ram_pressure_guard: 'RAM 使用率過高 / RAM pressure',
     ram_headroom_guard: '可用 RAM 不足 / Low available RAM',
     memory_stall_guard: '記憶體停滯 / Memory stalls',
+    disk_pressure_guard: '磁碟使用率過高 / Disk pressure',
+    disk_headroom_guard: '可用磁碟空間不足 / Low free disk space',
     display_gpu_guard: '桌面 GPU 忙碌 / Display GPU busy',
     external_inference_busy: 'ComfyUI 執行中 / ComfyUI active',
   };

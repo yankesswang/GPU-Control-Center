@@ -26,6 +26,8 @@ export function buildPolicyPayload(nextPolicy: SchedulerPolicy, applyPreset: boo
     ram_guard_pct: Number(nextPolicy.ram_guard_pct),
     ram_min_available_gb: Number(nextPolicy.ram_min_available_gb),
     memory_psi_guard_pct: Number(nextPolicy.memory_psi_guard_pct),
+    disk_guard_pct: Number(nextPolicy.disk_guard_pct ?? 95),
+    disk_min_free_gb: Number(nextPolicy.disk_min_free_gb ?? 10),
     protect_display_gpu: Boolean(nextPolicy.protect_display_gpu),
     auto_resource_recovery: Boolean(nextPolicy.auto_resource_recovery),
     recovery_idle_s: Number(nextPolicy.recovery_idle_s),
@@ -36,7 +38,27 @@ export function buildPolicyPayload(nextPolicy: SchedulerPolicy, applyPreset: boo
     routing_margin: Number(nextPolicy.routing_margin),
     circuit_breaker_threshold: Number(nextPolicy.circuit_breaker_threshold ?? 3),
     circuit_breaker_cooldown_s: Number(nextPolicy.circuit_breaker_cooldown_s ?? 60),
+    host_preference: nextPolicy.host_preference ?? 'auto',
+    host_preference_order: nextPolicy.host_preference_order ?? [],
+    weight_host_preference: Number(nextPolicy.weight_host_preference ?? 3),
   };
+}
+
+/** Saved custom host order followed by hosts not yet ranked; ids of removed hosts are dropped. */
+export function customHostOrder(saved: string[] | undefined, nodeIds: string[]): string[] {
+  const known = new Set(nodeIds);
+  const ranked = (saved || []).filter((id, i, arr) => known.has(id) && arr.indexOf(id) === i);
+  return [...ranked, ...nodeIds.filter(id => !ranked.includes(id))];
+}
+
+/** Move one host up (delta -1) or down (+1) in the order; out-of-range moves return the order unchanged. */
+export function moveHost(order: string[], nodeId: string, delta: -1 | 1): string[] {
+  const from = order.indexOf(nodeId);
+  const to = from + delta;
+  if (from < 0 || to < 0 || to >= order.length) return order;
+  const next = [...order];
+  [next[from], next[to]] = [next[to], next[from]];
+  return next;
 }
 
 export interface SimulationForm {

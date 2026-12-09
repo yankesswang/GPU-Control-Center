@@ -1,5 +1,5 @@
 import {useEffect, useId, useRef, useState, type FormEvent} from 'react';
-import {Check, CircleNotch, Copy, Cpu, Eye, EyeSlash, GearSix, Key, LockSimple, X} from '@phosphor-icons/react';
+import {Check, CircleNotch, Copy, Eye, EyeSlash, Key, LockSimple, X} from '@phosphor-icons/react';
 import {api, ApiError, type Node} from '../api';
 import {useI18n} from '../i18n';
 
@@ -20,36 +20,6 @@ export function sshErrorMessage(code:string|null|undefined, t:(zh:string,en:stri
     case 'ssh_connection_failed': return t('無法連上 SSH，請檢查主機位址、連接埠、SSH 服務或防火牆。','Cannot reach SSH. Check host address, port, SSH service, and firewall.');
     default: return '';
   }
-}
-
-export function SSHTelemetryControl({node,busy,compact=false,onNodeChange}:{node:Node;busy:boolean;compact?:boolean;onNodeChange?:(node:Node)=>void}) {
-  const {t} = useI18n();
-  const [open,setOpen] = useState(false);
-  if (!node.connection_host || node.mode === 'demo') return null;
-  const ssh = node.ssh_telemetry;
-  const isKey = Boolean(ssh?.auto_connect || ssh?.auth_mode === 'key');
-  if (compact && ssh?.connected) {
-    const tooltip = isKey
-      ? t('遠端連線設定（SSH Key 自動連線中）','Remote connection settings (SSH key auto-connect active)')
-      : t('遠端連線設定（SSH 監測中）','Remote connection settings (SSH monitoring active)');
-    return <>
-      <button type="button" className="gcc-icon-button" disabled={busy}
-        aria-label={tooltip} title={tooltip}
-        onClick={()=>setOpen(true)}><GearSix size={16} aria-hidden="true"/></button>
-      {open && <SSHTelemetryDialog node={node} onNodeChange={onNodeChange} onClose={()=>setOpen(false)}/>}
-    </>;
-  }
-  const label = ssh?.connected
-    ? t('遠端連線設定','Remote Connection Settings')
-    : ssh?.auto_connect
-      ? t('管理 SSH Key','Manage SSH Key')
-      : t('設定遠端連線','Set Up Remote Connection');
-  return <>
-    <button type="button" className="gcc-button gcc-button--quiet gcc-btn-sm" disabled={busy}
-      title={t('設定 SSH Key 自動連線與硬體監測','Configure SSH key auto-connect and hardware monitoring')}
-      onClick={()=>setOpen(true)}>{ssh?.connected ? <GearSix size={15}/> : isKey ? <Key size={15}/> : <Cpu size={15}/>}{label}</button>
-    {open && <SSHTelemetryDialog node={node} onNodeChange={onNodeChange} onClose={()=>setOpen(false)}/>}
-  </>;
 }
 
 export function SSHTelemetryDialog({node,onClose,onNodeChange}:{node:Node;onClose:()=>void;onNodeChange?:(node:Node)=>void}) {

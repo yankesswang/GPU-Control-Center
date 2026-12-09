@@ -141,6 +141,12 @@ export function buildJobPayload(form: JobFormInput): JobPayloadResult {
     if (isOllama && sampling.think) {
       payload.think = sampling.think === 'on';
     }
+    if (isOllama && sampling.draftNumPredict?.trim()) {
+      const draftTokens = Number(sampling.draftNumPredict);
+      if (Number.isInteger(draftTokens) && draftTokens >= 0 && draftTokens <= 32) {
+        payload.draft_num_predict = draftTokens;
+      }
+    }
   }
 
   if (form.slaClass) payload.sla_class = form.slaClass;

@@ -2,7 +2,7 @@ import React, {useCallback, useEffect, useRef, useState} from 'react';
 import {createRoot} from 'react-dom/client';
 import {
   Pulse, IconContext, ArrowClockwise, ArrowRight, ArrowSquareOut, BookOpen, Check, CircleNotch, Copy, Cpu,
-  DesktopTower, DownloadSimple, FlowArrow, Gauge, GitBranch, Image, Info, Lightning, ListBullets, PlugsConnected, Plus,
+  DesktopTower, DownloadSimple, FlowArrow, Gauge, GitBranch, HardDrive, Image, Info, Lightning, ListBullets, PlugsConnected, Plus,
   Queue, SignOut, SlidersHorizontal, Stack, WarningCircle, X,
 } from '@phosphor-icons/react';
 import '@fontsource-variable/inter';
@@ -25,8 +25,13 @@ import {HostVramDropCard, ModelDragProvider} from './components/modelDrag';
 import {AddHost} from './components/AddHost';
 import {CreateJobDialog} from './components/CreateJobDialog';
 import {formatLoadConfigSummary} from './components/LmStudioLoadDialog';
+import {MtpDownloadDialog} from './components/MtpDownloadDialog';
+import {MtpNoticeContext, SystemNotifications, type LiveSystemNotice} from './components/SystemNotifications';
+import {addMtpNotice, importantSystemJobs, markMtpNoticesRead, parseMtpNotices, SYSTEM_NOTICES_KEY, type MtpNoticeDetails} from './components/systemNotifications';
+import {missingLmStudioMtpFromJob, type MtpPrerequisite} from './components/mtpDownload';
 import {HostAuthControl, HostPasswordSettingsDialog, HostUnlockDialog} from './components/HostAuthDialogs';
 import {JobsPanel, Progress} from './components/JobsPanel';
+import {assessNodeDisk, formatDiskSize} from './components/diskStatus';
 import {WebAuthGate} from './components/WebAuthGate';
 import {Badge, Empty, Skeleton, SubTabs} from './components/ui';
 import './style.css';
@@ -69,6 +74,37 @@ function App() {
   const [actionError,setActionError] = useState('');
   const [updated,setUpdated] = useState('');
   const [creating,setCreating] = useState(false);
+  const [mtpDownload, setMtpDownload] = useState<{hostId?: string; hostName: string; prerequisite: MtpPrerequisite} | null>(null);
+  const pendingMtpLoads = useRef(new Map<string, {hostId: string; hostName: string}>());
+  const [mtpNotices, setMtpNotices] = useState(() => {
+    try {
+      return parseMtpNotices(sessionStorage.getItem(SYSTEM_NOTICES_KEY));
+    } catch {
+      return [];
+    }
+  });
+  const publishMtpNotice = useCallback((notice: MtpNoticeDetails) => {
+    const date = new Date().toISOString();
+    setMtpNotices(previous => addMtpNotice(previous, notice, date));
+  }, []);
+  useEffect(() => {
+    try { sessionStorage.setItem(SYSTEM_NOTICES_KEY, JSON.stringify(mtpNotices)); }
+    catch { /* Notifications still work when browser storage is blocked. */ }
+  }, [mtpNotices]);
+
+  useEffect(() => {
+    if (!data || mtpDownload) return;
+    for (const job of data.jobs) {
+      const host = pendingMtpLoads.current.get(job.id);
+      if (host === undefined || !['completed', 'failed', 'cancelled'].includes(job.status)) continue;
+      pendingMtpLoads.current.delete(job.id);
+      const prerequisite = missingLmStudioMtpFromJob(job);
+      if (prerequisite) {
+        setMtpDownload({...host, prerequisite});
+        break;
+      }
+    }
+  }, [data, mtpDownload]);
   const [addingHost,setAddingHost] = useState(false);
   const [unlockTarget,setUnlockTarget] = useState<{node:Node; pendingAction?:{label:string; run:()=>Promise<void>}} | null>(null);
   const [passwordTarget,setPasswordTarget] = useState<Node | null>(null);
@@ -128,6 +164,14 @@ function App() {
   }
 
   const isAuthed = webAuth !== null && (!webAuth.enabled || webAuth.authenticated);
+
+  useEffect(() => {
+    if (webAuth?.enabled && !webAuth.authenticated) {
+      setMtpNotices([]);
+      setMtpDownload(null);
+      pendingMtpLoads.current.clear();
+    }
+  }, [webAuth]);
 
   useEffect(() => {
     let active = true;
@@ -280,6 +324,9 @@ function App() {
       try {
         const createdJob = await api<Job>(`/nodes/${node.id}/model-actions`, 'POST', payload);
         if (operation === 'load') recordModelUsage(node.id, model, createdJob.id);
+        if (operation === 'load' && model.startsWith('lmstudio:') && (loadConfig?.mtp_draft_tokens ?? 0) > 0) {
+          pendingMtpLoads.current.set(createdJob.id, {hostId: node.id, hostName: node.name});
+        }
         await refresh();
       } catch (e) {
         if (e instanceof ApiError && e.webAuthRequired) return;
@@ -338,6 +385,52 @@ function App() {
   const connectedNodes = (data?.nodes || []).filter(n => n.status !== 'offline').length;
   const maintenanceNodes = (data?.nodes || []).filter(n => n.maintenance && n.status !== 'offline').length;
   const comfyRunningCount = (data?.nodes || []).reduce((sum, n) => sum + (n.metrics.comfyui?.running?.length || 0), 0);
+  const hostDiskReports = (data?.nodes || [])
+    .filter(n => n.status !== 'offline' && n.mode !== 'demo')
+    .map(node => ({ node, disk: assessNodeDisk(node) }))
+    .filter(item => item.disk.percent != null || item.disk.freeBytes != null || item.disk.level !== 'ok');
+  const diskAlerts = hostDiskReports
+    .filter(item => item.disk.level !== 'ok')
+    .sort((a, b) => (a.disk.level === 'critical' ? 0 : 1) - (b.disk.level === 'critical' ? 0 : 1) || (b.disk.percent ?? 0) - (a.disk.percent ?? 0));
+  const worstDiskReport = hostDiskReports
+    .slice()
+    .sort((a, b) => {
+      const rank = (l: string) => l === 'critical' ? 2 : l === 'warning' ? 1 : 0;
+      return rank(b.disk.level) - rank(a.disk.level) || (b.disk.percent ?? 0) - (a.disk.percent ?? 0);
+    })[0] || null;
+  const hasCriticalDisk = diskAlerts.some(item => item.disk.level === 'critical');
+
+  const systemNotices: LiveSystemNotice[] = [];
+  if (error) systemNotices.push({
+    id: 'connection', kind: 'connection', level: 'critical',
+    title: t('中央服務連線異常', 'Central API connection issue'), detail: error,
+    onOpen: () => { void refresh(); },
+  });
+  for (const node of data?.nodes ?? []) {
+    if (node.mode !== 'host' || node.status !== 'offline') continue;
+    systemNotices.push({
+      id: `offline:${node.id}`, kind: 'host', level: 'warning',
+      title: t('主機離線', 'Host offline'), detail: node.name,
+      onOpen: () => { setModelHostId(node.id); navigate('models'); },
+    });
+  }
+  for (const {node, disk} of diskAlerts) {
+    systemNotices.push({
+      id: `disk:${node.id}:${disk.level}`, kind: 'disk', level: disk.level === 'critical' ? 'critical' : 'warning',
+      title: disk.level === 'critical' ? t('磁碟空間緊急', 'Critical disk alert') : t('磁碟空間警告', 'Disk space warning'),
+      detail: disk.secondaryAlertVolume ? `${node.name} · ${disk.secondaryAlertVolume.mount}` : node.name,
+      onOpen: () => { setMonitorTab('history'); navigate('monitor'); },
+    });
+  }
+  for (const job of importantSystemJobs(data?.jobs ?? [], Date.now())) {
+    const unconfirmed = job.status === 'unknown';
+    systemNotices.push({
+      id: `job:${job.id}:${job.status}`, kind: 'job', level: unconfirmed ? 'critical' : 'warning',
+      title: unconfirmed ? t('任務狀態待確認', 'Job state unconfirmed') : t('任務執行失敗', 'Job failed'),
+      detail: job.name,
+      onOpen: () => openJob(job.id),
+    });
+  }
 
   if (webAuth === null) {
     return (
@@ -365,7 +458,7 @@ function App() {
     );
   }
 
-  return <ModelDragProvider jobs={data?.jobs || []} busy={busy} onModelAction={triggerModelAction}><div className="gcc gcc-shell" data-locale={locale}>
+  return <MtpNoticeContext.Provider value={publishMtpNotice}><ModelDragProvider jobs={data?.jobs || []} busy={busy} onModelAction={triggerModelAction}><div className="gcc gcc-shell" data-locale={locale}>
     <a className="gcc-skip" href="#main-content">{t('跳至主要內容', 'Skip to main content')}</a>
     <aside className="gcc-sidebar">
       <a className="gcc-brand" href="#" onClick={e => {e.preventDefault();navigate('overview');}} aria-label={t('GPU Control Center 首頁', 'GPU Control Center Home')}><span className="gcc-brand-symbol"><Cpu size={22} weight="regular" /></span><span>GPU<span className="gcc-brand-name">Control Center</span></span></a>
@@ -401,6 +494,23 @@ function App() {
             ) : '—'}
           </strong>
         </button>
+        {worstDiskReport && (
+          <button
+            type="button"
+            className="gcc-sidebar-fleet-row gcc-sidebar-fleet-link"
+            onClick={() => { setMonitorTab('history'); navigate('monitor'); }}
+            title={t(
+              `主機 ${worstDiskReport.node.name} 系統磁碟使用率 ${worstDiskReport.disk.percent != null ? `${worstDiskReport.disk.percent.toFixed(0)}%` : '—'}（剩餘 ${formatDiskSize(worstDiskReport.disk.freeBytes)}）`,
+              `Host ${worstDiskReport.node.name} disk ${worstDiskReport.disk.percent != null ? `${worstDiskReport.disk.percent.toFixed(0)}%` : '—'} (${formatDiskSize(worstDiskReport.disk.freeBytes)} free)`,
+            )}
+          >
+            <span>{t('磁碟空間', 'Disk')}</span>
+            <strong className={worstDiskReport.disk.level === 'critical' ? 'gcc-sidebar-fleet-crit' : worstDiskReport.disk.level === 'warning' ? 'gcc-sidebar-fleet-warn' : undefined}>
+              {worstDiskReport.disk.percent != null ? `${Math.round(worstDiskReport.disk.percent)}%` : '—'}
+              {worstDiskReport.disk.freeBytes != null ? ` · ${formatDiskSize(worstDiskReport.disk.freeBytes)}` : ''}
+            </strong>
+          </button>
+        )}
       </div>
     </aside>
     <div className="gcc-work-area">
@@ -425,6 +535,9 @@ function App() {
               <span>{t('登出', 'Sign out')}</span>
             </button>
           )}
+          <SystemNotifications active={systemNotices} history={mtpNotices}
+            onMarkRead={id => setMtpNotices(previous => markMtpNoticesRead(previous, id))}
+            onOpenMtp={({hostName, prerequisite}) => setMtpDownload({hostName, prerequisite})} />
         </div>
       </header>
       <main id="main-content" className="gcc-content" tabIndex={-1}>
@@ -469,6 +582,34 @@ function App() {
                 {(counts.queued || 0) > 0 && <span>· {counts.queued} {t('排隊', 'queued')}</span>}
               </span>
             </section>
+            {diskAlerts.length > 0 && (
+              <div className={`gcc-alert${hasCriticalDisk ? '' : ' gcc-alert--warning'}`} role="alert">
+                <HardDrive size={20} />
+                <div>
+                  <strong>
+                    {hasCriticalDisk
+                      ? t('磁碟空間危急：主機有卡死風險', 'Critical Disk Space Alert: Host Freeze Risk')
+                      : t('磁碟空間偏低提醒', 'Low Disk Space Warning')}
+                  </strong>
+                  <p>
+                    {diskAlerts.map(({ node, disk }) => {
+                      const pct = disk.percent != null ? `${disk.percent.toFixed(1)}%` : '—';
+                      const free = disk.freeBytes != null ? t(`僅剩 ${formatDiskSize(disk.freeBytes)}`, `${formatDiskSize(disk.freeBytes)} free`) : '';
+                      const extra = disk.secondaryAlertVolume
+                        ? ` · ${disk.secondaryAlertVolume.mount} ${disk.secondaryAlertVolume.percent?.toFixed(0)}%`
+                        : '';
+                      return `${node.name} (${pct}${free ? `，${free}` : ''}${extra})`;
+                    }).join(' · ')}
+                    {hasCriticalDisk
+                      ? t('。點選下方主機的「系統磁碟」卡片可立即清理模型，排程器亦已啟動磁碟保護。', '. Click a host’s System Disk card below to delete unused models; scheduler disk guard is active.')
+                      : t('。建議提早清理不再使用的模型或系統暫存檔。', '. Consider clearing unused models or temporary files proactively.')}
+                  </p>
+                </div>
+                <button type="button" className="gcc-button gcc-button--quiet" onClick={() => { setMonitorTab('history'); navigate('monitor'); }}>
+                  {t('查看硬體監控', 'Inspect Monitor')}
+                </button>
+              </div>
+            )}
             {!!counts.unknown && <div className="gcc-alert" role="alert"><WarningCircle size={20} /><p>{t(`${counts.unknown} 個任務尚未確認停止，已保留原主機工作槽。`, `${counts.unknown} job(s) have unconfirmed termination; host execution slot remains reserved.`)}</p><button className="gcc-button gcc-button--quiet" onClick={() => {setJobsTab('queue');navigate('jobs');setFilter('unknown');}}>{t('查看任務', 'Inspect Jobs')}</button></div>}
             {activeJobs.length > 0 && <div className="gcc-running-banner" role="status">
               <div className="gcc-running-banner-left">
@@ -631,8 +772,9 @@ function App() {
       }
       return <CreateJobDialog nodes={data?.nodes || []} models={selectableModels} onClose={() => setCreating(false)} onCreated={async id => {setCreating(false);openJob(id);await refresh();}} onModelAction={triggerModelAction} />;
     })()}
+    {mtpDownload && <MtpDownloadDialog {...mtpDownload} onClose={() => setMtpDownload(null)} />}
     {selected && <DetailPanel onClose={() => setSelected(null)}><div className="gcc-dialog-head"><span>{t('任務詳情', 'Job Details')}</span><button className="gcc-icon-button" aria-label={t('關閉任務詳情', 'Close job details')} onClick={() => setSelected(null)}><X size={21} /></button></div>{detail ? <JobDetails detail={detail} explanation={explanation} busy={busy} error={actionError} onAction={path => void action(path)} /> : actionError ? <div className="gcc-dialog-loading gcc-alert" role="alert">{actionError}</div> : <Skeleton rows={4} />}</DetailPanel>}
-  </div></ModelDragProvider>;
+  </div></ModelDragProvider></MtpNoticeContext.Provider>;
 }
 
 function CopyButton({text,label}:{text:string;label?:string}) {
@@ -675,6 +817,7 @@ function JobDetails({detail,explanation,busy,error,onAction}:{detail:Job;explana
     if (typeof p.presence_penalty === 'number') inferenceParamTags.push(`pres ${p.presence_penalty}`);
     if (typeof p.frequency_penalty === 'number') inferenceParamTags.push(`freq ${p.frequency_penalty}`);
     if (typeof p.num_ctx === 'number') inferenceParamTags.push(`ctx ${p.num_ctx}`);
+    if (typeof p.draft_num_predict === 'number') inferenceParamTags.push(`draft ${p.draft_num_predict}`);
     if (typeof p.seed === 'number') inferenceParamTags.push(`seed ${p.seed}`);
     if (p.reasoning_effort) inferenceParamTags.push(`reasoning ${p.reasoning_effort}`);
     if (typeof p.think === 'boolean') inferenceParamTags.push(p.think ? 'think on' : 'think off');
@@ -707,7 +850,7 @@ function JobDetails({detail,explanation,busy,error,onAction}:{detail:Job;explana
     <div className="gcc-detail-title"><div><h2 id="detail-title">{detail.name}</h2><p><code>{detail.id.slice(0,8)}</code><span>{t(`來自 ${detail.source}`, `from ${detail.source}`)}</span></p></div><Badge value={detail.status} /></div>
     {error && <div className="gcc-detail-error gcc-alert" role="alert"><WarningCircle size={20} /><p>{error}</p></div>}
     <div className="gcc-detail-grid"><div className="gcc-detail-main">
-      {real && <>{thinking && <details className="gcc-disclosure gcc-thinking-box"><summary><SlidersHorizontal size={16} />{t('思考過程 (Reasoning)', 'Reasoning / Thinking')}</summary><div className="gcc-thinking-content">{thinking}</div></details>}<section className="gcc-output-section"><div className="gcc-output-head"><h3>{t('生成內容', 'Generated Output')}</h3>{output && <CopyButton text={output} />}</div><div className={`gcc-output${output ? '' : ' is-empty'}`} aria-label={t('生成內容', 'Generated output')}>{output || (detail.status==='queued' ? t('等待中央派送後開始生成。', 'Waiting for central dispatch to begin generation.') : detail.status==='cancelled' ? t('任務已取消。', 'Job was cancelled.') : detail.status==='failed' ? t('本次推論未產生內容。', 'No output was generated for this run.') : t('模型準備中，文字會顯示在這裡。', 'Preparing model — generated text will stream here.'))}</div><div className="gcc-output-meta"><Progress job={detail} />{typeof detail.result?.tokens_per_second==='number' && <span>{detail.result.tokens_per_second.toFixed(1)} tokens/s</span>}</div></section>{(detail.parameters.system_prompt || detail.parameters.prompt) && <section className="gcc-prompt-section">{detail.parameters.system_prompt && <><h3>{t('系統提示詞', 'System Prompt')}</h3><p>{detail.parameters.system_prompt}</p></>}{detail.parameters.prompt && <><h3 className={detail.parameters.system_prompt ? 'gcc-prompt-subhead' : undefined}>{t('提示詞', 'Prompt')}</h3><p>{detail.parameters.prompt}</p></>}</section>}</>}
+      {real && <>{thinking && <details className="gcc-disclosure gcc-thinking-box"><summary><SlidersHorizontal size={16} />{t('思考過程 (Reasoning)', 'Reasoning / Thinking')}</summary><div className="gcc-thinking-content">{thinking}</div></details>}<section className="gcc-output-section"><div className="gcc-output-head"><h3>{t('生成內容', 'Generated Output')}</h3>{output && <CopyButton text={output} />}</div><div className={`gcc-output${output ? '' : ' is-empty'}`} aria-label={t('生成內容', 'Generated output')}>{output || (detail.status==='queued' ? t('等待中央派送後開始生成。', 'Waiting for central dispatch to begin generation.') : detail.status==='cancelled' ? t('任務已取消。', 'Job was cancelled.') : detail.status==='failed' ? t('本次推論未產生內容。', 'No output was generated for this run.') : t('模型準備中，文字會顯示在這裡。', 'Preparing model — generated text will stream here.'))}</div><div className="gcc-output-meta"><Progress job={detail} />{typeof detail.result?.tokens_per_second==='number' && <span>{detail.result.tokens_per_second.toFixed(1)} tokens/s</span>}{typeof detail.result?.cached_tokens==='number' && detail.result.cached_tokens > 0 && <span>KV Cache {detail.result.cached_tokens} tok{typeof detail.result?.cache_hit_ratio==='number' ? ` (${Math.round(detail.result.cache_hit_ratio * 100)}%)` : ''}</span>}</div></section>{(detail.parameters.system_prompt || detail.parameters.prompt) && <section className="gcc-prompt-section">{detail.parameters.system_prompt && <><h3>{t('系統提示詞', 'System Prompt')}</h3><p>{detail.parameters.system_prompt}</p></>}{detail.parameters.prompt && <><h3 className={detail.parameters.system_prompt ? 'gcc-prompt-subhead' : undefined}>{t('提示詞', 'Prompt')}</h3><p>{detail.parameters.prompt}</p></>}</section>}</>}
       {isImageJob && <>
         <section className="gcc-output-section">
           <div className="gcc-output-head">

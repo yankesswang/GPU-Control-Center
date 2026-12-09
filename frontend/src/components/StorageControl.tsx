@@ -3,33 +3,66 @@ import {ArrowClockwise, ArrowRight, Cube, HardDrive, MagnifyingGlass, Trash, X} 
 import {api, type Job, type ModelStorage, type Node, type StorageEntry} from '../api';
 import {inferModelCategory, modelCategoryLabel, MODEL_CATEGORIES} from '../modelCategory';
 import {useI18n} from '../i18n';
+import {assessNodeDisk, formatDiskSize, volumeDiskLevel} from './diskStatus';
 import {Badge} from './ui';
 import './storage.css';
 
 const occupied = (entry:StorageEntry) => entry.allocated_bytes ?? entry.size_bytes;
-const bytes = (value?:number|null) => value == null || !Number.isFinite(value) ? '—'
-  : value >= 1024**4 ? `${(value/1024**4).toFixed(2)} TiB`
-  : value >= 1024**3 ? `${(value/1024**3).toFixed(1)} GiB`
-  : value >= 1024**2 ? `${(value/1024**2).toFixed(1)} MiB` : `${Math.round(value/1024)} KiB`;
+const bytes = formatDiskSize;
 const storageCategory = (entry:StorageEntry) => entry.provider==='comfyui' ? null : inferModelCategory(entry.name);
+// A short name for a mount point: its last path segment (e.g. /home/z890/mount_temp → mount_temp).
+const volumeLabel = (mount:string) => mount.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || mount;
 const providerName = (provider:string) => ({lmstudio:'LM Studio',ollama:'Ollama',comfyui:'ComfyUI'}[provider] || provider);
 
 export function StorageControl({node, jobs, onUnlockHost, summary=false}:{node:Node; jobs:Job[]; onUnlockHost?:(node:Node)=>void; summary?:boolean}) {
   const {t} = useI18n();
   const [open,setOpen] = useState(false);
   const m = node.metrics;
+  const diskStatus = assessNodeDisk(node);
+  // System volume first, then the rest by mount point.
+  const volumes = [...(m.disk_volumes || [])].filter(vol=>vol && typeof vol.mount==='string')
+    .sort((a,b)=>Number(!!b.is_system)-Number(!!a.is_system) || a.mount.localeCompare(b.mount));
+  const toneClass = diskStatus.level === 'critical' ? ' is-critical' : diskStatus.level === 'warning' ? ' is-high' : '';
+  const freeLabel = m.disk_free_bytes != null
+    ? t(`剩 ${bytes(m.disk_free_bytes)}`, `${bytes(m.disk_free_bytes)} free`)
+    : null;
   return <>
-    <button type="button" className={summary ? `gcc-host-resource gcc-storage-summary${(m.disk_percent ?? 0)>=85 ? ' is-high' : ''}` : 'gcc-host-vital-chip is-disk gcc-storage-trigger'} onClick={()=>setOpen(true)}
+    <button type="button" className={summary ? `gcc-host-resource gcc-storage-summary${toneClass}` : `gcc-host-vital-chip is-disk gcc-storage-trigger${toneClass}`} onClick={()=>setOpen(true)}
       aria-label={t('開啟磁碟與模型儲存空間', 'Open disk and model storage')}
-      title={t('查看磁碟容量與模型檔案', 'View disk capacity and model files')}>
+      title={t('查看磁碟容量、掛載分割區與模型檔案', 'View disk capacity, mounted volumes, and model files')}>
       {summary ? <>
-        <span className="gcc-resource-heading"><span><HardDrive size={15}/>{t('系統磁碟', 'System Disk')}</span><span className="gcc-resource-link" aria-hidden="true"><ArrowRight size={17}/></span></span>
-        <span className="gcc-resource-reading"><strong>{m.disk_percent == null ? '—' : `${Math.round(m.disk_percent)}%`}</strong><span>{bytes(m.disk_used_bytes)} / {bytes(m.disk_total_bytes)}</span></span>
-        <span className="gcc-resource-track" aria-hidden="true"><span style={{transform:`scaleX(${Math.max(0,Math.min(100,m.disk_percent ?? 0))/100})`}}/></span>
+        <span className="gcc-resource-heading">
+          <span>
+            <HardDrive size={15}/>
+            {volumes.length > 1 ? t(`磁碟 · ${volumes.length} 個分割區`, `Disks · ${volumes.length} volumes`) : t('系統磁碟', 'System Disk')}
+            {diskStatus.level === 'critical' && <span className="gcc-disk-state-pill is-critical">{t('空間危急', 'Critical')}</span>}
+            {diskStatus.level === 'warning' && <span className="gcc-disk-state-pill is-warning">{t('空間偏低', 'Low')}</span>}
+          </span>
+          <span className="gcc-resource-link" aria-hidden="true"><ArrowRight size={17}/></span>
+        </span>
+        {volumes.length > 1 ? <span className="gcc-disk-volume-list">
+          {volumes.map(vol=>{
+            const level=volumeDiskLevel(vol.percent, vol.free_bytes);
+            const pct=vol.percent != null && Number.isFinite(vol.percent) ? vol.percent : null;
+            return <span key={vol.mount} className={`gcc-disk-volume-row${level==='critical' ? ' is-critical' : level==='warning' ? ' is-high' : ''}`}
+              title={`${vol.mount}${vol.device ? ` (${vol.device})` : ''} · ${bytes(vol.used_bytes)} / ${bytes(vol.total_bytes)}`}>
+              <span className="gcc-disk-volume-name">{vol.is_system ? t('系統', 'System') : volumeLabel(vol.mount)}</span>
+              <span className="gcc-resource-track" aria-hidden="true"><span style={{transform:`scaleX(${Math.max(0,Math.min(100,pct ?? 0))/100})`}}/></span>
+              <strong>{pct == null ? '—' : `${Math.round(pct)}%`}</strong>
+              <span className="gcc-disk-volume-free">{t(`剩 ${bytes(vol.free_bytes)}`, `${bytes(vol.free_bytes)} free`)}</span>
+            </span>;
+          })}
+        </span> : <>
+          <span className="gcc-resource-reading">
+            <strong>{m.disk_percent == null ? '—' : `${Math.round(m.disk_percent)}%`}</strong>
+            <span>{freeLabel ? `${freeLabel} · ` : ''}{bytes(m.disk_used_bytes)} / {bytes(m.disk_total_bytes)}</span>
+          </span>
+          <span className="gcc-resource-track" aria-hidden="true"><span style={{transform:`scaleX(${Math.max(0,Math.min(100,m.disk_percent ?? 0))/100})`}}/></span>
+        </>}
       </> : <>
         <HardDrive size={15}/><span>{t('系統磁碟', 'System Disk')}</span>
         <strong>{m.disk_percent == null ? '—' : `${Math.round(m.disk_percent)}%`}</strong>
-        <span>{bytes(m.disk_used_bytes)} / {bytes(m.disk_total_bytes)}</span>
+        <span>{freeLabel ? `${freeLabel} · ` : ''}{bytes(m.disk_used_bytes)} / {bytes(m.disk_total_bytes)}</span>
       </>}
     </button>
     {open && <StorageDialog node={node} jobs={jobs} onClose={()=>setOpen(false)} onUnlockHost={onUnlockHost}/>}
@@ -99,6 +132,9 @@ function StorageDialog({node,jobs,onClose,onUnlockHost}:{node:Node;jobs:Job[];on
   const diskTotal=disk.disk_total_bytes;
   const usedRatio=diskTotal && disk.disk_used_bytes != null ? Math.max(0,Math.min(100,100*disk.disk_used_bytes/diskTotal)) : 0;
   const reservedRatio=diskTotal ? Math.max(0,Math.min(100-usedRatio,100*reserved/diskTotal)) : 0;
+  const diskStatus=assessNodeDisk(node);
+  const dialogTone=diskStatus.level==='critical' ? ' is-critical' : diskStatus.level==='warning' ? ' is-high' : '';
+  const volumes=node.metrics.disk_volumes || [];
   const providers=Array.from(new Set((data?.entries || []).map(entry=>entry.provider)));
   return <dialog ref={ref} className="gcc-dialog gcc-storage-dialog" aria-labelledby="storage-title" onCancel={onClose} onClose={onClose}>
     <header className="gcc-storage-header">
@@ -110,14 +146,47 @@ function StorageDialog({node,jobs,onClose,onUnlockHost}:{node:Node;jobs:Job[];on
       <section className="gcc-storage-overview" aria-label={t('磁碟容量摘要','Disk capacity summary')}>
         <div className="gcc-storage-overview-head">
           <div><p>{t('系統磁碟總容量', 'System disk capacity')}</p><strong>{bytes(diskTotal)}</strong></div>
-          <div className={`gcc-storage-utilization${(node.metrics.disk_percent ?? 0)>=85 ? ' is-high' : ''}`}><strong>{node.metrics.disk_percent == null ? '—' : `${Math.round(node.metrics.disk_percent)}%`}</strong><span>{t('使用率','Used')}</span></div>
+          <div className={`gcc-storage-utilization${dialogTone}`}><strong>{node.metrics.disk_percent == null ? '—' : `${Math.round(node.metrics.disk_percent)}%`}</strong><span>{t('使用率','Used')}</span></div>
         </div>
-        <div className="gcc-storage-volume-bar" aria-hidden="true"><span className="is-used" style={{width:`${usedRatio}%`}}/><span className="is-reserved" style={{width:`${reservedRatio}%`}}/></div>
+        <div className="gcc-storage-volume-bar" aria-hidden="true"><span className={`is-used${dialogTone}`} style={{width:`${usedRatio}%`}}/><span className="is-reserved" style={{width:`${reservedRatio}%`}}/></div>
         <dl className="gcc-storage-capacity">
           <div><dt><i className="is-used"/>{t('已使用', 'Used')}</dt><dd>{bytes(disk.disk_used_bytes)}</dd></div>
           <div><dt><i className="is-free"/>{t('可用空間', 'Available')}</dt><dd>{bytes(disk.disk_free_bytes)}</dd></div>
           {reserved > 1024**3 && <div><dt><i className="is-reserved"/>{t('檔案系統保留', 'Filesystem reserved')}</dt><dd>{bytes(reserved)}</dd></div>}
+          {node.metrics.disk_inode_percent != null && <div><dt><i className="is-reserved"/>Inode</dt><dd>{node.metrics.disk_inode_percent.toFixed(1)}%</dd></div>}
         </dl>
+        {diskStatus.level === 'critical' && (
+          <p className="gcc-storage-error" role="alert" style={{marginTop:14,marginBottom:0}}>
+            {t('系統磁碟空間已達危急水位（可能導致主機卡死）。排程保護已暫緩新推論，但您仍可立即在此刪除不再使用的模型以釋放空間。', 'System disk is critically full (risk of host freeze). New inference is deferred by disk guard, while model deletion remains enabled to reclaim space.')}
+          </p>
+        )}
+        {diskStatus.level === 'warning' && (
+          <p className="gcc-storage-notice" role="status" style={{marginTop:14,marginBottom:0}}>
+            {t('系統磁碟空間偏低，建議提早清理不再使用的模型檔案或系統暫存。', 'System disk space is running low. Consider removing unused models or temporary caches proactively.')}
+          </p>
+        )}
+        {volumes.length > 1 && (
+          <div className="gcc-storage-volumes">
+            <p className="gcc-storage-volumes-title">{t('所有掛載磁碟分割區', 'All mounted volumes')}</p>
+            <div className="gcc-storage-volumes-grid">
+              {volumes.map(vol => {
+                const vLevel = volumeDiskLevel(vol.percent, vol.free_bytes);
+                const vTone = vLevel === 'critical' ? ' is-critical' : vLevel === 'warning' ? ' is-high' : '';
+                return <div key={vol.mount} className={`gcc-storage-vol-card${vTone}`}>
+                  <div className="gcc-storage-vol-head">
+                    <code title={vol.device || vol.mount}>{vol.mount}</code>
+                    <strong>{vol.percent != null ? `${Math.round(vol.percent)}%` : '—'}</strong>
+                  </div>
+                  <div className="gcc-storage-vol-bar" aria-hidden="true"><span style={{width:`${Math.max(0,Math.min(100,vol.percent ?? 0))}%`}}/></div>
+                  <div className="gcc-storage-vol-meta">
+                    <span>{t('剩餘', 'Free')} {bytes(vol.free_bytes)}</span>
+                    <span>{bytes(vol.used_bytes)} / {bytes(vol.total_bytes)}</span>
+                  </div>
+                </div>;
+              })}
+            </div>
+          </div>
+        )}
       </section>
       <section className="gcc-storage-models" aria-labelledby="storage-models-title">
         <div className="gcc-storage-section-head"><div><h3 id="storage-models-title">{t('模型檔案','Model files')}<span>{data?.entries.length ?? '—'}</span></h3><p>{t('查看每個模型的磁碟佔用，清理不再使用的檔案。','Review model sizes and remove files you no longer need.')}</p></div>

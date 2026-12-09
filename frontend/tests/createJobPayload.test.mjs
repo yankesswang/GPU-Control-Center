@@ -166,3 +166,12 @@ test('scheduling fields; fallback only for non-ComfyUI models that differ from t
   const none = build({deadlineSeconds: '   '});
   assert.equal('deadline_seconds' in none || 'sla_class' in none || 'preferred_node_id' in none, false);
 });
+
+test('Ollama jobs preserve the draft count, including an explicit zero', () => {
+  for (const draftNumPredict of ['0', '2']) {
+    const sampling = {...EMPTY_SAMPLING, draftNumPredict};
+    assert.equal(build({model: 'ollama:test', sampling}).draft_num_predict, Number(draftNumPredict));
+    assert.equal(build({sampling}).draft_num_predict, undefined);
+  }
+  assert.equal(build({model: 'ollama:test'}).draft_num_predict, undefined);
+});

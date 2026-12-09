@@ -11,6 +11,8 @@ import { EditableModelName, OpErrorBanner, VramFigure } from './ui';
 import { compareModels, ModelSortSelect, useModelSort } from './modelSort';
 import { buildLmStudioDragPayload, useModelDrag } from './modelDrag';
 import { formatLoadConfigSummary, LmStudioLoadDialog } from './LmStudioLoadDialog';
+import { MtpDownloadDialog } from './MtpDownloadDialog';
+import type { MtpPrerequisite } from './mtpDownload';
 
 export type RuntimeHandler = (node:Node, runtime:LlmRuntime)=>void;
 export type ModelActionHandler = (node:Node, model:string, action:'load'|'unload', gpuIndices?:number[]|null, replace?:boolean, loadConfig?:LmStudioLoadConfig|null, comfyOpts?:ComfyLoadOptions|null)=>void;
@@ -42,6 +44,7 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
   const [statusFilter,setStatusFilter]=useState<'all'|'loaded'|'unloaded'|'hidden'>('all');
   const [typeFilter,setTypeFilter]=useState<string>('all');
   const {isErrorDismissed,dismissError}=useOperationErrorDismissals();
+  const [mtpDownload, setMtpDownload] = useState<MtpPrerequisite | null>(null);
   const [batchMode,setBatchMode]=useState(false);
   const [showFilters,setShowFilters]=useState(false);
   const [onlyFavorites,setOnlyFavorites]=useState(false);
@@ -607,8 +610,15 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
       )}
 
       {known && !models.size && <p className="gcc-comfy-empty-pad">{isDiskOnly ? t('偵測到磁碟目錄但尚無可用模型。', 'Disk catalog detected but no loadable models found.') : t('尚無已安裝模型。', 'No installed models found.')}</p>}
+      {provider === 'lmstudio' && (isDiskOnly || (known && models.size === 0)) && (
+        <button type="button" className="gcc-button gcc-button--quiet gcc-btn-sm"
+          onClick={() => setMtpDownload(isDiskOnly ? 'engine' : 'model')}>
+          <DownloadSimple size={14} />{t('取得 MTP 支援', 'Get MTP support')}
+        </button>
+      )}
       {node.maintenance && <p className="gcc-comfy-empty-pad">{t('主機目前處於維護模式，恢復接單後即可操作模型。', 'Host is in maintenance mode; resume scheduling to manage models.')}</p>}
     </>}
+    {mtpDownload && <MtpDownloadDialog hostId={node.id} hostName={node.name} prerequisite={mtpDownload} onClose={() => setMtpDownload(null)} />}
     {configTarget && provider === 'lmstudio' && (
       <LmStudioLoadDialog
         node={node}

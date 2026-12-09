@@ -17,6 +17,7 @@ export interface SamplingState {
   numCtx: string;
   reasoningEffort: ReasoningEffort;
   think: OllamaThink;
+  draftNumPredict: string;
 }
 
 export interface ComfyGenState {
@@ -57,6 +58,7 @@ export const EMPTY_SAMPLING: SamplingState = {
   numCtx: '',
   reasoningEffort: '',
   think: '',
+  draftNumPredict: '',
 };
 
 export const DEFAULT_COMFY: ComfyGenState = {

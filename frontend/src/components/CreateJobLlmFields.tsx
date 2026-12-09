@@ -144,6 +144,15 @@ export function CreateJobLlmFields({ samplingForm, isLmStudio, isOllama, systemP
               </div>
             </div>
           )}
+          {isOllama && (
+            <label className="gcc-param-control">
+              <div className="gcc-param-head">
+                <span>{t('MTP 草稿 token 數', 'MTP Draft Tokens')}</span>
+                <small>{t('需要相容的 Ollama 和模型。留空用模型預設，0 關閉。', 'Requires compatible Ollama and model. Blank uses model defaults, 0 disables.')}</small>
+              </div>
+              <input type="number" min={0} max={32} step={1} placeholder="1" value={sampling.draftNumPredict} onChange={e => updateSampling('draftNumPredict', e.target.value)} disabled={busy} />
+            </label>
+          )}
         </div>
 
         <details className="gcc-disclosure gcc-param-more">

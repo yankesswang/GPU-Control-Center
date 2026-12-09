@@ -58,11 +58,30 @@
 .gcc-storage-overview-head .gcc-storage-utilization { display: flex; flex-direction: column; align-items: flex-end; gap: 5px; }
 .gcc-storage-overview-head .gcc-storage-utilization strong { color: var(--color-accent); font-size: 25px; }
 .gcc-storage-overview-head .gcc-storage-utilization.is-high strong { color: var(--color-warning); }
+.gcc-storage-overview-head .gcc-storage-utilization.is-critical strong { color: var(--color-error); }
 .gcc-storage-utilization > span { font-size: 11px; color: var(--color-muted); }
 .gcc-storage-volume-bar { display: flex; height: 12px; overflow: hidden; margin-block: 18px; background: #e4ede7; border-radius: 4px; }
 .gcc-storage-volume-bar > span { height: 100%; }
 .gcc-storage-volume-bar .is-used { background: var(--color-accent); }
+.gcc-storage-volume-bar .is-used.is-high { background: var(--color-warning); }
+.gcc-storage-volume-bar .is-used.is-critical { background: var(--color-error); }
 .gcc-storage-volume-bar .is-reserved { background: #afc2b4; }
+.gcc-storage-volumes { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--color-rule); }
+.gcc-storage-volumes-title { margin: 0 0 10px; color: var(--color-muted); font-size: 11px; font-weight: 600; }
+.gcc-storage-volumes-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; }
+.gcc-storage-vol-card { padding: 10px 12px; background: var(--color-paper-3); border: 1px solid var(--color-rule); border-radius: 8px; }
+.gcc-storage-vol-card.is-high { border-color: #e4c478; }
+.gcc-storage-vol-card.is-critical { border-color: #e2a29d; background: var(--color-error-soft); }
+.gcc-storage-vol-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 12px; margin-bottom: 6px; }
+.gcc-storage-vol-head code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--color-ink); font-family: var(--font-mono); font-size: 11px; }
+.gcc-storage-vol-head strong { font-family: var(--font-mono); color: var(--color-accent); }
+.gcc-storage-vol-card.is-high .gcc-storage-vol-head strong { color: var(--color-warning); }
+.gcc-storage-vol-card.is-critical .gcc-storage-vol-head strong { color: var(--color-error); }
+.gcc-storage-vol-bar { height: 5px; background: #dde6df; border-radius: 999px; overflow: hidden; margin-bottom: 6px; }
+.gcc-storage-vol-bar > span { display: block; height: 100%; background: var(--color-accent); }
+.gcc-storage-vol-card.is-high .gcc-storage-vol-bar > span { background: var(--color-warning); }
+.gcc-storage-vol-card.is-critical .gcc-storage-vol-bar > span { background: var(--color-error); }
+.gcc-storage-vol-meta { display: flex; justify-content: space-between; gap: 8px; font-size: 11px; color: var(--color-muted); font-family: var(--font-mono); }
 .gcc-storage-capacity { display: flex; flex-wrap: wrap; gap: 18px 50px; margin: 0; }
 .gcc-storage-capacity dt { display: flex; align-items: center; gap: 7px; color: var(--color-muted); font-size: 11px; }
 .gcc-storage-capacity dt i { width: 7px; height: 7px; border-radius: 2px; background: #e4ede7; }

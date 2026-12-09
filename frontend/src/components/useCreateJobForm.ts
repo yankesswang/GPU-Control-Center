@@ -8,7 +8,7 @@ export function useSamplingForm() {
 
   const updateSampling = <K extends keyof SamplingState>(key: K, value: SamplingState[K]) => {
     setSampling(prev => ({ ...prev, [key]: value }));
-    if (key !== 'seed' && key !== 'stop' && key !== 'numCtx' && key !== 'reasoningEffort' && key !== 'think') {
+    if (key !== 'seed' && key !== 'stop' && key !== 'numCtx' && key !== 'reasoningEffort' && key !== 'think' && key !== 'draftNumPredict') {
       setActivePreset('custom');
     }
   };

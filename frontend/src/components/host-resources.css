@@ -20,6 +20,18 @@
   padding-inline-start: 24px;
 }
 .gcc-host-resource.is-high { --resource-color: var(--color-warning); }
+.gcc-host-resource.is-critical { --resource-color: var(--color-error); }
+.gcc-disk-state-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+.gcc-disk-state-pill.is-warning { background: var(--color-warning-soft); color: var(--color-warning); }
+.gcc-disk-state-pill.is-critical { background: var(--color-error-soft); color: var(--color-error); }
 .gcc-resource-heading, .gcc-resource-heading > span {
   display: flex;
   align-items: center;
@@ -46,7 +58,8 @@
   font-variant-numeric: tabular-nums;
   letter-spacing: -.04em;
 }
-.gcc-host-resource.is-high .gcc-resource-reading > strong { color: var(--resource-color); }
+.gcc-host-resource.is-high .gcc-resource-reading > strong,
+.gcc-host-resource.is-critical .gcc-resource-reading > strong { color: var(--resource-color); }
 .gcc-resource-reading > span {
   color: var(--color-muted);
   font-size: var(--text-xs);
@@ -78,40 +91,127 @@
   cursor: pointer;
   transition: color 160ms ease;
 }
+/* One row per mounted volume when a host has several. */
+.gcc-disk-volume-list { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.gcc-disk-volume-row {
+  --resource-color: var(--color-accent);
+  display: grid;
+  grid-template-columns: minmax(48px, 7.5em) minmax(40px, 1fr) 3.2em auto;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+}
+.gcc-disk-volume-row.is-high { --resource-color: var(--color-warning); }
+.gcc-disk-volume-row.is-critical { --resource-color: var(--color-error); }
+.gcc-disk-volume-name { overflow: hidden; color: var(--color-muted); font-family: var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
+.gcc-disk-volume-row > strong { color: var(--color-ink); font: 500 var(--text-sm)/1 var(--font-mono); text-align: end; }
+.gcc-disk-volume-row.is-high > strong, .gcc-disk-volume-row.is-critical > strong { color: var(--resource-color); }
+.gcc-disk-volume-free { color: var(--color-muted); white-space: nowrap; }
 .gcc-storage-summary .gcc-resource-link { justify-content: center; width: 28px; height: 28px; margin-block: -6px; color: var(--color-muted); border-radius: 50%; transition: color 160ms ease, background 160ms ease; }
 .gcc-storage-summary:hover .gcc-resource-link { background: var(--color-paper-3); }
 .gcc-storage-summary:hover .gcc-resource-link,
 .gcc-storage-summary:focus-visible .gcc-resource-link { color: var(--color-accent); }
+.gcc-host-clean .gcc-host-name { flex: 1 1 16rem; }
+.gcc-host-clean .gcc-host-name p { overflow-wrap: anywhere; }
+.gcc-host-identity { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 10px; }
+.gcc-host-identity .gcc-host-name-edit { font-size: var(--text-md); }
+.gcc-overview-ssh {
+  display: flex;
+  align-items: center;
+  padding: 10px 12px;
+  border: var(--rule-fine) solid color-mix(in oklch, var(--color-warning) 25%, var(--color-rule));
+  border-radius: var(--radius-input);
+  background: var(--color-warning-soft);
+}
+.gcc-overview-ssh-copy { display: flex; align-items: flex-start; gap: 10px; min-width: 0; }
+.gcc-overview-ssh-copy > svg { margin-block-start: 2px; flex-shrink: 0; color: var(--color-warning); }
+.gcc-overview-ssh-copy strong { color: var(--color-ink); font-size: var(--text-sm); font-weight: 600; }
+.gcc-overview-ssh-copy p { color: var(--color-ink-2); font-size: var(--text-xs); }
 .gcc-host-services {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 10px 24px;
+  gap: 10px 20px;
   padding-block-start: 12px;
   border-block-start: var(--rule-fine) solid var(--color-rule);
-  color: var(--color-muted);
+  color: var(--color-ink-2);
   font-size: var(--text-xs);
 }
-.gcc-host-service-list { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 22px; }
-.gcc-host-service-label { font-size: 11px; color: var(--color-muted); }
-.gcc-host-service { display: inline-flex; align-items: center; gap: 7px; }
+.gcc-host-metadata { display: grid; flex: 1 1 auto; gap: 7px; min-width: 0; }
+.gcc-host-runtime-summary, .gcc-host-service-list { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; }
+.gcc-host-runtime-summary > span { margin-inline-end: 2px; color: var(--color-muted); }
+.gcc-host-service-list { list-style: none; padding: 0; margin: 0; }
+.gcc-host-service { display: inline-flex; align-items: center; gap: 6px; padding: 2px 7px; background: var(--color-paper-3); border: var(--rule-fine) solid var(--color-rule); border-radius: 6px; }
 .gcc-host-service strong { color: var(--color-ink); font: 500 var(--text-xs)/1 var(--font-mono); }
-.gcc-host-services > .gcc-button { margin-inline-start: auto; }
-.gcc-host-manage { display: flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; gap: 6px 8px; margin-inline-start: auto; }
-.gcc-host-manage .gcc-heartbeat { margin: 0; color: var(--color-muted); font-size: 11px; }
-.gcc-host-manage .gcc-heartbeat time { font-family: var(--font-mono); }
+.gcc-host-metadata .gcc-heartbeat { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 6px; }
+.gcc-host-metadata .gcc-heartbeat time { margin: 0; color: var(--color-ink-2); font-family: var(--font-mono); }
+.gcc-host-manage { display: flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; gap: 4px 6px; margin-inline-start: auto; min-width: 0; }
+.gcc-host-clean .gcc-host-manage .gcc-btn-sm { min-height: 34px; font-size: var(--text-xs); }
+.gcc-host-manage .gcc-button--primary:hover:not(:disabled) { background: color-mix(in oklch, var(--color-accent) 85%, var(--color-ink)); color: var(--color-accent-ink); }
+.gcc-host-manage .gcc-retest-result { order: 1; flex-basis: 100%; overflow-wrap: anywhere; }
+.gcc-host-manage .gcc-retest-result.is-ok { color: var(--color-success); }
+.gcc-host-manage .gcc-retest-result.is-error { color: var(--color-error); }
+.gcc-host-manage .gcc-host-more { min-height: 34px; min-width: 40px; }
+.gcc-host-more:has(+ :popover-open) { background: var(--color-paper-3); color: var(--color-ink); }
+.gcc-host-action-popover {
+  position: fixed;
+  position-area: block-end span-inline-start;
+  position-try-fallbacks: flip-block, flip-inline;
+  width: max-content;
+  max-width: calc(100vw - 24px);
+  max-height: min(26rem, calc(100dvh - 24px));
+  padding: 5px;
+  margin: 4px 0;
+  overflow-y: auto;
+  background: var(--color-paper-2);
+  color: var(--color-ink-2);
+  border: var(--rule-fine) solid var(--color-rule-2);
+  border-radius: var(--radius-input);
+  box-shadow: var(--shadow-modal);
+  font-family: inherit;
+}
+@supports not (position-area: block-end) {
+  .gcc-host-action-popover { margin: auto; }
+}
+.gcc-host-action-popover button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 11px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: inherit;
+  text-align: start;
+  font-size: var(--text-sm);
+}
+.gcc-host-action-popover button > svg { flex-shrink: 0; }
+.gcc-host-action-popover button:hover:not(:disabled),
+.gcc-host-action-popover button:focus-visible { background: var(--color-paper-3); color: var(--color-ink); }
+.gcc-host-action-order { margin-block-start: 4px; padding-block-start: 4px; border-block-start: var(--rule-fine) solid var(--color-rule); }
+.gcc-host-address-dialog { max-width: 460px; }
+.gcc-host-address-dialog h2 { font-size: var(--text-base); color: var(--color-ink); }
+
 @media (max-width: 800px) {
   .gcc-host-resources { grid-template-columns: repeat(2, minmax(0,1fr)); gap: 18px; }
   .gcc-host-resources > .gcc-storage-summary { grid-column: 1/-1; border-inline-start: 0; border-block-start: var(--rule-fine) solid var(--color-rule); padding-inline-start: 0; padding-block-start: 16px; }
+}
+@media (max-width: 640px) {
+  .gcc-host-clean .gcc-host-manage { flex: 1 1 100%; justify-content: flex-start; margin-inline-start: 0; }
+}
+@media (pointer: coarse) {
+  .gcc-host-clean .gcc-host-manage :is(.gcc-btn-sm, .gcc-host-more) { min-height: 44px; }
+  .gcc-host-action-popover button { min-height: 44px; }
 }
 @media (max-width: 480px) {
   .gcc-host-resources { gap: 16px; }
   .gcc-host-resource + .gcc-host-resource { padding-inline-start: 16px; }
   .gcc-resource-reading { align-items: flex-start; flex-direction: column; }
   .gcc-storage-summary .gcc-resource-reading { flex-direction: row; align-items: baseline; }
-  .gcc-host-service-list { column-gap: 14px; }
-  .gcc-host-services { gap: 10px; }
-  .gcc-host-service-label { flex-basis: 100%; }
 }
 @media (prefers-reduced-motion: reduce) {
   .gcc-host-resources > .gcc-storage-summary { transition: none; }

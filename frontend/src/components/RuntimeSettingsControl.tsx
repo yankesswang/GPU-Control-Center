@@ -23,19 +23,7 @@ function autostartStateText(node: Node, t: (zh: string, en: string) => string): 
   }
 }
 
-export function RuntimeSettingsControl({node, busy, onNodeChange}: {node: Node; busy: boolean; onNodeChange?: (node: Node) => void}) {
-  const {t} = useI18n();
-  const [open, setOpen] = useState(false);
-  if (node.mode === 'demo') return null;
-  const label = t('模型服務設定', 'Model runtime settings');
-  return <>
-    <button type="button" className="gcc-icon-button" disabled={busy} aria-label={label} title={label}
-      onClick={() => setOpen(true)}><Lightning size={16} aria-hidden="true"/></button>
-    {open && <RuntimeSettingsDialog node={node} onNodeChange={onNodeChange} onClose={() => setOpen(false)}/>}
-  </>;
-}
-
-function RuntimeSettingsDialog({node, onClose, onNodeChange}: {node: Node; onClose: () => void; onNodeChange?: (node: Node) => void}) {
+export function RuntimeSettingsDialog({node, onClose, onNodeChange}: {node: Node; onClose: () => void; onNodeChange?: (node: Node) => void}) {
   const {t} = useI18n();
   const ref = useRef<HTMLDialogElement>(null);
   const initialRuntime: AutostartRuntime = node.default_runtime === 'ollama' ? 'ollama' : 'lmstudio';

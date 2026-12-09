@@ -72,6 +72,13 @@ export function SchedulerHealthSection({ state, fairnessWindowS, onOpenJob }: { 
                 <div className="gcc-host-summary-metrics">
                   <span>{t('可用 RAM', 'Available RAM')} <b>{n.ram_available_gb != null ? `${n.ram_available_gb.toFixed(1)} GiB` : t('未回報', 'Unknown')}</b></span>
                   <span>Memory PSI <b>{n.memory_psi_some_avg10 != null ? `${n.memory_psi_some_avg10.toFixed(1)}%` : '—'}</b></span>
+                  <span>
+                    {t('可用磁碟', 'Free Disk')}{' '}
+                    <b className={((n.disk_used_pct ?? 0) >= 92 || (n.disk_free_gb != null && n.disk_free_gb < 10)) ? 'gcc-sched-err' : ((n.disk_used_pct ?? 0) >= 85 || (n.disk_free_gb != null && n.disk_free_gb < 20)) ? 'gcc-sched-warn' : undefined}>
+                      {n.disk_free_gb != null ? `${n.disk_free_gb.toFixed(1)} GiB` : t('未回報', 'Unknown')}
+                      {n.disk_used_pct != null ? ` (${n.disk_used_pct.toFixed(0)}%)` : ''}
+                    </b>
+                  </span>
                 </div>
                 {(n.resource_guard_blockers || []).length > 0 && (
                   <p className="gcc-sched-err">{t('資源保護：自動調整或等待資源恢復', 'Resource guard: recovering or waiting for resources')} · {n.resource_guard_blockers.map(resourceGuardLabel).join(' · ')}</p>

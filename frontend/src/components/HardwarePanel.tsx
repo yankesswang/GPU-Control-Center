@@ -1,14 +1,12 @@
 import { useOperationErrorDismissals } from '../useOperationErrorDismissals';
-import { ArrowDown, ArrowRight, ArrowUp, CircleNotch, Cpu, DesktopTower, Eject, FlowArrow, Pause, Play, Stack, Queue, CheckCircle, WarningCircle, X } from '@phosphor-icons/react';
+import { ArrowRight, CircleNotch, Clock, Cpu, DesktopTower, Eject, FlowArrow, Queue, CheckCircle, WarningCircle, X } from '@phosphor-icons/react';
 import { type Job, type Node } from '../api';
 import { useI18n } from '../i18n';
 import { Badge, Empty, OpErrorBanner } from './ui';
 import { EditableHostName } from './EditableHostName';
 import { type ModelActionHandler, type ModelHiddenHandler, type ModelRenameHandler } from './ModelControls';
-import { HostAuthControl } from './HostAuthDialogs';
 import { HostResources } from './HostResources';
-import { SSHTelemetryControl } from './SSHTelemetryControl';
-import { RuntimeSettingsControl } from './RuntimeSettingsControl';
+import { HostCardActions } from './HostCardActions';
 import { GpuDevice } from './GpuDevice';
 import { UnmappedRemoteModels } from './gpuDeviceParts';
 import { residentsOnGpu } from './gpuDeviceState';
@@ -164,7 +162,6 @@ function HostModelBanner({node, jobs}:{node:Node; jobs:Job[]}) {
 
 export function HardwarePanel({nodes,jobs,busy,onMaintenance,onModelAction,onRename,onHiddenChange,onManageModels,onUnlockHost,onLockHost,onManageHostPassword,onMoveHost,orderNotice,onNodeChange}:{nodes:Node[];jobs:Job[];busy:boolean;onMaintenance:(node:Node)=>void;onModelAction:ModelActionHandler;onRename:ModelRenameHandler;onHiddenChange:ModelHiddenHandler;onManageModels?:(tab?:'llm'|'comfyui',node?:Node)=>void;onUnlockHost?:(node:Node)=>void;onNodeChange?:(node:Node)=>void;onLockHost?:(node:Node)=>void;onManageHostPassword?:(node:Node)=>void;onMoveHost?:(node:Node,direction:-1|1)=>void;orderNotice?:string}) {
   const { t, formatTime } = useI18n();
-  const gpuCount=nodes.reduce((sum,n)=>sum+(n.metrics.gpus?.length || 0),0);
   return <section className="gcc-panel gcc-hardware-panel" aria-label={t('運算設備', 'Compute Hardware')}>
     <span className="gcc-host-order-notice" role="status">{orderNotice}</span>
     {!nodes.length ? <Empty icon={<DesktopTower size={32}/>} title={t('等待設備連線', 'Waiting for Hardware')}>{t('啟動主機 Agent 後，硬體狀態會自動出現在這裡。', 'Start a host agent and live GPU telemetry will appear here automatically.')}</Empty> : nodes.map((node,hostIndex)=>{
@@ -183,20 +180,6 @@ export function HardwarePanel({nodes,jobs,busy,onMaintenance,onModelAction,onRen
       const hostBadgeTitle = sshDisconnected && node.status === 'online' && !node.maintenance
         ? t('模型服務仍在線可用，但尚未連上主機系統 SSH 硬體監測。', 'Model services are reachable, but host SSH hardware monitoring is not connected.')
         : undefined;
-      const noGpuMessage = sshRetrying
-        ? t('SSH Key 自動連線重試中，連線恢復後將自動顯示硬體狀態。', 'SSH key auto-connect is retrying; hardware metrics will appear automatically once connected.')
-        : sshDisconnected
-          ? t('尚未連接 SSH 硬體監測。請點「設定遠端連線」，設定 SSH Key 自動連線。', 'SSH hardware monitoring is disconnected. Select Set Up Remote Connection to enable SSH key auto-connect.')
-          : t('尚未偵測到顯示卡。', 'No GPUs detected on this host.');
-      const orderControls = onMoveHost && nodes.length > 1 && <div className="gcc-host-order" role="group"
-        aria-label={t(`調整 ${node.name} 的順序`, `Reorder ${node.name}`)}>
-        <button type="button" className="gcc-icon-button" disabled={hostIndex === 0}
-          aria-label={t(`上移 ${node.name}`, `Move ${node.name} up`)} title={t('上移','Move up')}
-          onClick={()=>onMoveHost(node,-1)}><ArrowUp size={15} aria-hidden="true"/></button>
-        <button type="button" className="gcc-icon-button" disabled={hostIndex === nodes.length - 1}
-          aria-label={t(`下移 ${node.name}`, `Move ${node.name} down`)} title={t('下移','Move down')}
-          onClick={()=>onMoveHost(node,1)}><ArrowDown size={15} aria-hidden="true"/></button>
-      </div>;
       const comfy = node.metrics.comfyui;
       const onlineRuntimes = hostOnlineRuntimes(node);
       const hostSymbolClass = node.status === 'offline'
@@ -210,51 +193,67 @@ export function HardwarePanel({nodes,jobs,busy,onMaintenance,onModelAction,onRen
       const remoteSubtitle = node.connection_host
         ? t(`遠端 · ${node.connection_host}${remotePlatform ? ` · ${remotePlatform}` : ''}`, `Remote · ${node.connection_host}${remotePlatform ? ` · ${remotePlatform}` : ''}`)
         : null;
-        const comfyOnline = node.status !== 'offline' && comfy?.status === 'online';
-        return <article className="gcc-host-clean" key={node.id}>
-          <div className="gcc-host-head">
-            <div className="gcc-host-name"><span className={hostSymbolClass}><DesktopTower size={19}/></span><div><EditableHostName node={node} disabled={busy} onNodeChange={onNodeChange}/><p>{node.mode==='demo' ? t('模擬設備', 'Simulated') : remoteSubtitle || t('本機主機', 'Local Host')}</p></div></div>
-            <div className="gcc-host-head-actions">
-              {node.mode!=='demo' && <HostModelHeaderPill node={node} jobs={jobs}/>}
-              {orderControls}
-              <RuntimeSettingsControl node={node} busy={busy} onNodeChange={onNodeChange}/>
-              {!sshDisconnected && <SSHTelemetryControl compact node={node} busy={busy} onNodeChange={onNodeChange}/>}
-              <Badge value={hostBadgeValue} title={hostBadgeTitle}/>
-              {node.maintenance && <button type="button" className="gcc-button gcc-btn-sm" disabled={busy} onClick={() => onMaintenance(node)}><Play size={14}/>{t('恢復接單', 'Resume')}</button>}
+      const comfyOnline = node.status !== 'offline' && comfy?.status === 'online';
+      return <article className="gcc-host-clean" key={node.id}>
+        <div className="gcc-host-head">
+          <div className="gcc-host-name">
+            <span className={hostSymbolClass}><DesktopTower size={19} aria-hidden="true"/></span>
+            <div>
+              <div className="gcc-host-identity">
+                <EditableHostName node={node} disabled={busy} onNodeChange={onNodeChange}/>
+                <Badge value={hostBadgeValue} title={hostBadgeTitle}/>
+                {node.mode!=='demo' && <HostModelHeaderPill node={node} jobs={jobs}/>}
+              </div>
+              <p>{node.mode==='demo' ? t('模擬設備', 'Simulated') : remoteSubtitle || t('本機主機', 'Local Host')}</p>
             </div>
           </div>
-          {node.mode!=='demo' && <HostModelBanner node={node} jobs={jobs}/>}
-          {gpus.length === 0 && <UnmappedRemoteModels node={node} busy={busy} jobs={jobs} onModelAction={onModelAction}/>}
-          {sshDisconnected && <div className="gcc-connect-ssh gcc-overview-ssh">
-            <span>{sshRetrying
-              ? t('SSH Key 自動連線重試中', 'SSH key auto-connect retrying')
-              : t('SSH 硬體監測未連線', 'SSH hardware monitoring disconnected')}</span>
-            <SSHTelemetryControl node={node} busy={busy} onNodeChange={onNodeChange}/>
-          </div>}
-          {(!sshDisconnected || gpus.length > 0) && <div className="gcc-device-grid">
-            {gpus.length ? gpus.map((gpu,i)=><GpuDevice node={node} gpu={gpu} index={i} simulated={node.mode==='demo'} offline={node.status==='offline'} residents={node.mode==='demo' ? [] : residentsOnGpu(node, gpu.index ?? i)} jobs={jobs} busy={busy} onModelAction={onModelAction} onManageModels={onManageModels ? tab=>onManageModels(tab,node) : undefined} key={gpu.uuid || i}/>) : <p className="gcc-muted gcc-no-gpu">{noGpuMessage}</p>}
-          </div>}
-          {!sshDisconnected && <HostResources node={node} jobs={jobs} onUnlockHost={onUnlockHost}/>}
-          <div className="gcc-host-services">
-            {onlineRuntimes.length > 0 && <>
-              <span className="gcc-host-service-label">{t('模型服務', 'Model services')}</span>
-              <div className="gcc-host-service-list" aria-label={t('在線模型服務', 'Online model services')}>
-                {onlineRuntimes.map(rt => <span className="gcc-host-service" key={rt.id}>
+        </div>
+        {node.mode!=='demo' && <HostModelBanner node={node} jobs={jobs}/>}
+        {sshDisconnected && <div className="gcc-overview-ssh">
+          <div className="gcc-overview-ssh-copy">
+            <WarningCircle size={18} aria-hidden="true"/>
+            <div>
+              <strong>{t('SSH 硬體監測', 'SSH hardware monitoring')}</strong>
+              <p>{sshRetrying
+                ? t('正在使用 SSH 金鑰重新連線', 'Reconnecting with the SSH key')
+                : t('尚未連線', 'Disconnected')}</p>
+            </div>
+          </div>
+        </div>}
+        {gpus.length === 0 && <UnmappedRemoteModels node={node} busy={busy} jobs={jobs} onModelAction={onModelAction}/>}
+        {(!sshDisconnected || gpus.length > 0) && <div className="gcc-device-grid">
+          {gpus.length ? gpus.map((gpu,i)=><GpuDevice node={node} gpu={gpu} index={i} simulated={node.mode==='demo'} offline={node.status==='offline'} residents={node.mode==='demo' ? [] : residentsOnGpu(node, gpu.index ?? i)} jobs={jobs} busy={busy} onModelAction={onModelAction} onManageModels={onManageModels ? tab=>onManageModels(tab,node) : undefined} key={gpu.uuid || i}/>) : <p className="gcc-muted gcc-no-gpu">{t('尚未偵測到顯示卡。', 'No GPUs detected on this host.')}</p>}
+        </div>}
+        {!sshDisconnected && <HostResources node={node} jobs={jobs} onUnlockHost={onUnlockHost}/>}
+        <footer className="gcc-host-services">
+          <div className="gcc-host-metadata">
+            {onlineRuntimes.length > 0 && <div className="gcc-host-runtime-summary">
+              <span>{t('模型服務', 'Model services')}</span>
+              <ul className="gcc-host-service-list" aria-label={t('在線模型服務', 'Online model services')}>
+                {onlineRuntimes.map(rt => <li className="gcc-host-service" key={rt.id}>
                   <span className="gcc-runtime-dot is-online" aria-hidden="true"/>
                   <span>{rt.label}</span>
                   {rt.count != null && rt.count > 0 && <strong>{rt.count}</strong>}
-                </span>)}
-              </div>
-            </>}
-            <div className="gcc-host-manage">
-              <span className="gcc-heartbeat" title={node.last_seen}>{node.status==='offline' ? t('最後回報', 'Last seen') : t('最後更新', 'Updated')} <time dateTime={node.last_seen}>{formatTime(node.last_seen)}</time></span>
-              {onUnlockHost && onLockHost && onManageHostPassword &&
-                <HostAuthControl node={node} busy={busy} onUnlock={onUnlockHost} onLock={onLockHost} onManagePassword={onManageHostPassword}/>}
-              {node.mode!=='demo' && !node.maintenance && <button type="button" className="gcc-button gcc-button--quiet gcc-btn-sm" disabled={busy} title={t('暫停派送新任務到這台主機', 'Stop dispatching new jobs to this host')} onClick={() => onMaintenance(node)}><Pause size={14}/>{t('停止接單', 'Pause')}</button>}
-              {node.mode!=='demo' && onManageModels && <button type="button" className="gcc-button gcc-button--quiet gcc-btn-sm" onClick={() => onManageModels(comfyOnline && (comfy?.running?.length || 0) > 0 ? 'comfyui' : 'llm',node)}><Stack size={14}/>{t('管理模型', 'Manage Models')}<ArrowRight size={13}/></button>}
-            </div>
+                </li>)}
+              </ul>
+            </div>}
+            <span className="gcc-heartbeat" title={node.last_seen}>
+              <Clock size={14} aria-hidden="true"/>
+              {node.status==='offline' ? t('最後回報', 'Last seen') : t('最後更新', 'Updated')}
+              <time dateTime={node.last_seen}>{formatTime(node.last_seen)}</time>
+            </span>
           </div>
-        </article>;
+          <HostCardActions node={node} busy={busy} onNodeChange={onNodeChange}
+            onManageModels={onManageModels && (() => onManageModels(comfyOnline && (comfy?.running?.length || 0) > 0 ? 'comfyui' : 'llm', node))}
+            onMaintenance={() => onMaintenance(node)}
+            onUnlock={onUnlockHost && (() => onUnlockHost(node))}
+            onLock={onLockHost && (() => onLockHost(node))}
+            onManagePassword={onManageHostPassword && (() => onManageHostPassword(node))}
+            onMoveUp={onMoveHost && hostIndex > 0 ? () => onMoveHost(node, -1) : undefined}
+            onMoveDown={onMoveHost && hostIndex < nodes.length - 1 ? () => onMoveHost(node, 1) : undefined}
+          />
+        </footer>
+      </article>;
     })}
   </section>;
 }

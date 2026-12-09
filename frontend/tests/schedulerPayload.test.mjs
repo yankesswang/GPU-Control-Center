@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {buildPolicyPayload, buildSimulationBody, withSourceWeight} from '../src/components/schedulerPayload.ts';
+import {buildPolicyPayload, buildSimulationBody, customHostOrder, moveHost, withSourceWeight} from '../src/components/schedulerPayload.ts';
 
 const policy = {
   mode: 'balanced', weight_priority: '1.5', weight_aging: 1, weight_deadline: 2.5, weight_fairness: 2.2,
@@ -29,8 +29,13 @@ test('policy payload fills defaults for optional newer weights', () => {
   assert.equal(body.weight_idle, 2.2);
   assert.equal(body.circuit_breaker_threshold, 3);
   assert.equal(body.circuit_breaker_cooldown_s, 60);
+  assert.equal(body.disk_guard_pct, 95);
+  assert.equal(body.disk_min_free_gb, 10);
   assert.deepEqual(body.source_weights, {});
-  assert.equal(Object.keys(body).length, 32);
+  assert.equal(body.host_preference, 'auto');
+  assert.deepEqual(body.host_preference_order, []);
+  assert.equal(body.weight_host_preference, 3);
+  assert.equal(Object.keys(body).length, 37);
 });
 
 test('simulation body applies defaults and omits blank optional fields', () => {
@@ -50,4 +55,15 @@ test('source weights are validated, rounded and merged', () => {
   assert.equal(withSourceWeight({}, 'a', '0.05'), null);
   assert.equal(withSourceWeight({}, 'a', '10.5'), null);
   assert.equal(withSourceWeight({}, 'a', 'abc'), null);
+});
+
+test('custom host order keeps saved ranking, appends new hosts and drops removed ones', () => {
+  assert.deepEqual(customHostOrder(['b', 'gone', 'a', 'b'], ['a', 'b', 'c']), ['b', 'a', 'c']);
+  assert.deepEqual(customHostOrder(undefined, ['a', 'b']), ['a', 'b']);
+});
+
+test('moveHost swaps neighbours and ignores out-of-range moves', () => {
+  assert.deepEqual(moveHost(['a', 'b', 'c'], 'c', -1), ['a', 'c', 'b']);
+  assert.deepEqual(moveHost(['a', 'b'], 'a', -1), ['a', 'b']);
+  assert.deepEqual(moveHost(['a', 'b'], 'x', 1), ['a', 'b']);
 });
