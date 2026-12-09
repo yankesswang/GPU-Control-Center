@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import URL, create_engine, text
 from sqlalchemy.orm import sessionmaker
 
+from app import db as app_db
 from app import connections, host_auth, main, openai_runtimes, web_auth
 from app.db import Base, engine as default_engine
 from app.openai_runtimes import generate_openai_compat, llamacpp_inventory, vllm_inventory
@@ -70,8 +71,8 @@ def pg_client(monkeypatch):
         conn.execute(text(f'CREATE SCHEMA {schema}'))
     test_engine = create_engine(base_engine.url, connect_args={'options': f'-csearch_path={schema}'})
     Base.metadata.create_all(test_engine)
-    monkeypatch.setattr(main, 'Session', sessionmaker(test_engine, expire_on_commit=False))
-    monkeypatch.setattr(main, 'engine', test_engine)
+    monkeypatch.setattr(app_db, 'Session', sessionmaker(test_engine, expire_on_commit=False))
+    monkeypatch.setattr(app_db, 'engine', test_engine)
     monkeypatch.setenv('ENABLE_REMOTE_WORKERS', 'false')
     monkeypatch.setenv('AGENT_TOKEN', 'openai-rt-test-token')
     monkeypatch.setenv('ENABLE_DEMO', 'true')
@@ -220,8 +221,9 @@ def test_llamacpp_inventory_props_enrichment_and_fallback():
         'models': 2,
         'gpu_placement_supported': False,
         'loaded_models_status': 'online',
+        'parallel_slots': 4,
         'loaded_models': [
-            {'name': 'qwen3-8b', 'model_id': 'llamacpp:qwen3-8b', 'runtime': 'llamacpp'},
+            {'name': 'qwen3-8b', 'model_id': 'llamacpp:qwen3-8b', 'runtime': 'llamacpp', 'parallel_slots': 4},
             {'name': 'nomic-embed-text-v1.5', 'model_id': 'llamacpp:nomic-embed-text-v1.5', 'runtime': 'llamacpp'},
         ],
     }
@@ -249,6 +251,34 @@ def test_llamacpp_inventory_props_enrichment_and_fallback():
 # ---------------------------------------------------------------------------
 # 2. generate_openai_compat unit tests
 # ---------------------------------------------------------------------------
+
+
+def test_generate_openai_compat_extracts_kv_cached_tokens():
+    captured: list[dict] = []
+
+    def handler(request: httpx.Request):
+        captured.append(json.loads(request.content))
+        sse = (
+            'data: {"choices":[{"delta":{"content":"Cached answer"}}]}\n\n'
+            'data: {"choices":[{"delta":{},"finish_reason":"stop"}],'
+            '"usage":{"prompt_tokens":1000,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":950}},'
+            '"timings":{"cache_n":960}}\n\n'
+            'data: [DONE]\n\n'
+        )
+        return httpx.Response(200, text=sse, headers={'content-type': 'text/event-stream'})
+
+    reports = []
+    with _client_for(handler) as client:
+        generate_openai_compat(
+            client,
+            {'model': 'llamacpp:qwen3-8b', 'parameters': {'prompt': 'hello', 'max_tokens': 32}},
+            lambda **kw: reports.append(kw) or {'status': 'running'},
+            runtime_name='llamacpp',
+        )
+    assert captured[0]['cache_prompt'] is True
+    final = reports[-1]['result']
+    assert final['cached_tokens'] == 960
+    assert final['cache_hit_ratio'] == 0.96
 
 
 def test_generate_openai_compat_sse_streaming_and_usage():
@@ -530,7 +560,9 @@ def test_remote_worker_environment_strips_secrets_and_forwards_vllm_llamacpp(mon
     )
     env = worker_environment(node)
     assert 'VLLM_API_KEY' not in env
-    assert 'LLAMACPP_API_KEY' not in env
+    # Only the per-host key of a GCC-started router, never the central one.
+    from app.runtime_autostart import llamacpp_router_key
+    assert env.get('LLAMACPP_API_KEY') == llamacpp_router_key('remote-a') != 'secret-llama'
     assert env['VLLM_URL'] == 'http://10.0.0.9:8000'
     assert env['LLAMACPP_URL'] == 'http://10.0.0.9:8080'
     assert env['OLLAMA_URL'] == 'http://127.0.0.1:1'
@@ -677,3 +709,25 @@ def test_postgres_integration_vllm_and_llamacpp_end_to_end(pg_client):
     assert 'gcc_models_loaded_total{node_id="node-oai-a",runtime="vllm"} 1' in body
     assert 'gcc_models_loaded_total{node_id="node-oai-a",runtime="llamacpp"} 1' in body
     assert 'gcc_models_loaded_total{node_id="node-oai-b",runtime="vllm"} 0' in body
+
+
+def test_llamacpp_router_marks_only_loaded_models():
+    def handler(request: httpx.Request):
+        if request.url.path == '/v1/models':
+            return httpx.Response(200, json={'object': 'list', 'data': [
+                {'id': 'qwen3.8-27b', 'owned_by': 'llamacpp', 'context_length': 262144, 'status': {'value': 'unloaded'}},
+                {'id': 'qwen3-4b-instruct-2507', 'owned_by': 'llamacpp', 'context_length': 262144, 'status': {'value': 'loaded'}},
+            ]})
+        if request.url.path == '/props':
+            return httpx.Response(200, json={'role': 'router', 'max_instances': 1,
+                                             'default_generation_settings': {'params': None, 'n_ctx': 0}})
+        return httpx.Response(404)
+
+    with _client_for(handler) as client:
+        specs, info = llamacpp_inventory(client)
+    assert [(s['name'], s['loaded'], s['max_context_length']) for s in specs] == [
+        ('qwen3.8-27b', False, 262144), ('qwen3-4b-instruct-2507', True, 262144)]
+    assert info['router'] is True and info['models'] == 2
+    assert info['max_resident_models'] == 1
+    assert info['loaded_models'] == [
+        {'name': 'qwen3-4b-instruct-2507', 'model_id': 'llamacpp:qwen3-4b-instruct-2507', 'runtime': 'llamacpp'}]

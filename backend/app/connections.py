@@ -1,11 +1,13 @@
 """Discover supported remote runtime services on their default ports."""
 import asyncio
 import json
+import re
 import time
+from ipaddress import ip_address
 from urllib.parse import urlsplit
 
 import httpx
-from pydantic import AnyHttpUrl, BaseModel, Field, field_validator
+from pydantic import AnyHttpUrl, BaseModel, Field, SecretStr, field_validator
 
 from .host_auth import validate_new_password
 
@@ -37,6 +39,9 @@ class ConnectionInput(BaseModel):
 class AddConnectionInput(ConnectionInput):
     name: str = Field(pattern=r'^[a-zA-Z0-9][a-zA-Z0-9._-]{0,99}$')
     password: str | None = Field(default=None, max_length=128)
+    # Register a reachable-over-SSH host with no runtime listening yet; the
+    # caller pairs SSH next and runtime autostart starts the default runtime.
+    ssh_setup: bool = False
 
     @field_validator('password')
     @classmethod
@@ -44,6 +49,37 @@ class AddConnectionInput(ConnectionInput):
         if value is None or value == '':
             return None
         return validate_new_password(value)
+
+
+class RemoteAddressUpdate(BaseModel):
+    address: str = Field(min_length=1, max_length=255)
+    operation_password: SecretStr | None = Field(default=None, min_length=1, max_length=128)
+
+    @field_validator('address')
+    @classmethod
+    def host_only(cls, value: str) -> str:
+        host = value.strip().lower()
+        if host.startswith('[') and host.endswith(']') and ':' in host:
+            host = host[1:-1]
+        if '%' not in host:
+            try:
+                return str(ip_address(host))
+            except ValueError:
+                pass
+        label = r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?'
+        if re.fullmatch(rf'{label}(?:\.{label})*\.?', host) and not re.fullmatch(r'[0-9.]+', host):
+            return host
+        raise ValueError('Enter an IP address or hostname without a scheme or port.')
+
+
+def move_service_origins(services: dict[str, str], host: str) -> dict[str, str]:
+    authority = f'[{host}]' if ':' in host else host
+    moved = {}
+    for provider, origin in services.items():
+        parsed = urlsplit(origin)
+        netloc = f'{authority}:{parsed.port}' if parsed.port is not None else authority
+        moved[provider] = parsed._replace(netloc=netloc).geturl()
+    return moved
 
 
 def service_origins(address):

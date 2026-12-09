@@ -22,7 +22,7 @@ Environment=API_URL=http://127.0.0.1:${api_port:-8088}
 ExecStart="$repo_dir/backend/.venv/bin/python" -m app.agent --mode host
 Restart=on-failure
 RestartSec=5
-TimeoutStopSec=15
+TimeoutStopSec=90
 
 [Install]
 WantedBy=default.target

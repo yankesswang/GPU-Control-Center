@@ -51,7 +51,11 @@ If running locally outside Docker (matching CI):
 cd backend
 alembic upgrade head
 pytest -q
+ruff check .   # lint: syntax, pyflakes, bugbear (config: backend/ruff.toml)
+mypy           # gradually typed modules listed in backend/mypy.ini
 ```
+
+New backend modules should be added to `files` in `backend/mypy.ini` once they type-check.
 
 ### 3. Run the Live MCP Protocol Smoke Test
 
@@ -69,8 +73,18 @@ make test-mcp
 ```bash
 cd frontend
 npm ci
-npm run build
+npm test        # node:test unit tests in frontend/tests (Node 22+)
+npm run build   # tsc type-check + production bundle
 ```
+
+### API Error Contract
+
+Every error response is `{"detail": "<English message>", "code": "<snake_case_code>"}`.
+Raise `ApiError(status, code, message)` from `backend/app/errors.py` for errors a user or client can act on;
+plain `HTTPException` still works and gets a status-derived code (`not_found`, `conflict`, ...).
+Request validation errors keep pydantic's error list in `detail` with `code: "validation_error"`.
+Write messages in English and add the Traditional Chinese text for new codes to
+`API_ERROR_ZH` in `frontend/src/apiErrorText.ts`; the console translates by `code`.
 
 ### 5. Create a Database Migration
 
@@ -91,6 +105,12 @@ docker compose exec api alembic upgrade head
 ## Project Layout
 
 - `backend/app/` — FastAPI central API, dynamic scheduler, OpenAI/REST external API, MCP server, host agent, runtimes (Ollama / LM Studio / ComfyUI), energy accounting, hardware history, webhooks, Prometheus `/metrics`, and optional Web Console auth.
+  - `main.py` assembles the app (middleware, error handlers, routers) and runs background tasks (lease reconciliation, SSH auto-connect, retention).
+  - `routers/` — console and agent HTTP routes, one module per area (`nodes`, `jobs`, `agent_api`, `energy`, `hardware`, `mcp_tokens`, `scheduling`, `system`).
+  - `external_api/` — `/v1` OpenAI-compatible (`openai_compat`) and `/api/v1` native (`rest_v1`) routes, plus `auth`, `schemas`, `resolution`, `jobs`.
+  - `scheduler/` — dynamic scheduler split by concern: `policy`, `cache`, `throughput`, `node_state`, `evaluation`, `dispatch`, `insight`.
+  - Shared logic lives in services (`cluster_service`, `job_service`, `node_control`) so console and External API routes never call each other.
+  - Tests patch runtime handles on their owning module (`app.db.Session`, `app.ssh_telemetry.ssh_telemetry`, `app.webhooks`, `app.artifacts`), not on `app.main`.
 - `backend/migrations/` — Alembic PostgreSQL migrations.
 - `backend/tests/` — Isolated PostgreSQL integration/unit tests and live MCP smoke test.
 - `frontend/` — React + TypeScript + Vite bilingual Web Console (`zh-TW` / `en`) served behind Nginx.

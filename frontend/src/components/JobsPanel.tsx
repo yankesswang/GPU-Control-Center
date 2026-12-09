@@ -6,12 +6,14 @@ import { Badge, Empty, UsageBar } from './ui';
 function isComfyImageJob(job: Job): boolean {
   return !job.parameters.model_action && (
     job.model.startsWith('comfyui:')
+    || job.model.startsWith('dkol:')
     || job.parameters.task_type === 'image_generate'
     || job.parameters.task_type === 'comfy_workflow'
   );
 }
 
 function formatJobModel(model: string): string {
+  if (model.startsWith('dkol:')) return `Digital KOL · ${model.slice(5)}`;
   if (model.startsWith('comfyui:')) {
     return `ComfyUI · ${model.slice('comfyui:'.length)}`;
   }
@@ -23,7 +25,7 @@ export function Progress({ job }: { job: Job }) {
   if (job.parameters.model_action) {
     return <span className="gcc-progress-value">{
       job.status === 'completed' ? t('操作已完成', 'Completed')
-        : job.status === 'running' ? (job.parameters.model_action === 'load' ? t('載入中', 'Loading') : t('卸載中', 'Unloading'))
+        : job.status === 'running' ? (job.parameters.model_action === 'delete' ? t('刪除中', 'Deleting') : job.parameters.model_action === 'load' ? t('載入中', 'Loading') : t('卸載中', 'Unloading'))
         : job.status === 'queued' ? t('等待派送', 'Queued')
         : job.status === 'unknown' ? t('狀態待確認', 'Unconfirmed')
         : job.status === 'failed' ? t('操作失敗', 'Failed')
@@ -46,13 +48,13 @@ export function Progress({ job }: { job: Job }) {
     if (job.status === 'running') {
       return (
         <span className="gcc-progress-value">
-          {job.runtime_state.phase === 'preparing'
+          {job.model.startsWith('dkol:') ? `${job.runtime_state.message || t('生圖執行中', 'Generating images')} · ${Math.round(job.progress)}%` : job.runtime_state.phase === 'preparing'
             ? t('準備工作流', 'Preparing workflow')
             : t('ComfyUI 生成中', 'Generating in ComfyUI')}
         </span>
       );
     }
-    return <span className="gcc-muted">{job.status === 'queued' ? t('等待派送', 'Pending dispatch') : job.status === 'cancelled' ? t('已停止', 'Stopped') : job.status === 'cancelling' ? t('等待確認停止', 'Stopping…') : '—'}</span>;
+    return <span className="gcc-muted">{job.status === 'queued' ? t('等待派送', 'Pending dispatch') : job.status === 'cancelled' ? t('已停止', 'Stopped') : job.status === 'cancelling' ? t('等待確認停止', 'Stopping…') : job.status === 'unknown' ? t('狀態待確認', 'Unconfirmed') : job.status === 'failed' ? t('執行失敗', 'Failed') : '—'}</span>;
   }
   if (job.model.startsWith('ollama:') || job.model.startsWith('lmstudio:')) {
     if (job.status === 'completed') return <span className="gcc-progress-value"><CheckCircle size={15} />{job.runtime_state.tokens_generated==null ? t('已完成', 'Completed') : <>{job.runtime_state.tokens_generated}<small>tokens</small></>}</span>;

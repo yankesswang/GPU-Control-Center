@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 
+from app import db as app_db
 from app import host_auth, main, mcp_server
 from app.db import Base, engine
 
@@ -21,10 +22,12 @@ def env(monkeypatch):
         conn.execute(text(f'CREATE SCHEMA {schema}'))
     test_engine = create_engine(engine.url, connect_args={'options': f'-csearch_path={schema}'})
     Base.metadata.create_all(test_engine)
-    monkeypatch.setattr(main, 'Session', sessionmaker(test_engine, expire_on_commit=False))
-    monkeypatch.setattr(main, 'engine', test_engine)
+    monkeypatch.setattr(app_db, 'Session', sessionmaker(test_engine, expire_on_commit=False))
+    monkeypatch.setattr(app_db, 'engine', test_engine)
     monkeypatch.setenv('ENABLE_REMOTE_WORKERS', 'false')
     monkeypatch.setenv('AGENT_TOKEN', 'mcp-test-agent-token')
+    monkeypatch.setenv('INTERNAL_API_TOKEN', 'mcp-test-internal-token')
+    monkeypatch.delenv('WEB_AUTH_PASSWORD', raising=False)
     monkeypatch.setenv('ENABLE_DEMO', 'true')
     monkeypatch.delenv('MCP_API_KEY', raising=False)
     monkeypatch.setenv('MCP_REQUIRE_AUTH', 'false')
@@ -49,6 +52,7 @@ def env(monkeypatch):
 
 
 AUTH = {'X-Agent-Token': 'mcp-test-agent-token'}
+INTERNAL = {'X-Internal-Token': 'mcp-test-internal-token'}
 
 
 def _register_host(client, node_id='gpu-node-01'):
@@ -108,21 +112,23 @@ def _register_host(client, node_id='gpu-node-01'):
 def test_mcp_token_crud_and_verification(env):
     client = env
     info0 = client.get('/api/mcp/info').json()
+    assert isinstance(info0['api_port'], int)
     assert info0['auth_enabled'] is False
-    assert len(info0['tools']) == 17
+    assert len(info0['tools']) == 23
     tool_names = {t['name'] for t in info0['tools']}
     assert {'get_scheduler_state', 'simulate_dispatch'}.issubset(tool_names)
     assert len(info0['resources']) == 3
     assert len(info0['prompts']) == 2
 
     # Unauthenticated verify before any token exists -> auth_required False
-    v0 = client.post('/api/mcp/tokens/verify', headers=AUTH, json={'token': ''})
+    v0 = client.post('/api/mcp/tokens/verify', headers=INTERNAL, json={'token': ''})
     assert v0.status_code == 200
     assert v0.json()['auth_required'] is False
     assert v0.json()['valid'] is False
 
-    # Verify endpoint requires agent_auth
+    # Verify endpoint requires the server-to-server internal token; GPU-host agent tokens are rejected
     assert client.post('/api/mcp/tokens/verify', json={'token': ''}).status_code == 401
+    assert client.post('/api/mcp/tokens/verify', headers=AUTH, json={'token': ''}).status_code == 401
 
     # Issue a token
     created = client.post('/api/mcp/tokens', json={
@@ -146,12 +152,12 @@ def test_mcp_token_crud_and_verification(env):
 
     # Auth is now automatically enforced
     assert client.get('/api/mcp/info').json()['auth_enabled'] is True
-    v_empty = client.post('/api/mcp/tokens/verify', headers=AUTH, json={'token': ''}).json()
+    v_empty = client.post('/api/mcp/tokens/verify', headers=INTERNAL, json={'token': ''}).json()
     assert v_empty['auth_required'] is True
     assert v_empty['valid'] is False
 
     # Valid token passes and increments counter
-    v_ok = client.post('/api/mcp/tokens/verify', headers=AUTH, json={'token': tok['token']}).json()
+    v_ok = client.post('/api/mcp/tokens/verify', headers=INTERNAL, json={'token': tok['token']}).json()
     assert v_ok['valid'] is True
     assert v_ok['role'] == 'infer'
     assert v_ok['source_tag'] == 'mcp:research-agent'
@@ -163,7 +169,7 @@ def test_mcp_token_crud_and_verification(env):
     rev = client.post(f"/api/mcp/tokens/{tok['id']}/revoke")
     assert rev.status_code == 200
     assert rev.json()['active'] is False
-    v_rev = client.post('/api/mcp/tokens/verify', headers=AUTH, json={'token': tok['token']}).json()
+    v_rev = client.post('/api/mcp/tokens/verify', headers=INTERNAL, json={'token': tok['token']}).json()
     assert v_rev['valid'] is False
     assert v_rev['reason'] == 'revoked'
 
@@ -215,6 +221,9 @@ def test_mcp_auth_middleware_and_rbac(env, monkeypatch):
     try:
         job = asyncio.run(mcp_server.submit_job(name='tagged', model='lmstudio:qwen3-8b', prompt='hello'))
         assert job['source'] == 'alpha-agent'
+        spoofed = asyncio.run(mcp_server.submit_job(name='spoof', model='lmstudio:qwen3-8b', prompt='hi', source='other-team'))
+        assert spoofed['source'] == 'alpha-agent'
+        asyncio.run(mcp_server.cancel_job(spoofed['id']))
         cancelled = asyncio.run(mcp_server.cancel_job(job['id']))
         assert cancelled['status'] == 'cancelled'
         retried = asyncio.run(mcp_server.retry_job(job['id']))
@@ -326,3 +335,188 @@ def test_mcp_http_middleware_health_and_auth_status(env):
         unauth = mcp_client.post('/mcp', json={'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'})
         assert unauth.status_code == 401
         assert unauth.headers.get('www-authenticate') == 'Bearer'
+
+
+_PNG_1X1 = (
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
+)
+
+
+def _register_comfy_host(client, node_id='comfy-node-01'):
+    ckpt = {
+        'id': 'comfyui:sdxl.safetensors',
+        'name': 'sdxl.safetensors',
+        'runtime': 'comfyui',
+        'model_type': 'checkpoint',
+        'runtime_model': 'sdxl.safetensors',
+        'capability': 'comfyui:sdxl.safetensors',
+        'description': 'ComfyUI checkpoint',
+    }
+    payload = {
+        'name': node_id,
+        'mode': 'host',
+        'capabilities': ['comfyui.model_control', 'comfyui.txt2img', 'comfyui.workflow', ckpt['id']],
+        'model_catalog': [ckpt],
+        'metrics': {
+            'simulated': False,
+            'gpus': [{'index': 0, 'name': 'RTX 4090', 'utilization': 5, 'memory_used_mb': 2048,
+                      'memory_total_mb': 24576, 'temperature_c': 40, 'power_w': 60.0}],
+            'comfyui': {'status': 'online', 'queue_status': 'online', 'models_status': 'online',
+                        'running': [], 'pending': [], 'gpu_placement_supported': True},
+        },
+    }
+    res = client.put(f'/api/agent/nodes/{node_id}', headers=AUTH, json=payload)
+    assert res.status_code == 200, res.text
+    return ckpt
+
+
+async def _claim_eventually(client, node_id, timeout_s=5.0):
+    deadline = asyncio.get_running_loop().time() + timeout_s
+    while asyncio.get_running_loop().time() < deadline:
+        job = client.post(f'/api/agent/nodes/{node_id}/claim', headers=AUTH).json().get('job')
+        if job is not None:
+            return job
+        await asyncio.sleep(0.05)
+    raise AssertionError(f'{node_id} never claimed a job')
+
+
+def test_mcp_chat_image_artifact_and_hardware_tools(env, monkeypatch, tmp_path):
+    client = env
+    monkeypatch.setenv('GCC_ARTIFACTS_DIR', str(tmp_path))
+    _register_host(client)
+    _register_comfy_host(client)
+
+    # chat: full message history reaches the job parameters and the reply comes back
+    seen: dict = {}
+
+    async def chat_flow():
+        async def worker():
+            claimed = await _claim_eventually(client, 'gpu-node-01')
+            seen['job'] = client.get(f"/api/jobs/{claimed['id']}").json()
+            client.post(f"/api/agent/jobs/{claimed['id']}/report", headers=AUTH, json={
+                'node_id': 'gpu-node-01', 'attempt_id': claimed['attempt_id'], 'progress': 100,
+                'status': 'completed', 'result': {'text': 'Paris.', 'simulated': False},
+            })
+
+        task = asyncio.create_task(worker())
+        out = await mcp_server.chat(
+            messages=[
+                {'role': 'user', 'content': 'Capital of Germany?'},
+                {'role': 'assistant', 'content': 'Berlin.'},
+                {'role': 'user', 'content': 'And France?'},
+            ],
+            model='lmstudio:qwen3-8b',
+            session_id='conv-1',
+            deadline_seconds=120,
+            allow_defer=False,
+            timeout_seconds=10,
+        )
+        await task
+        return out
+
+    res = asyncio.run(chat_flow())
+    assert res['completed'] is True and res['text'] == 'Paris.'
+    params = seen['job']['parameters']
+    assert [m['role'] for m in params['messages']] == ['user', 'assistant', 'user']
+    assert params['prompt'] == 'And France?'
+    assert params['session_id'] == 'conv-1'
+    assert params['deadline_seconds'] == 120
+    assert params['allow_defer'] is False
+
+    with pytest.raises(ValueError, match='role must be'):
+        asyncio.run(mcp_server.chat(messages=[{'role': 'tool', 'content': 'x'}]))
+    with pytest.raises(ValueError, match='non-empty'):
+        asyncio.run(mcp_server.chat(messages=[{'role': 'system', 'content': 'only system'}], model='lmstudio:qwen3-8b'))
+
+    # generate_image auto-picks the ComfyUI checkpoint; worker uploads an artifact; get_artifact returns the image
+    async def image_flow():
+        async def worker():
+            claimed = await _claim_eventually(client, 'comfy-node-01')
+            seen['image_job'] = claimed
+            art = client.post(f"/api/agent/jobs/{claimed['id']}/artifacts", headers=AUTH, json={
+                'node_id': 'comfy-node-01', 'attempt_id': claimed['attempt_id'],
+                'filename': 'out.png', 'mime_type': 'image/png', 'data_base64': _PNG_1X1,
+            })
+            assert art.status_code in (200, 201), art.text
+            client.post(f"/api/agent/jobs/{claimed['id']}/report", headers=AUTH, json={
+                'node_id': 'comfy-node-01', 'attempt_id': claimed['attempt_id'], 'progress': 100,
+                'status': 'completed',
+                'result': {'images': [art.json()], 'seed': 42, 'simulated': False},
+            })
+
+        task = asyncio.create_task(worker())
+        out = await mcp_server.generate_image(prompt='a red cube', width=512, height=512, steps=8, timeout_seconds=10)
+        await task
+        return out
+
+    img = asyncio.run(image_flow())
+    assert img['completed'] is True
+    assert img['model'] == 'comfyui:sdxl.safetensors' or seen['image_job']['model'] == 'comfyui:sdxl.safetensors'
+    assert img['seed'] == 42 and len(img['images']) == 1
+    artifact_id = img['images'][0]['artifact_id']
+    content = asyncio.run(mcp_server.get_artifact(artifact_id))
+    meta = json.loads(content[0])
+    assert meta['mime_type'] == 'image/png' and meta['size_bytes'] > 0
+    assert isinstance(content[1], mcp_server.Image)
+    with pytest.raises(ValueError, match='UUID'):
+        asyncio.run(mcp_server.get_artifact('../etc/passwd'))
+
+    # Hardware events: list, filter, acknowledge
+    for sev, msg in (('critical', 'GPU0 at 92C'), ('warning', 'VRAM 91%')):
+        r = client.post('/api/hardware/events', json={'node_id': 'gpu-node-01', 'gpu_index': 0,
+                                                       'severity': sev, 'event_type': 'gpu_temp', 'message': msg})
+        assert r.status_code == 201, r.text
+    ev = asyncio.run(mcp_server.get_hardware_events(only_unacknowledged=True))
+    assert ev['unacknowledged'] >= 2
+    crit = asyncio.run(mcp_server.get_hardware_events(severity='critical'))
+    assert crit['count'] >= 1 and all(e['severity'] == 'critical' for e in crit['events'])
+    with pytest.raises(ValueError, match='all_unacknowledged'):
+        asyncio.run(mcp_server.acknowledge_hardware_events())
+    one = asyncio.run(mcp_server.acknowledge_hardware_events(event_ids=[crit['events'][0]['id']]))
+    assert one['acknowledged_count'] == 1 and one['events'][0]['acknowledged'] is True
+    rest = asyncio.run(mcp_server.acknowledge_hardware_events(all_unacknowledged=True, node_id='gpu-node-01'))
+    assert rest['ok'] is True
+    assert asyncio.run(mcp_server.get_hardware_events(only_unacknowledged=True))['count'] == 0
+
+    # Unacknowledged filter is pushed down to SQL so newer acknowledged events cannot hide older open alerts.
+    old_open = client.post('/api/hardware/events', json={
+        'node_id': 'gpu-node-01', 'gpu_index': 0, 'severity': 'critical',
+        'event_type': 'gpu_temp', 'message': 'older open alert',
+    }).json()
+    for i in range(4):
+        ev_id = client.post('/api/hardware/events', json={
+            'node_id': 'gpu-node-01', 'gpu_index': 0, 'severity': 'info',
+            'event_type': 'gpu_temp', 'message': f'newer acked {i}',
+        }).json()['id']
+        client.patch(f'/api/hardware/events/{ev_id}/ack', json={'acknowledged': True})
+    open_only = asyncio.run(mcp_server.get_hardware_events(only_unacknowledged=True, limit=2))
+    assert open_only['count'] == 1 and open_only['events'][0]['id'] == old_open['id']
+    asyncio.run(mcp_server.acknowledge_hardware_events(event_ids=[old_open['id']]))
+
+    # list_models accepts vllm and llamacpp runtime filters.
+    assert asyncio.run(mcp_server.list_models(runtime='vllm'))['models'] == []
+    assert asyncio.run(mcp_server.list_models(runtime='llamacpp'))['models'] == []
+
+    analytics = asyncio.run(mcp_server.get_hardware_analytics(range='24h'))
+    assert 'summary' in analytics and 'timeseries' not in analytics
+
+    # RBAC on the new tools
+    read_tok = client.post('/api/mcp/tokens', json={'name': 'Watcher', 'role': 'read'}).json()['token']
+    infer_tok = client.post('/api/mcp/tokens', json={'name': 'Painter', 'role': 'infer'}).json()['token']
+    read_caller, _, _ = asyncio.run(mcp_server.authenticate_http_token(read_tok))
+    tk = mcp_server._caller_var.set(read_caller)
+    try:
+        assert asyncio.run(mcp_server.get_hardware_events())['count'] >= 2
+        with pytest.raises(ValueError, match="requires 'infer' role"):
+            asyncio.run(mcp_server.chat(messages=[{'role': 'user', 'content': 'hi'}]))
+        with pytest.raises(ValueError, match="requires 'infer' role"):
+            asyncio.run(mcp_server.generate_image(prompt='x'))
+    finally:
+        mcp_server._caller_var.reset(tk)
+    infer_caller, _, _ = asyncio.run(mcp_server.authenticate_http_token(infer_tok))
+    tk = mcp_server._caller_var.set(infer_caller)
+    try:
+        with pytest.raises(ValueError, match="requires 'admin' role"):
+            asyncio.run(mcp_server.acknowledge_hardware_events(all_unacknowledged=True))
+    finally:
+        mcp_server._caller_var.reset(tk)

@@ -4,7 +4,8 @@ Supports:
 - Streamable HTTP (/mcp), legacy SSE (/sse), and stdio transports
 - Bearer token / X-API-Key authentication backed by central API tokens (with RBAC: read / infer / admin)
 - Configurable host/origin allowlists for LAN, VPN, or reverse-proxy exposure
-- 15 agent-ready tools (sync + async inference, job lifecycle, node/model discovery, energy analytics, model/host control)
+- 23 agent-ready tools (sync + async + multi-turn inference, image generation, job lifecycle, node/model discovery,
+  energy & hardware analytics, model/host control)
 - MCP resources (gpu://overview, gpu://nodes, gpu://models) and prompt templates
 """
 import argparse
@@ -21,7 +22,7 @@ from urllib.parse import quote
 from uuid import UUID
 
 import httpx
-from mcp.server.fastmcp import Context, FastMCP
+from mcp.server.fastmcp import Context, FastMCP, Image
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import Field
 from starlette.requests import Request
@@ -54,8 +55,9 @@ def _api_url() -> str:
     return os.getenv('API_URL', API_URL).rstrip('/')
 
 
-def _agent_token() -> str:
-    return os.getenv('AGENT_TOKEN', '').strip()
+def _internal_token() -> str:
+    # Server-to-server credential shared only with the central API (not with GPU host agents).
+    return os.getenv('INTERNAL_API_TOKEN', '').strip()
 
 
 def _static_api_key() -> str:
@@ -117,10 +119,12 @@ def require_role(required: Literal['read', 'infer', 'admin']) -> McpCaller:
 
 def resolve_source(requested: str) -> str:
     caller = current_caller()
-    cleaned = (requested or '').strip()
-    if caller.source_tag and cleaned in ('', 'mcp'):
+    # A token bound to a source_tag always schedules under that tag (same rule as the REST API),
+    # so callers cannot borrow another service's fair-share budget by passing `source`.
+    if caller.source_tag:
         return caller.source_tag
-    return cleaned or 'mcp'
+    cleaned = (requested or '').strip()
+    return cleaned[:80] or 'mcp'
 
 
 mcp = FastMCP(
@@ -133,7 +137,8 @@ mcp = FastMCP(
     instructions=(
         'Manage centrally scheduled local/LAN GPU workloads across Ollama, LM Studio, and ComfyUI hosts. '
         'Use list_models or list_nodes to discover online hosts, GPU VRAM, and exact model IDs. '
-        'For single-turn text generation, prefer run_inference (submits, waits, and returns generated text directly). '
+        'For single-turn text generation, prefer run_inference (submits, waits, and returns generated text directly); '
+        'for multi-turn conversations use chat; for ComfyUI images use generate_image then get_artifact. '
         'For async/batch execution, use submit_job followed by wait_for_job, get_job, or explain_wait. '
         'Demo metrics/execution exist only when explicitly enabled and are marked simulated. '
         'Never infer that an offline worker has stopped running; unknown jobs retain their host slot until confirmed. '
@@ -151,9 +156,9 @@ async def request(
     timeout: float = 15.0,
 ) -> Any:
     req_headers = dict(headers or {})
-    agent_token = _agent_token()
-    if agent_token and 'X-Agent-Token' not in req_headers:
-        req_headers['X-Agent-Token'] = agent_token
+    internal_token = _internal_token()
+    if internal_token and 'X-Internal-Token' not in req_headers:
+        req_headers['X-Internal-Token'] = internal_token
     async with httpx.AsyncClient(base_url=_api_url(), timeout=timeout) as client:
         try:
             response = await client.request(method, '/api' + path, json=body, params=params, headers=req_headers or None)
@@ -169,6 +174,28 @@ async def request(
                 pass
             raise ValueError(f'Central API returned HTTP {response.status_code}: {detail}')
         return response.json()
+
+
+async def request_bytes(path: str, timeout: float = 30.0) -> tuple[bytes, str]:
+    headers: dict[str, str] = {}
+    internal_token = _internal_token()
+    if internal_token:
+        headers['X-Internal-Token'] = internal_token
+    async with httpx.AsyncClient(base_url=_api_url(), timeout=timeout) as client:
+        try:
+            response = await client.get('/api' + path, headers=headers or None)
+        except httpx.RequestError as exc:
+            raise ValueError('Central API is unavailable.') from exc
+        if response.is_error:
+            raise ValueError(f'Central API returned HTTP {response.status_code}: {response.text[:300]}')
+        return response.content, response.headers.get('content-type', 'application/octet-stream').split(';')[0].strip()
+
+
+def safe_uuid(value: str, label: str) -> str:
+    try:
+        return str(UUID(value))
+    except ValueError as exc:
+        raise ValueError(f'{label} must be a UUID') from exc
 
 
 def safe_id(value: str) -> str:
@@ -195,7 +222,7 @@ def _extract_job_text(job: dict[str, Any]) -> str:
     return ''
 
 
-def _compact_node(node: dict[str, Any], active_jobs_by_node: dict[str, dict[str, Any]]) -> dict[str, Any]:
+def _compact_node(node: dict[str, Any], active_jobs_by_node: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
     metrics = node.get('metrics') or {}
     gpus_out = []
     for g in metrics.get('gpus') or []:
@@ -239,7 +266,10 @@ def _compact_node(node: dict[str, Any], active_jobs_by_node: dict[str, dict[str,
             'gpu_placement_supported': comfy.get('gpu_placement_supported'),
             'loaded_models': [m.get('name') for m in (comfy.get('loaded_models') or comfy.get('active_models') or [])],
         }
-    holder = active_jobs_by_node.get(node['id'])
+    holders = active_jobs_by_node.get(node['id']) or []
+    disk_free_b = metrics.get('disk_free_bytes')
+    disk_used_b = metrics.get('disk_used_bytes')
+    disk_total_b = metrics.get('disk_total_bytes')
     return {
         'id': node['id'],
         'name': node['name'],
@@ -254,9 +284,16 @@ def _compact_node(node: dict[str, Any], active_jobs_by_node: dict[str, dict[str,
         'cpu_percent': metrics.get('cpu_percent'),
         'ram_percent': metrics.get('ram_percent'),
         'ram_total_gb': metrics.get('ram_total_gb'),
+        'disk_percent': metrics.get('disk_percent'),
+        'disk_free_gb': round(disk_free_b / 1024**3, 2) if isinstance(disk_free_b, (int, float)) else None,
+        'disk_used_gb': round(disk_used_b / 1024**3, 2) if isinstance(disk_used_b, (int, float)) else None,
+        'disk_total_gb': round(disk_total_b / 1024**3, 2) if isinstance(disk_total_b, (int, float)) else None,
+        'disk_inode_percent': metrics.get('disk_inode_percent'),
+        'disk_volumes': metrics.get('disk_volumes') if isinstance(metrics.get('disk_volumes'), list) else [],
         'gpus': gpus_out,
         'runtimes': runtimes,
-        'active_job': holder,
+        'active_job': holders[0] if holders else None,
+        'active_jobs': holders,
     }
 
 
@@ -383,23 +420,24 @@ async def list_nodes(
     if not compact:
         return {'count': len(nodes), 'nodes': nodes}
     jobs = await request('/jobs', params={'limit': 50})
-    active_by_node: dict[str, dict[str, Any]] = {}
+    active_by_node: dict[str, list[dict[str, Any]]] = {}
     for j in jobs:
         if j.get('status') in ('running', 'cancelling', 'unknown') and j.get('node_id'):
-            active_by_node[j['node_id']] = {
+            active_by_node.setdefault(j['node_id'], []).append({
                 'id': j['id'],
                 'name': j['name'],
                 'source': j['source'],
                 'model': j['model'],
                 'status': j['status'],
-            }
+                'assigned_gpu_index': j.get('assigned_gpu_index'),
+            })
     items = [_compact_node(n, active_by_node) for n in nodes]
     return {'count': len(items), 'nodes': items}
 
 
 @mcp.tool(annotations={'readOnlyHint': True})
 async def list_models(
-    runtime: Literal['all', 'ollama', 'lmstudio', 'comfyui', 'demo'] = 'all',
+    runtime: Literal['all', 'ollama', 'lmstudio', 'comfyui', 'vllm', 'llamacpp', 'demo'] = 'all',
     only_available: bool = True,
     only_llm: bool = False,
     include_hidden: bool = False,
@@ -440,6 +478,7 @@ async def get_energy_analytics(
         'tariff_mode': (data.get('tariff') or {}).get('tariff_mode'),
         'live': data.get('live'),
         'summary': data.get('summary'),
+        'cloud_savings': data.get('cloud_savings'),
         'node_breakdown': data.get('node_breakdown'),
         'gpu_breakdown': data.get('gpu_breakdown'),
         'model_breakdown': data.get('model_breakdown'),
@@ -467,6 +506,7 @@ async def run_inference(
     seed: Annotated[int, Field(ge=0, le=2147483647)] | None = None,
     stop: str | list[str] | None = None,
     num_ctx: Annotated[int, Field(ge=256, le=262144)] | None = None,
+    draft_num_predict: Annotated[int, Field(ge=0, le=32, strict=True)] | None = None,
     reasoning_effort: Literal['off', 'on', 'low', 'medium', 'high'] | None = None,
     think: bool | None = None,
     name: Annotated[str, Field(min_length=1, max_length=120)] = 'Agent inference',
@@ -483,6 +523,7 @@ async def run_inference(
     """Submit a text inference prompt through the central dynamic GPU scheduler, wait for completion, and return the generated text.
 
     If `model` is omitted, automatically picks an available LLM matching an online host's preferred runtime.
+    For compatible Ollama models, `draft_num_predict` sets the draft token count (0 disables drafting).
     Optional LM Studio / LLM sampling parameters (`system_prompt`, `temperature`, `top_p`, `top_k`, `min_p`, `repeat_penalty`, `presence_penalty`, `frequency_penalty`, `seed`, `stop`, `num_ctx`, `reasoning_effort`, `think`) tune generation.
     Optional scheduling hints (`sla_class`, `deadline_seconds`, `preferred_node_id`, `fallback_models`, `allow_defer`) guide dynamic routing.
     If the job does not finish within `timeout_seconds`, it remains queued/running and its job_id + wait explanation are returned.
@@ -510,6 +551,7 @@ async def run_inference(
         ('seed', seed),
         ('stop', stop),
         ('num_ctx', num_ctx),
+        ('draft_num_predict', draft_num_predict),
         ('reasoning_effort', reasoning_effort),
         ('think', think),
     ):
@@ -546,6 +588,7 @@ async def submit_job(
     seed: Annotated[int, Field(ge=0, le=2147483647)] | None = None,
     stop: str | list[str] | None = None,
     num_ctx: Annotated[int, Field(ge=256, le=262144)] | None = None,
+    draft_num_predict: Annotated[int, Field(ge=0, le=32, strict=True)] | None = None,
     reasoning_effort: Literal['off', 'on', 'low', 'medium', 'high'] | None = None,
     think: bool | None = None,
     source: Annotated[str, Field(min_length=1, max_length=80)] = 'mcp',
@@ -557,7 +600,10 @@ async def submit_job(
     fallback_models: list[str] | None = None,
     allow_defer: bool | None = None,
 ) -> dict[str, Any]:
-    """Queue inference on an exact model id from list_models or list_resources. Real LLM models require a prompt. Returns immediately."""
+    """Queue inference on an exact model id from list_models or list_resources. Real LLM models require a prompt. Returns immediately.
+
+    For compatible Ollama models, `draft_num_predict` sets the draft token count (0 disables drafting).
+    """
     require_role('infer')
     payload: dict[str, Any] = dict(
         name=name,
@@ -580,6 +626,7 @@ async def submit_job(
         ('seed', seed),
         ('stop', stop),
         ('num_ctx', num_ctx),
+        ('draft_num_predict', draft_num_predict),
         ('reasoning_effort', reasoning_effort),
         ('think', think),
     ):
@@ -723,6 +770,272 @@ async def retry_job(job_id: str) -> dict[str, Any]:
     return await request('/jobs/' + safe_id(job_id) + '/retry', 'POST')
 
 
+@mcp.tool()
+async def chat(
+    messages: Annotated[list[dict[str, str]], Field(min_length=1, max_length=200)],
+    model: Annotated[str, Field(max_length=100)] = '',
+    max_tokens: Annotated[int, Field(ge=1, le=32768)] = 512,
+    system_prompt: Annotated[str, Field(max_length=16000)] | None = None,
+    temperature: Annotated[float, Field(ge=0.0, le=2.0)] | None = None,
+    top_p: Annotated[float, Field(ge=0.0, le=1.0)] | None = None,
+    seed: Annotated[int, Field(ge=0, le=2147483647)] | None = None,
+    stop: str | list[str] | None = None,
+    num_ctx: Annotated[int, Field(ge=256, le=262144)] | None = None,
+    draft_num_predict: Annotated[int, Field(ge=0, le=32, strict=True)] | None = None,
+    reasoning_effort: Literal['off', 'on', 'low', 'medium', 'high'] | None = None,
+    think: bool | None = None,
+    session_id: Annotated[str, Field(max_length=128)] | None = None,
+    name: Annotated[str, Field(min_length=1, max_length=120)] = 'Agent chat',
+    priority: Annotated[int, Field(ge=0, le=10)] = 0,
+    timeout_seconds: Annotated[int, Field(ge=5, le=600)] = 120,
+    source: Annotated[str, Field(min_length=1, max_length=80)] = 'mcp',
+    sla_class: Literal['realtime', 'interactive', 'standard', 'batch', 'background'] | None = None,
+    deadline_seconds: Annotated[int, Field(ge=5, le=86400)] | None = None,
+    preferred_node_id: Annotated[str, Field(max_length=100)] | None = None,
+    fallback_models: list[str] | None = None,
+    allow_defer: bool | None = None,
+    ctx: Context | None = None,
+) -> dict[str, Any]:
+    """Multi-turn chat through the central GPU scheduler: send the full conversation and wait for the assistant reply.
+
+    `messages` is a list of {"role": "system"|"user"|"assistant", "content": "..."} in order; the last turn is usually "user".
+    Append the returned `text` as an assistant turn to continue the conversation. Reuse the same `session_id`
+    across turns so the scheduler can prefer the host that already holds this conversation's KV cache.
+    If `model` is omitted, an available LLM is picked automatically.
+    For compatible Ollama models, `draft_num_predict` sets the draft token count (0 disables drafting).
+    """
+    require_role('infer')
+    cleaned: list[dict[str, str]] = []
+    for i, msg in enumerate(messages):
+        role = str(msg.get('role') or 'user').strip().lower()
+        if role not in ('system', 'user', 'assistant'):
+            raise ValueError(f"messages[{i}].role must be system, user or assistant (got '{role}')")
+        content = msg.get('content')
+        if not isinstance(content, str):
+            raise ValueError(f'messages[{i}].content must be a string')
+        cleaned.append({'role': role, 'content': content})
+    if not any(m['content'].strip() for m in cleaned if m['role'] != 'system'):
+        raise ValueError('messages must contain at least one non-empty user or assistant turn')
+    chosen_model = model.strip() or await _pick_default_model()
+    payload: dict[str, Any] = {
+        'name': name,
+        'source': resolve_source(source),
+        'model': chosen_model,
+        'messages': cleaned,
+        'max_tokens': max_tokens,
+        'priority': priority,
+    }
+    for key, value in (
+        ('system_prompt', system_prompt),
+        ('temperature', temperature),
+        ('top_p', top_p),
+        ('seed', seed),
+        ('stop', stop),
+        ('num_ctx', num_ctx),
+        ('draft_num_predict', draft_num_predict),
+        ('reasoning_effort', reasoning_effort),
+        ('think', think),
+        ('sla_class', sla_class),
+        ('deadline_seconds', deadline_seconds),
+        ('allow_defer', allow_defer),
+    ):
+        if value is not None:
+            payload[key] = value
+    if session_id and session_id.strip():
+        payload['session_id'] = session_id.strip()
+    if preferred_node_id:
+        payload['preferred_node_id'] = preferred_node_id.strip()
+    if fallback_models:
+        payload['fallback_models'] = fallback_models
+    job = await request('/jobs', 'POST', payload)
+    return await _poll_job_until_done(job['id'], timeout_seconds=timeout_seconds, poll_interval_seconds=0.4, ctx=ctx)
+
+
+IMAGE_MODEL_TYPES = ('checkpoint', 'diffusion', 'diffusion_gguf')
+
+
+async def _pick_image_model() -> str:
+    models = await request('/models')
+    candidates = sorted(
+        m['id'] for m in models
+        if m.get('runtime') == 'comfyui'
+        and m.get('model_type') in IMAGE_MODEL_TYPES
+        and m.get('available')
+        and not m.get('hidden')
+    )
+    return candidates[0] if candidates else 'comfyui:auto'
+
+
+@mcp.tool()
+async def generate_image(
+    prompt: Annotated[str, Field(min_length=1, max_length=16000)],
+    model: Annotated[str, Field(max_length=100)] = '',
+    negative_prompt: Annotated[str, Field(max_length=16000)] | None = None,
+    width: Annotated[int, Field(ge=256, le=2048)] = 1024,
+    height: Annotated[int, Field(ge=256, le=2048)] = 1024,
+    steps: Annotated[int, Field(ge=1, le=100)] = 20,
+    cfg: Annotated[float, Field(ge=1.0, le=20.0)] = 7.0,
+    seed: Annotated[int, Field(ge=0, le=2147483647)] | None = None,
+    sampler_name: Annotated[str, Field(max_length=64)] | None = None,
+    scheduler: Annotated[str, Field(max_length=64)] | None = None,
+    batch_size: Annotated[int, Field(ge=1, le=4)] = 1,
+    lora_name: Annotated[str, Field(max_length=200)] | None = None,
+    lora_strength: Annotated[float, Field(ge=-2.0, le=3.0)] | None = None,
+    name: Annotated[str, Field(min_length=1, max_length=120)] = 'Agent image',
+    priority: Annotated[int, Field(ge=0, le=10)] = 0,
+    timeout_seconds: Annotated[int, Field(ge=10, le=600)] = 300,
+    source: Annotated[str, Field(min_length=1, max_length=80)] = 'mcp',
+    sla_class: Literal['realtime', 'interactive', 'standard', 'batch', 'background'] | None = None,
+    preferred_node_id: Annotated[str, Field(max_length=100)] | None = None,
+    ctx: Context | None = None,
+) -> dict[str, Any]:
+    """Generate images with ComfyUI through the central GPU scheduler and wait for completion.
+
+    If `model` is omitted, the first available ComfyUI checkpoint/diffusion model is used (see list_models(runtime="comfyui")).
+    Returns image metadata including `artifact_id`; call get_artifact(artifact_id) to view the image itself.
+    """
+    require_role('infer')
+    chosen_model = model.strip() or await _pick_image_model()
+    if not chosen_model.startswith('comfyui:'):
+        chosen_model = 'comfyui:' + chosen_model
+    payload: dict[str, Any] = {
+        'name': name,
+        'source': resolve_source(source),
+        'model': chosen_model,
+        'task_type': 'image_generate',
+        'prompt': prompt,
+        'width': width,
+        'height': height,
+        'steps': steps,
+        'cfg': cfg,
+        'batch_size': batch_size,
+        'priority': priority,
+    }
+    for key, value in (
+        ('negative_prompt', negative_prompt),
+        ('seed', seed),
+        ('sampler_name', sampler_name),
+        ('scheduler', scheduler),
+        ('sla_class', sla_class),
+    ):
+        if value is not None:
+            payload[key] = value
+    if lora_name and lora_name.strip():
+        payload['lora_name'] = lora_name.strip()
+        if lora_strength is not None:
+            payload['lora_strength_model'] = lora_strength
+            payload['lora_strength_clip'] = lora_strength
+    if preferred_node_id:
+        payload['preferred_node_id'] = preferred_node_id.strip()
+    job = await request('/jobs', 'POST', payload)
+    outcome = await _poll_job_until_done(job['id'], timeout_seconds=timeout_seconds, poll_interval_seconds=1.0, ctx=ctx)
+    result = outcome.get('result') if isinstance(outcome.get('result'), dict) else {}
+    images = [img for img in (result.get('images') or []) if isinstance(img, dict)]
+    return {
+        'job_id': outcome['job_id'],
+        'status': outcome['status'],
+        'completed': outcome['completed'],
+        'timed_out': outcome['timed_out'],
+        'model': result.get('model') or outcome.get('model'),
+        'node_id': outcome.get('node_id'),
+        'source': outcome.get('source'),
+        'images': images,
+        'seed': result.get('seed'),
+        'error': outcome.get('error'),
+        'explanation': outcome.get('explanation'),
+    }
+
+
+MAX_ARTIFACT_INLINE_BYTES = 8 * 1024 * 1024
+
+
+@mcp.tool(annotations={'readOnlyHint': True}, structured_output=False)
+async def get_artifact(artifact_id: str) -> list[Any]:
+    """Fetch a generated artifact (e.g. a ComfyUI image from generate_image or get_job) and return it as MCP image content plus metadata."""
+    require_role('read')
+    safe = safe_uuid(artifact_id, 'artifact_id')
+    raw, mime_type = await request_bytes('/artifacts/' + safe)
+    meta = {
+        'artifact_id': safe,
+        'mime_type': mime_type,
+        'size_bytes': len(raw),
+        'url': f'/api/artifacts/{safe}',
+    }
+    if not mime_type.startswith('image/'):
+        return [json.dumps({**meta, 'note': 'Not an image; download it from the url instead.'}, ensure_ascii=False)]
+    if len(raw) > MAX_ARTIFACT_INLINE_BYTES:
+        return [json.dumps({**meta, 'note': 'Image too large to inline; download it from the url instead.'}, ensure_ascii=False)]
+    return [json.dumps(meta, ensure_ascii=False), Image(data=raw, format=mime_type.split('/', 1)[1])]
+
+
+@mcp.tool(annotations={'readOnlyHint': True})
+async def get_hardware_events(
+    severity: Literal['all', 'info', 'warning', 'critical'] = 'all',
+    node_id: Annotated[str, Field(max_length=100)] = '',
+    only_unacknowledged: bool = False,
+    limit: Annotated[int, Field(ge=1, le=500)] = 50,
+    include_simulated: bool = False,
+) -> dict[str, Any]:
+    """List recent hardware alerts (GPU over-temperature, VRAM pressure, host offline, etc.), newest first."""
+    require_role('read')
+    params: dict[str, Any] = {'limit': limit, 'include_simulated': str(include_simulated).lower()}
+    if only_unacknowledged:
+        params['only_unacknowledged'] = 'true'
+    if severity != 'all':
+        params['severity'] = severity
+    if node_id.strip():
+        params['node_id'] = node_id.strip()
+    rows = await request('/hardware/events', params=params)
+    if only_unacknowledged:
+        rows = [r for r in rows if not r.get('acknowledged')]
+    unacked = sum(1 for r in rows if not r.get('acknowledged'))
+    return {'count': len(rows), 'unacknowledged': unacked, 'events': rows}
+
+
+@mcp.tool(annotations={'readOnlyHint': True})
+async def get_hardware_analytics(
+    range: Literal['1h', '6h', '24h', '7d', '30d', '90d', 'all'] = '24h',
+    node_id: Annotated[str, Field(max_length=100)] = '',
+    gpu_index: Annotated[int, Field(ge=0, le=32)] | None = None,
+    include_timeseries: bool = False,
+    include_simulated: bool = False,
+) -> dict[str, Any]:
+    """Summarize GPU temperature/utilization/VRAM history: fleet health score, per-GPU and per-host profiles, thermal curve and insights.
+
+    Raw time series are omitted unless `include_timeseries=True` (they can be large).
+    """
+    require_role('read')
+    params: dict[str, Any] = {'range': range, 'include_simulated': str(include_simulated).lower()}
+    if node_id.strip():
+        params['node_id'] = node_id.strip()
+    if gpu_index is not None:
+        params['gpu_index'] = gpu_index
+    data = await request('/hardware/analytics', params=params)
+    if not include_timeseries:
+        data.pop('timeseries', None)
+        data.pop('thermal_curve', None)
+    return data
+
+
+@mcp.tool()
+async def acknowledge_hardware_events(
+    event_ids: list[str] | None = None,
+    all_unacknowledged: bool = False,
+    node_id: Annotated[str, Field(max_length=100)] = '',
+) -> dict[str, Any]:
+    """Acknowledge hardware alerts by id, or all unacknowledged alerts (optionally for one host). Requires 'admin' role."""
+    require_role('admin')
+    if event_ids:
+        acked = []
+        for eid in event_ids:
+            acked.append(await request('/hardware/events/' + safe_uuid(eid, 'event_id') + '/ack', 'PATCH', {'acknowledged': True}))
+        return {'ok': True, 'acknowledged_count': len(acked), 'events': acked}
+    if not all_unacknowledged:
+        raise ValueError('Pass event_ids, or set all_unacknowledged=True to acknowledge every open alert.')
+    params = {'node_id': node_id.strip()} if node_id.strip() else None
+    return await request('/hardware/events/ack-all', 'POST', params=params)
+
+
 # ---------------------------------------------------------------------------
 # Model & Host Control Tools (role: admin)
 # ---------------------------------------------------------------------------
@@ -745,7 +1058,7 @@ async def manage_model(
 ) -> dict[str, Any]:
     """Load or unload a model on a specific host through the central queue. Requires 'admin' role.
 
-    Supports optional `gpu_indices`, `replace=True`, LM Studio `load_config` (`context_length`, `gpu_offload_ratio`, `eval_batch_size`, `flash_attention`, `offload_kv_cache_to_gpu`, `kv_cache_quantization`, `keep_model_in_memory`, `try_mmap`, `seed`), and ComfyUI options (`weight_dtype`, `clip_type`, `clip_device`).
+    Supports optional `gpu_indices`, `replace=True`, LM Studio / direct llama-server `load_config` (`context_length`, `gpu_offload_ratio`, `eval_batch_size`, `parallel_slots`, `mtp_draft_tokens`, `prompt_cache`, `cache_reuse`, `kv_cache_ram_mb`, `flash_attention`, `offload_kv_cache_to_gpu`, `kv_cache_quantization`, `keep_model_in_memory`, `try_mmap`, `seed`), and ComfyUI options (`weight_dtype`, `clip_type`, `clip_device`).
     If the host has operation-password protection enabled, pass `host_password` to unlock via the sanctioned auth API.
     """
     require_role('admin')
@@ -899,13 +1212,13 @@ async def authenticate_http_token(raw_token: str) -> tuple[McpCaller | None, int
             '',
         )
 
-    agent_tok = _agent_token()
-    if agent_tok:
+    internal_tok = _internal_token()
+    if internal_tok:
         try:
             async with httpx.AsyncClient(base_url=_api_url(), timeout=5.0) as client:
                 res = await client.post(
                     '/api/mcp/tokens/verify',
-                    headers={'X-Agent-Token': agent_tok},
+                    headers={'X-Internal-Token': internal_tok},
                     json={'token': raw_token},
                 )
         except httpx.RequestError:
@@ -936,7 +1249,7 @@ async def authenticate_http_token(raw_token: str) -> tuple[McpCaller | None, int
             '',
         )
 
-    # Fallback when AGENT_TOKEN is not provided (e.g., standalone local MCP without central token DB sync)
+    # Fallback when INTERNAL_API_TOKEN is not provided (e.g., standalone local MCP without central token DB sync)
     if raw_token:
         return None, 401, 'Invalid MCP API token.'
     if static_key or _require_auth_env():
@@ -995,7 +1308,15 @@ def main():
         mcp.run(transport='stdio')
     else:
         app = build_http_app(args.transport)
-        uvicorn.run(app, host=args.host, port=args.port, log_level=os.getenv('MCP_LOG_LEVEL', 'info').lower())
+        # Long-lived MCP client streams never close on their own; without a
+        # graceful-shutdown timeout uvicorn waits on them forever.
+        uvicorn.run(
+            app,
+            host=args.host,
+            port=args.port,
+            log_level=os.getenv('MCP_LOG_LEVEL', 'info').lower(),
+            timeout_graceful_shutdown=5,
+        )
 
 
 if __name__ == '__main__':

@@ -1,0 +1,14 @@
+/* Hallmark · macrostructure: Workbench · tone: quiet technical · anchor hue: green
+ * design-system: design.md · pre-emit critique: P4 H5 E4 S5 R5 V4 */
+.gcc-connect-workspace { min-width: 0; }
+.gcc-connect-workspace .gcc-section-tabs { margin-block-end: var(--space-sm); }
+.gcc-connect-workspace .gcc-subtabs-bar { padding-block-end: 0; border-block-end: 0; }
+.gcc-connect-workspace .gcc-subtab { min-height: 44px; white-space: nowrap; }
+.gcc-connect-workspace .gcc-mcp-grid { grid-template-columns: minmax(0, 1fr); }
+.gcc-connect-workspace :is(.gcc-mcp-card,.gcc-mcp-workspace,.gcc-mcp-code) { min-width: 0; }
+@media (max-width: 420px) {
+  .gcc-connect-workspace .gcc-subtab { gap: var(--space-3xs); padding-inline: var(--space-2xs); }
+  .gcc-connect-workspace .gcc-accordion > summary { flex-wrap: wrap; }
+}
+
+.gcc-host-order-notice { position: absolute; width: 1px; height: 1px; overflow: clip; clip-path: inset(50%); white-space: nowrap; }

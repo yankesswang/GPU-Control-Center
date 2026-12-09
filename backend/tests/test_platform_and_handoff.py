@@ -354,3 +354,44 @@ def test_maybe_handoff_vram_dispatches_by_target_runtime(monkeypatch):
         assert res_llm['comfyui_freed'] is True
 
     assert calls == ['ollama', 'comfyui', 'comfyui', 'comfyui', 'comfyui']
+
+
+@pytest.mark.parametrize('raw,expected', [
+    ('some avg10=25.50 avg60=10.00 total=123\nfull avg10=2.00 total=4', 25.5),
+    ('some avg10=nan total=0', None),
+    ('some avg10=101 total=0', None),
+    ('invalid', None),
+])
+def test_memory_psi_parsing(monkeypatch, raw, expected):
+    monkeypatch.setattr(platform_telemetry.sys, 'platform', 'linux')
+    monkeypatch.setattr(platform_telemetry.Path, 'read_text', lambda _self: raw)
+    assert platform_telemetry.collect_memory_psi() == expected
+
+
+def test_memory_psi_unavailable(monkeypatch):
+    monkeypatch.setattr(platform_telemetry.sys, 'platform', 'linux')
+    def denied(_self):
+        raise PermissionError()
+    monkeypatch.setattr(platform_telemetry.Path, 'read_text', denied)
+    assert platform_telemetry.collect_memory_psi() is None
+
+
+def test_host_reports_available_ram_and_swap(monkeypatch):
+    monkeypatch.setattr(psutil, 'virtual_memory', lambda: SimpleNamespace(
+        total=64 * 1024**3, used=30 * 1024**3, available=32 * 1024**3, percent=50))
+    monkeypatch.setattr(psutil, 'swap_memory', lambda: SimpleNamespace(total=16 * 1024**3, used=2 * 1024**3))
+    monkeypatch.setattr(platform_telemetry, 'collect_nvidia_gpus', lambda: [])
+    monkeypatch.setattr(platform_telemetry, 'collect_memory_psi', lambda: 21.0)
+    result = platform_telemetry.collect_host_metrics()
+    assert result['ram_available_gb'] == 32
+    assert result['swap_total_gb'] == 16
+    assert result['swap_used_gb'] == 2
+    assert result['memory_psi_some_avg10'] == 21
+
+
+def test_nvidia_display_activity_and_old_output_compatibility(monkeypatch):
+    raw = ('0, GPU-a, RTX, 100, 23000, 24576, 60, 350, 450, 60, 2000, 10000, P2, Enabled\n'
+           '1, GPU-b, RTX, 0, 0, 24576, 40, 20, 450, 0, 200, 400, P8, Disabled\n'
+           '2, GPU-c, RTX, 0, 0, 24576, 40, 20\n')
+    monkeypatch.setattr(platform_telemetry.subprocess, 'run', lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout=raw))
+    assert [g['display_active'] for g in platform_telemetry.collect_nvidia_gpus()] == [True, False, None]

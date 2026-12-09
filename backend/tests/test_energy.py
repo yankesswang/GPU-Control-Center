@@ -7,10 +7,11 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 
+from app import db as app_db
 from app import main
 from app.db import Base, engine
 from app.energy import rate_at_timestamp, tiered_incremental_cost
-from app.models import PowerSample, TariffSetting
+from app.models import Job, PowerSample, TariffSetting
 
 AUTH = {'X-Agent-Token': 'integration-test-token'}
 
@@ -22,8 +23,8 @@ def client(monkeypatch):
         conn.execute(text(f'CREATE SCHEMA {schema}'))
     test_engine = create_engine(engine.url, connect_args={'options': f'-csearch_path={schema}'})
     Base.metadata.create_all(test_engine)
-    monkeypatch.setattr(main, 'Session', sessionmaker(test_engine, expire_on_commit=False))
-    monkeypatch.setattr(main, 'engine', test_engine)
+    monkeypatch.setattr(app_db, 'Session', sessionmaker(test_engine, expire_on_commit=False))
+    monkeypatch.setattr(app_db, 'engine', test_engine)
     monkeypatch.setenv('ENABLE_REMOTE_WORKERS', 'false')
     monkeypatch.setenv('AGENT_TOKEN', 'integration-test-token')
     monkeypatch.setenv('ENABLE_DEMO', 'true')
@@ -149,7 +150,7 @@ def test_tariff_update_and_bill_ledger_reconciliation_and_csv(client):
 
     # Insert 1 hour of deterministic synthetic telemetry (400W GPU + 100W base = 500W * 1.1 PUE = 550W -> 0.55 kWh -> NT$ 2.20)
     base_ts = datetime(2026, 11, 20, 4, 0, tzinfo=timezone.utc)
-    with main.Session.begin() as db:
+    with app_db.Session.begin() as db:
         for i in range(12):
             db.add(PowerSample(
                 node_id='trx50',
@@ -299,7 +300,7 @@ def test_tiered_progressive_pricing_and_baseline_and_bimonthly(client):
 
     # Insert 50 kWh of summer telemetry (2026-07-15): 50 hours of 1000W = 50 kWh
     base_ts = datetime(2026, 7, 15, 0, 0, tzinfo=timezone.utc)
-    with main.Session.begin() as db:
+    with app_db.Session.begin() as db:
         for i in range(50):
             db.add(PowerSample(
                 node_id='rig-1',
@@ -325,7 +326,7 @@ def test_tou_3tier_multi_window_and_seasonal_schedules(client):
     assert body['tariff_mode'] == 'tou_3tier'
     assert body['currency'] == 'TWD'
 
-    with main.Session.begin() as db:
+    with app_db.Session.begin() as db:
         tariff = db.get(TariffSetting, 'default')
         # Summer Wednesday 18:00 UTC+8 (10:00 UTC) -> peak (7.01)
         rate, tier, is_summer = rate_at_timestamp(datetime(2026, 7, 15, 10, 0, tzinfo=timezone.utc), tariff)
@@ -378,7 +379,7 @@ def test_fixed_charge_tax_custom_currency_presets_and_env_defaults(client, monke
     # Insert 24h of 1000W = 24 kWh -> base energy = 4.80, prorated fixed (24h/720h * 30) = 1.00,
     # subtotal = 5.80, tax 10% = 0.58, total = 6.38
     base_ts = datetime(2026, 11, 20, 0, 0, tzinfo=timezone.utc)
-    with main.Session.begin() as db:
+    with app_db.Session.begin() as db:
         for i in range(24):
             db.add(PowerSample(
                 node_id='uk-rig',
@@ -401,7 +402,7 @@ def test_fixed_charge_tax_custom_currency_presets_and_env_defaults(client, monke
     assert summary['forecast']['projected_30d_cost'] == pytest.approx(191.40, abs=0.1)
 
     # Test .env default seeding when tariff row does not yet exist
-    with main.Session.begin() as db:
+    with app_db.Session.begin() as db:
         db.execute(text("DELETE FROM tariff_settings WHERE id = 'default'"))
     monkeypatch.setenv('TARIFF_PRESET', 'eu_flat')
     monkeypatch.setenv('TARIFF_CURRENCY', 'CHF')
@@ -414,3 +415,81 @@ def test_fixed_charge_tax_custom_currency_presets_and_env_defaults(client, monke
     assert seeded['flat_rate'] == pytest.approx(0.28)
     assert seeded['tax_rate_pct'] == pytest.approx(8.1)
     assert seeded['fixed_monthly_charge'] == pytest.approx(12.5)  # inherited from eu_flat preset
+
+
+def test_cloud_savings_roi_analytics(client):
+    assert client.put('/api/agent/nodes/roi-node', headers=AUTH, json={
+        'name': 'ROI Rig',
+        'mode': 'host',
+        'capabilities': ['ollama:qwen3:14b', 'comfyui:flux'],
+        'metrics': {'simulated': False, 'gpus': []},
+    }).status_code == 200
+    client.put('/api/energy/tariff', json={
+        'currency': 'USD',
+        'tariff_mode': 'flat',
+        'flat_rate': 0.20,
+        'fixed_monthly_charge': 0.0,
+        'tax_rate_pct': 0.0,
+        'pue_factor': 1.0,
+        'base_host_watts': 0.0,
+    })
+
+    # 1 hour @ 500W = 0.5 kWh -> $0.10 electricity
+    ts = datetime.now(timezone.utc) - timedelta(minutes=10)
+    with app_db.Session.begin() as db:
+        db.add(PowerSample(
+            node_id='roi-node',
+            node_name='ROI Rig',
+            recorded_at=ts,
+            interval_s=3600.0,
+            gpu_power_w=500.0,
+            gpu_count=1,
+            per_gpu=[{'index': 0, 'name': 'RTX 4090', 'power_w': 500.0}],
+            simulated=False,
+        ))
+        # Completed LLM job: 200k input ($0.50) + 100k output ($1.00) = $1.50
+        db.add(Job(
+            name='LLM run',
+            source='api',
+            model='ollama:qwen3:14b',
+            status='completed',
+            node_id='roi-node',
+            parameters={'task_type': 'text_generate', 'prompt': 'hi'},
+            result={'text': 'ok', 'prompt_tokens': 200_000, 'completion_tokens': 100_000, 'simulated': False},
+            finished_at=ts,
+        ))
+        # Completed ComfyUI job: 5 images * $0.04 = $0.20
+        db.add(Job(
+            name='Image run',
+            source='api',
+            model='comfyui:flux',
+            status='completed',
+            node_id='roi-node',
+            parameters={'task_type': 'image_generate'},
+            result={'images': [{'filename': f'{i}.png'} for i in range(5)], 'simulated': False},
+            finished_at=ts,
+        ))
+        # Maintenance model_action job must be excluded
+        db.add(Job(
+            name='Load model',
+            source='ui',
+            model='ollama:qwen3:14b',
+            status='completed',
+            node_id='roi-node',
+            parameters={'model_action': 'load'},
+            result={'loaded': True},
+            finished_at=ts,
+        ))
+
+    analytics = client.get('/api/energy/analytics?range=24h').json()
+    cs = analytics['cloud_savings']
+    assert cs['currency'] == 'USD'
+    assert cs['total_workloads'] == 2
+    assert cs['llm_jobs'] == 1
+    assert cs['image_jobs'] == 1
+    assert cs['images_generated'] == 5
+    assert cs['cloud_equivalent_usd'] == pytest.approx(1.70, abs=0.001)
+    assert cs['electricity_cost'] == pytest.approx(0.10, abs=0.005)
+    assert cs['net_savings'] == pytest.approx(1.60, abs=0.01)
+    assert cs['roi_multiple'] == pytest.approx(17.0, abs=0.2)
+    assert cs['estimated'] is True

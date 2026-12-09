@@ -300,6 +300,12 @@ def _is_lmstudio_worker(proc: dict[str, Any]) -> bool:
     return 'llmworker' in cmd or (('.lmstudio' in name or 'lm-studio' in name) and 'crashpad' not in cmd)
 
 
+def _is_llama_server(proc: dict[str, Any]) -> bool:
+    name = proc.get('process_name', '').lower()
+    cmd = proc.get('cmdline', '').lower()
+    return ('llama-server' in name or 'llama-server' in cmd) and not _is_ollama_runner(proc)
+
+
 def _is_ollama_runner(proc: dict[str, Any]) -> bool:
     name = proc.get('process_name', '').lower()
     cmd = proc.get('cmdline', '').lower()
@@ -317,8 +323,16 @@ def _proc_tokens_and_hints(proc: dict[str, Any]) -> tuple[str | None, str | None
 
 def _is_comfyui_process(proc: dict[str, Any]) -> bool:
     lower_cwd = (proc.get('cwd') or '').strip().lower()
-    lower_cmd = (proc.get('cmdline') or '').strip().lower()
-    if 'comfyui' in lower_cwd or 'comfyui' in lower_cmd:
+    cmdline = (proc.get('cmdline') or '').strip()
+    if 'comfyui' in lower_cwd:
+        return True
+    try:
+        tokens = shlex.split(cmdline) if cmdline else []
+    except ValueError:
+        tokens = cmdline.split() if cmdline else []
+    # Check script/args rather than tokens[0] so another project reusing ComfyUI's .venv/python is not mislabeled.
+    lower_args = ' '.join(tokens[1:]).lower() if len(tokens) > 1 else cmdline.lower()
+    if 'comfyui' in lower_args:
         return True
     script, _, port_hint = _proc_tokens_and_hints(proc)
     return script == 'main.py' and port_hint == '8188'
@@ -486,6 +500,17 @@ def _merge_telemetry_with_observed(
     return sort_comfyui_models(enriched + extras)
 
 
+def _device_holds_torch_vram(device: dict[str, Any]) -> bool:
+    total = device.get('torch_vram_total')
+    if not isinstance(total, (int, float)) or total <= 0:
+        return False
+    free = device.get('torch_vram_free')
+    if isinstance(free, (int, float)) and free >= 0:
+        # PyTorch cudaMallocAsync retains ~128 MiB empty pool after /free; require >= 64 MiB actually allocated.
+        return (total - free) >= 64 * 1024 * 1024
+    return True
+
+
 def merge_comfyui_active_models(
     snapshot: dict[str, Any],
     processes: dict[int, dict[str, Any]] | None,
@@ -519,11 +544,15 @@ def merge_comfyui_active_models(
     if source == 'queue' and existing:
         snapshot['active_models'] = sort_comfyui_models(existing + proc_models)
         snapshot['active_models_source'] = 'queue'
+    elif telemetry_online:
+        # Authoritative live telemetry reports zero loaded models; never resurrect stale /history entries.
+        snapshot['active_models'] = []
+        snapshot['active_models_source'] = 'none'
     elif proc_models:
         snapshot['active_models'] = proc_models
         snapshot['active_models_source'] = 'process'
     elif source == 'history' and existing:
-        has_torch_vram = any((d.get('torch_vram_total') or 0) > 0 for d in (snapshot.get('devices') or []))
+        has_torch_vram = any(_device_holds_torch_vram(d) for d in (snapshot.get('devices') or []))
         if has_torch_vram or max_proc_mb >= 1024.0:
             snapshot['active_models'] = sort_comfyui_models(existing)
             snapshot['active_models_source'] = 'history'
@@ -544,17 +573,47 @@ def _path_matches(candidate: str, model_path: str) -> bool:
     return norm_cand == '/' + norm_model or norm_cand.endswith('/' + norm_model) or norm_cand == model_path
 
 
+def _model_name_matches_paths(model_name: str, paths: set[str]) -> bool:
+    if not model_name or not paths:
+        return False
+    tail = model_name.rsplit('/', 1)[-1].lower()
+    tokens = [t for t in re.split(r'[^a-z0-9.]+', tail) if t]
+    if not tokens:
+        return False
+    for path in paths:
+        norm = path.replace('\\', '/').lower()
+        if tail in norm:
+            return True
+        if all(tok in norm for tok in tokens):
+            return True
+    return False
+
+
 def attach_lmstudio_observations(
     loaded_models: list[dict[str, Any]],
     processes: dict[int, dict[str, Any]] | None,
     model_paths: dict[str, str] | None = None,
     matched_pids: set[int] | None = None,
+    *,
+    include_llama_server: bool = False,
 ) -> list[dict[str, Any]]:
-    """Attach observed NVIDIA GPU usage to LM Studio loaded model entries."""
+    """Attach observed NVIDIA GPU usage to LM Studio (or llama.cpp server) loaded model entries.
+
+    With include_llama_server, plain llama-server processes also count as workers (llama.cpp
+    runtimes are often served by LM Studio's bundled engine), and PIDs already attributed to
+    another runtime are skipped.
+    """
     paths_by_id = model_paths or {}
     if processes is None:
         return [{**m, 'observed_gpus': [], 'observed_status': 'unavailable'} for m in loaded_models]
-    workers = [p for p in processes.values() if _is_lmstudio_worker(p)]
+    if include_llama_server:
+        claimed = matched_pids or set()
+        workers = [
+            p for p in processes.values()
+            if (_is_lmstudio_worker(p) or _is_llama_server(p)) and p.get('pid') not in claimed
+        ]
+    else:
+        workers = [p for p in processes.values() if _is_lmstudio_worker(p)]
     path_counts: dict[str, int] = {}
     for m in loaded_models:
         mp = paths_by_id.get(m.get('instance_id') or '') or m.get('model_path')
@@ -577,6 +636,10 @@ def attach_lmstudio_observations(
                 paths = proc.get('paths') or set()
                 if any(_path_matches(p, mp) for p in paths) or mp in (proc.get('cmdline') or ''):
                     matched.append(proc)
+        if not matched and item.get('name'):
+            name_hits = [proc for proc in workers if _model_name_matches_paths(item['name'], proc.get('paths') or set())]
+            if len(name_hits) == 1:
+                matched = name_hits
         if not matched and len(loaded_models) == 1 and len(workers) == 1:
             # Safe fallback only when a single model and single LM Studio worker exist.
             matched = [workers[0]]
@@ -725,8 +788,6 @@ def summarize_process_entry(proc: dict[str, Any]) -> tuple[str, str]:
     except ValueError:
         tokens = cmdline.split() if cmdline else []
     script, model_hint, port_hint = _parse_safe_hints(tokens)
-    lower_cwd = cwd.lower()
-    lower_cmd = cmdline.lower()
 
     if _is_comfyui_process(proc):
         label = f'ComfyUI (:{port_hint})' if port_hint else 'ComfyUI'
@@ -791,15 +852,20 @@ def attach_gpu_other_processes(
             if category == 'comfyui':
                 proc_models = extract_comfyui_models_from_paths(proc.get('paths') or set())
                 _, _, proc_port = _proc_tokens_and_hints(proc)
-                matches_configured = bool(
-                    comfy_snap_models
-                    and (
-                        (comfy_port and proc_port == comfy_port)
-                        or (not comfy_port and len(comfy_pids) == 1)
-                        or (len(comfy_pids) == 1 and not proc_port)
-                    )
+                is_configured_proc = bool(
+                    (comfy_port and proc_port == comfy_port)
+                    or (not comfy_port and len(comfy_pids) == 1)
+                    or (len(comfy_pids) == 1 and not proc_port)
                 )
-                if matches_configured:
+                comfy_telemetry_empty = bool(
+                    is_configured_proc
+                    and (comfyui or {}).get('loaded_models_telemetry') == 'online'
+                    and not comfy_snap_models
+                    and not (comfyui or {}).get('running')
+                )
+                if comfy_telemetry_empty:
+                    proc_models = []
+                elif comfy_snap_models and is_configured_proc:
                     proc_models = sort_comfyui_models(comfy_snap_models + proc_models)
                 has_gpu_tagged_models = any(isinstance(m.get('gpu_index'), int) for m in proc_models)
             gpu_rows = [r for r in (proc.get('gpus') or []) if isinstance(r.get('index'), int)]

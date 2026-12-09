@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 
+from app import db as app_db
 from app import main
 from app.db import Base, engine
 from app.models import HardwareSample
@@ -21,8 +22,8 @@ def client(monkeypatch):
         conn.execute(text(f'CREATE SCHEMA {schema}'))
     test_engine = create_engine(engine.url, connect_args={'options': f'-csearch_path={schema}'})
     Base.metadata.create_all(test_engine)
-    monkeypatch.setattr(main, 'Session', sessionmaker(test_engine, expire_on_commit=False))
-    monkeypatch.setattr(main, 'engine', test_engine)
+    monkeypatch.setattr(app_db, 'Session', sessionmaker(test_engine, expire_on_commit=False))
+    monkeypatch.setattr(app_db, 'engine', test_engine)
     monkeypatch.setenv('ENABLE_REMOTE_WORKERS', 'false')
     monkeypatch.setenv('AGENT_TOKEN', 'integration-test-token')
     monkeypatch.setenv('ENABLE_DEMO', 'true')
@@ -142,7 +143,7 @@ def test_hardware_events_crud_maintenance_audit_and_csv_export(client):
 
     # Insert multi-bucket history for thermal curve & CSV check
     base = datetime(2026, 11, 27, 2, 0, tzinfo=timezone.utc)
-    with main.Session.begin() as db:
+    with app_db.Session.begin() as db:
         for i in range(5):
             db.add(HardwareSample(
                 node_id='rig-1', node_name='Rig 1',

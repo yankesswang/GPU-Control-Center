@@ -28,20 +28,7 @@ USAGE
   esac
 done
 
-if [[ ! -f .env ]]; then
-  umask 077
-  cp .env.example .env
-  python3 - <<'PY'
-from pathlib import Path
-import secrets
-p = Path('.env')
-p.write_text(
-    p.read_text()
-    .replace('replace-with-random-password', secrets.token_hex(24))
-    .replace('replace-with-random-agent-token', secrets.token_hex(32))
-)
-PY
-fi
+python3 scripts/ensure_env.py
 
 if [[ "$USE_PREBUILT" == "true" ]]; then
   ENABLE_DEMO=true docker compose -f compose.ghcr.yaml --profile demo up -d --wait --wait-timeout 180

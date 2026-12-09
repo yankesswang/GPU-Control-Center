@@ -1,4 +1,6 @@
 import json
+from contextlib import contextmanager
+from types import SimpleNamespace
 import httpx
 import pytest
 from app.placement import (
@@ -14,6 +16,8 @@ from app.placement import (
 )
 from app.runtimes import control_ollama, generate_ollama, resident_ollama, ExecutionUncertain
 from app.services import (
+    _lmstudio_sdk_load_mtp,
+    _lmstudio_sdk_read_mtp,
     lmstudio_inventory,
     control_lmstudio,
     generate_lmstudio,
@@ -32,6 +36,73 @@ def client_for(handler):
 def inventory(loaded=False):
     return {'models':[{'key':'test','type':'llm','display_name':'Test',
                        'loaded_instances':[{'id':'real-instance-id'}] if loaded else []}]}
+
+
+@pytest.mark.parametrize('draft_tokens', [0, 2])
+def test_lmstudio_sdk_loads_and_reads_mtp_config(draft_tokens):
+    class Namespace:
+        @contextmanager
+        def _create_channel(self, endpoint):
+            self.fields = endpoint.creation_params['loadConfigStack']['layers'][0]['config']['fields']
+            yield SimpleNamespace(wait_for_result=lambda: SimpleNamespace(identifier='test'))
+
+        def remote_call(self, endpoint, params):
+            assert endpoint == 'getLoadConfig'
+            assert params.to_dict()['specifier']['query']['identifier'] == 'test'
+            return {'fields': self.fields}
+
+    namespace = Namespace()
+    assert _lmstudio_sdk_load_mtp(namespace, 'test', {'contextLength': 4096}, draft_tokens) == 'test'
+    fields = {field['key']: field['value'] for field in namespace.fields}
+    assert fields['llm.load.contextLength'] == 4096
+    assert fields['llm.load.llama.speculativeDecoding.draftMtp'] is bool(draft_tokens)
+    assert fields['llm.load.speculativeDecoding.draftMtp'] is bool(draft_tokens)
+    if draft_tokens:
+        assert fields['llm.load.llama.speculativeDecoding.draftMtpMaxTokens'] == draft_tokens
+        assert fields['llm.load.speculativeDecoding.draftMaxTokens'] == draft_tokens
+    assert _lmstudio_sdk_read_mtp(namespace, 'test') == draft_tokens
+
+
+def test_lmstudio_mtp_missing_bundled_head_returns_download_prerequisite(monkeypatch):
+    from lmstudio.json_api import LMStudioServerError
+
+    from app import services
+    from app.runtimes import MtpPrerequisiteError
+
+    @contextmanager
+    def sdk_factory(_):
+        yield SimpleNamespace(llm=object())
+
+    def load(*_):
+        raise LMStudioServerError('MTP speculative decoding requires a GGUF model with a bundled supported MTP head.')
+
+    monkeypatch.setattr(services, '_lmstudio_sdk_load_mtp', load)
+    with client_for(lambda _: httpx.Response(200, json=inventory())) as client:
+        with pytest.raises(MtpPrerequisiteError) as exc:
+            control_lmstudio(
+                client,
+                {'model': 'lmstudio:test', 'parameters': {
+                    'model_action': 'load', 'load_config': {'mtp_draft_tokens': 2},
+                }},
+                lambda **_: {'status': 'running'},
+                sdk_client_factory=sdk_factory,
+            )
+    assert exc.value.prerequisite == 'model'
+
+
+def test_lmstudio_mtp_requires_sdk_before_unloading():
+    def handler(request):
+        assert request.method == 'GET'
+        return httpx.Response(200, json=inventory(loaded=True))
+
+    with client_for(handler) as client, pytest.raises(RuntimeError, match='LM Studio SDK'):
+        control_lmstudio(
+            client,
+            {'model': 'lmstudio:test', 'parameters': {
+                'model_action': 'load', 'replace': True, 'load_config': {'mtp_draft_tokens': 2},
+            }},
+            lambda **_: {'status': 'running'},
+        )
 
 
 @pytest.mark.parametrize('action', ['load', 'unload'])
@@ -71,6 +142,7 @@ def test_lmstudio_stream_requires_done_and_keeps_model_resident():
         return httpx.Response(200, text='data: {"choices":[{"delta":{"content":"Hello"}}]}\n\ndata: {"choices":[],"usage":{"completion_tokens":1}}\n\ndata: [DONE]\n\n')
     with client_for(handler) as client:
         generate_lmstudio(client, {'model':'lmstudio:test','parameters':{'prompt':'Hi'}}, lambda **p: reports.append(p) or {'status':'running'})
+    assert reports[-1]['result']['simulated'] is False
     assert reports[-1]['result']['text'] == 'Hello'
     assert reports[-1]['result']['tokens_generated'] == 1
     assert calls == ['/v1/chat/completions']
@@ -317,9 +389,13 @@ def test_comfyui_catalog_and_control_load_unload():
             return httpx.Response(200, json=['flux.safetensors'])
         if request.url.path == '/object_info/SelectModelDevice':
             return httpx.Response(200, json={'SelectModelDevice': {}})
+        if request.url.path == '/object_info/GCCLoadToGPU':
+            return httpx.Response(404)
         if request.url.path == '/free':
             assert json.loads(request.content) == {'unload_models': True, 'free_memory': True}
             return httpx.Response(200)
+        if request.url.path == '/gcc/loaded_models':
+            return httpx.Response(200, json={'models': []})
         if request.url.path == '/prompt':
             body = json.loads(request.content)['prompt']
             assert body['1']['class_type'] == 'UNETLoader'
@@ -394,6 +470,8 @@ def test_comfyui_control_loads_text_encoder_via_clip_loader_without_select_devic
             return httpx.Response(200, json=[model_file])
         if request.url.path.startswith('/models/'):
             return httpx.Response(200, json=[])
+        if request.url.path == '/object_info/GCCLoadToGPU':
+            return httpx.Response(404)
         if request.url.path == '/prompt':
             body = json.loads(request.content)['prompt']
             submitted_prompts.append(body)
@@ -450,6 +528,8 @@ def test_comfyui_single_gpu_select_model_device_fallback_and_rejection():
             return httpx.Response(200, json=['z_image.safetensors'])
         if request.url.path == '/object_info/SelectModelDevice':
             return httpx.Response(200, json=single_gpu_object_info)
+        if request.url.path == '/object_info/GCCLoadToGPU':
+            return httpx.Response(404)
         if request.url.path == '/prompt':
             body = json.loads(request.content)['prompt']
             submitted.append(body)
@@ -488,6 +568,8 @@ def test_comfyui_single_gpu_select_model_device_fallback_and_rejection():
         if request.url.path == '/models/diffusion_models':
             return httpx.Response(200, json=['z_image.safetensors'])
         if request.url.path == '/object_info/SelectModelDevice':
+            return httpx.Response(404)
+        if request.url.path == '/object_info/GCCLoadToGPU':
             return httpx.Response(404)
         raise AssertionError(f'Unexpected path: {request.url.path}')
 
@@ -764,6 +846,107 @@ def test_comfyui_internal_vram_telemetry_merges_and_routes_per_gpu():
     assert 'minimax_h3.safetensors' not in gpu1_names
 
 
+def test_comfyui_unloaded_telemetry_clears_stale_history_models():
+    procs = {
+        358594: {
+            'pid': 358594,
+            'process_name': '.venv/bin/python',
+            'cmdline': '.venv/bin/python main.py --listen 127.0.0.1 --port 8188',
+            'cwd': '/home/u/ComfyUI',
+            'paths': set(),
+            'gpus': [
+                {'index': 0, 'memory_used_mb': 630.0},
+                {'index': 1, 'memory_used_mb': 386.0},
+            ],
+        }
+    }
+    snap = {
+        'status': 'online',
+        'running': [],
+        'devices': [
+            {'index': 0, 'torch_vram_total': 134217728, 'torch_vram_free': 124649408},
+            {'index': 1, 'torch_vram_total': 0, 'torch_vram_free': 0},
+        ],
+        'loaded_models_telemetry': 'online',
+        'loaded_models': [],
+        'active_models': [
+            {'name': 'minimax_h3_image_pruned_int8_convrot.safetensors', 'role': 'diffusion', 'folder': 'diffusion_models'},
+            {'name': 'minimax_h3_image_vae_fp16.safetensors', 'role': 'vae', 'folder': 'vae'},
+        ],
+        'active_models_source': 'history',
+    }
+    merge_comfyui_active_models(snap, procs, comfyui_url='http://127.0.0.1:8188')
+    assert snap['active_models'] == []
+    assert snap['active_models_source'] == 'none'
+
+    gpus = [{'index': 0, 'name': 'RTX 4090'}, {'index': 1, 'name': 'RTX 4090'}]
+    attach_gpu_other_processes(gpus, procs, comfyui=snap, comfyui_url='http://127.0.0.1:8188')
+    assert 'models' not in gpus[0]['other_processes'][0]
+    assert 'models' not in gpus[1]['other_processes'][0]
+
+    # Without telemetry, an empty 128 MiB cudaMallocAsync pool (only ~9 MiB allocated) must also not resurrect history.
+    snap_no_telemetry = {
+        **snap,
+        'loaded_models_telemetry': 'unavailable',
+        'active_models': [
+            {'name': 'minimax_h3_image_pruned_int8_convrot.safetensors', 'role': 'diffusion', 'folder': 'diffusion_models'},
+        ],
+        'active_models_source': 'history',
+    }
+    merge_comfyui_active_models(snap_no_telemetry, procs, comfyui_url='http://127.0.0.1:8188')
+    assert snap_no_telemetry['active_models'] == []
+    assert snap_no_telemetry['active_models_source'] == 'none'
+
+
+def test_comfyui_control_load_uses_gcc_load_to_gpu_when_available():
+    submitted = []
+
+    def handler(request):
+        path = request.url.path
+        if path == '/models/diffusion_models':
+            return httpx.Response(200, json=['minimax_h3.safetensors'])
+        if path == '/object_info/GCCLoadToGPU':
+            return httpx.Response(200, json={'GCCLoadToGPU': {'input': {'required': {'source': ['*', {}]}}}})
+        if path == '/object_info/SelectModelDevice':
+            return httpx.Response(200, json={
+                'SelectModelDevice': {'input': {'required': {'device': ['COMBO', {'options': ['default', 'gpu:0', 'gpu:1']}]}}}
+            })
+        if path == '/prompt':
+            body = json.loads(request.content)
+            submitted.append(body['prompt'])
+            return httpx.Response(200, json={'prompt_id': 'p-vram'})
+        if path == '/history/p-vram':
+            return httpx.Response(200, json={'p-vram': {'status': {'status_str': 'success', 'completed': True}}})
+        return httpx.Response(404)
+
+    reports = []
+    with client_for(handler) as client:
+        control_comfyui(
+            client,
+            {'model': 'comfyui:minimax_h3.safetensors', 'parameters': {'model_action': 'load', 'gpu_indices': [1]}},
+            lambda **p: reports.append(p) or {'status': 'running'},
+        )
+    assert reports[-1]['status'] == 'completed'
+    assert reports[-1]['result']['cache_mode'] == 'comfyui_vram'
+    assert submitted[0]['2'] == {'class_type': 'SelectModelDevice', 'inputs': {'model': ['1', 0], 'device': 'gpu:1'}}
+    assert submitted[0]['3'] == {'class_type': 'GCCLoadToGPU', 'inputs': {'source': ['2', 0]}}
+
+
+def test_external_script_using_comfyui_venv_is_not_mislabeled_as_comfyui():
+    from app.placement import summarize_process_entry
+
+    proc = {
+        'pid': 839070,
+        'process_name': '/home/trx50/ComfyUI/.venv/bin/python',
+        'cmdline': '/home/trx50/ComfyUI/.venv/bin/python /home/trx50/Project/digital_KOL/scripts/sam_server.py',
+        'cwd': '/home/trx50/Project/digital_KOL',
+    }
+    label, category = summarize_process_entry(proc)
+    assert category == 'external'
+    assert 'digital_KOL' in label
+    assert 'sam_server.py' in label
+
+
 def test_lmstudio_generate_forwards_all_sampling_parameters_and_system_prompt():
     captured = []
 
@@ -970,6 +1153,8 @@ def test_comfyui_control_applies_weight_dtype_and_clip_device():
             return httpx.Response(200, json=['qwen3vl.safetensors'])
         if request.url.path.startswith('/models/'):
             return httpx.Response(200, json=[])
+        if request.url.path == '/object_info/GCCLoadToGPU':
+            return httpx.Response(404)
         if request.url.path == '/prompt':
             body = json.loads(request.content)['prompt']
             submitted.append(body)
@@ -1045,3 +1230,107 @@ def test_comfyui_generate_supports_split_diffusion_clip_vae_workflow():
     )
     assert gguf_wf['1']['class_type'] == 'UnetLoaderGGUF'
     assert gguf_wf['1']['inputs'] == {'unet_name': 'qwen-image.gguf'}
+
+
+def test_reasoning_controls_map_think_and_effort_for_openai_and_ollama():
+    from app.runtimes import apply_openai_reasoning_controls, resolve_thinking
+
+    payload = {}
+    apply_openai_reasoning_controls(payload, {'think': False})
+    assert payload == {'chat_template_kwargs': {'enable_thinking': False, 'thinking': False}}
+
+    payload = {}
+    apply_openai_reasoning_controls(payload, {'reasoning_effort': 'off'})
+    assert payload['chat_template_kwargs']['enable_thinking'] is False
+    assert 'reasoning_effort' not in payload
+
+    payload = {}
+    apply_openai_reasoning_controls(payload, {'reasoning_effort': 'medium'})
+    assert payload['reasoning_effort'] == 'medium'
+    assert payload['chat_template_kwargs']['enable_thinking'] is True
+
+    # think=False wins over an effort level; nothing set leaves the payload untouched.
+    assert resolve_thinking({'think': False, 'reasoning_effort': 'high'}) == (False, None)
+    payload = {}
+    apply_openai_reasoning_controls(payload, {})
+    assert payload == {}
+
+
+def test_lmstudio_generate_sends_enable_thinking_false_when_think_disabled():
+    captured = []
+
+    def handler(request):
+        captured.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            text='data: {"choices":[{"delta":{"content":"2"}}]}\n\ndata: [DONE]\n\n',
+            headers={'content-type': 'text/event-stream'},
+        )
+
+    reports = []
+    with client_for(handler) as client:
+        generate_lmstudio(
+            client,
+            {'model': 'lmstudio:qwen3.5-4b', 'parameters': {'prompt': '1+1?', 'max_tokens': 32, 'think': False}},
+            lambda **p: reports.append(p) or {'status': 'running'},
+        )
+    assert captured[0]['chat_template_kwargs'] == {'enable_thinking': False, 'thinking': False}
+    # The LM Studio app ignores chat_template_kwargs; only reasoning_effort="none" stops thinking there.
+    assert captured[0]['reasoning_effort'] == 'none'
+    assert reports[-1]['result']['text'] == '2'
+
+
+def test_ollama_generate_maps_reasoning_effort_to_think():
+    captured = []
+
+    def handler(request):
+        if request.method == 'GET':
+            return httpx.Response(200, json={'models': []})
+        captured.append(json.loads(request.content))
+        return httpx.Response(200, text='{"done":true,"message":{"content":"ok"},"eval_count":1,"eval_duration":1000000}\n')
+
+    for params, expected in (({'reasoning_effort': 'off'}, False), ({'reasoning_effort': 'high'}, 'high')):
+        with client_for(handler) as client:
+            generate_ollama(
+                client,
+                {'model': 'ollama:gpt-oss', 'parameters': {'prompt': 'hi', **params}},
+                lambda **p: {'status': 'running'},
+            )
+        assert captured[-1]['think'] == expected
+
+
+def test_streaming_http_error_is_reported_with_detail_and_never_crashes_formatter():
+    from app.agent import _format_agent_error
+
+    def handler(request):
+        return httpx.Response(500, json={'error': {'message': 'image input is not supported - hint: mmproj missing'}})
+
+    with client_for(handler) as client:
+        with pytest.raises(httpx.HTTPStatusError) as caught:
+            generate_lmstudio(
+                client,
+                {'model': 'lmstudio:qwen3.8-27b', 'parameters': {'prompt': 'hi', 'max_tokens': 8}},
+                lambda **p: {'status': 'running'},
+            )
+    msg = _format_agent_error(caught.value)
+    assert 'HTTP 500' in msg and 'mmproj missing' in msg
+
+    # A closed, never-read streaming response must still format (status only) instead of raising.
+    req = httpx.Request('POST', 'http://x/v1/chat/completions')
+    unread = httpx.Response(500, request=req, stream=httpx.ByteStream(b'{"error":"boom"}'))
+    exc = httpx.HTTPStatusError('500', request=req, response=unread)
+    assert _format_agent_error(exc) == '推論服務回應錯誤（HTTP 500）。'
+
+
+def test_lmstudio_json_object_mode_is_sent_as_json_schema():
+    from app.services import lmstudio_response_format
+
+    assert lmstudio_response_format({'type': 'json_object'}) == {
+        'type': 'json_schema',
+        'json_schema': {'name': 'json_object', 'strict': False, 'schema': {'type': 'object'}},
+    }
+    schema = {'type': 'object', 'properties': {'score': {'type': 'number'}}}
+    assert lmstudio_response_format({'type': 'json_object', 'schema': schema})['json_schema']['schema'] == schema
+    passthrough = {'type': 'json_schema', 'json_schema': {'name': 'x', 'schema': schema}}
+    assert lmstudio_response_format(passthrough) is passthrough
+    assert lmstudio_response_format({'type': 'text'}) == {'type': 'text'}

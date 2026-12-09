@@ -12,7 +12,8 @@ from typing import Any, Callable
 
 import httpx
 
-from .runtimes import ExecutionUncertain
+from .context_guard import clamp_max_tokens, estimate_prompt_tokens
+from .runtimes import ExecutionUncertain, apply_openai_reasoning_controls
 
 
 def _positive_int(val: Any) -> int | None:
@@ -36,6 +37,8 @@ def _build_catalog_spec(
     runtime: str,
     model_id: str,
     max_context_length: int | None,
+    *,
+    loaded: bool = True,
 ) -> dict[str, Any]:
     model_type = _classify_model_type(model_id)
     label = 'vLLM' if runtime == 'vllm' else ('llama.cpp' if runtime == 'llamacpp' else runtime)
@@ -49,22 +52,35 @@ def _build_catalog_spec(
         'capability': full_id,
         'model_type': model_type,
         'description': f'{label} · {model_id} · {model_type}',
-        'loaded': True,
+        'loaded': loaded,
         'max_context_length': max_context_length,
     }
 
 
-def _build_runtime_info(runtime: str, specs: list[dict[str, Any]]) -> dict[str, Any]:
-    return {
+def _build_runtime_info(
+    runtime: str,
+    specs: list[dict[str, Any]],
+    *,
+    parallel_slots: int | None = None,
+) -> dict[str, Any]:
+    loaded_models = []
+    for s in specs:
+        if not s.get('loaded', True):
+            continue  # A llama.cpp router lists models it can load on demand.
+        entry: dict[str, Any] = {'name': s['name'], 'model_id': s['id'], 'runtime': runtime}
+        if parallel_slots is not None and parallel_slots > 1 and s.get('model_type', 'llm') == 'llm':
+            entry['parallel_slots'] = parallel_slots
+        loaded_models.append(entry)
+    info: dict[str, Any] = {
         'status': 'online',
         'models': len(specs),
         'gpu_placement_supported': False,
         'loaded_models_status': 'online',
-        'loaded_models': [
-            {'name': s['name'], 'model_id': s['id'], 'runtime': runtime}
-            for s in specs
-        ],
+        'loaded_models': loaded_models,
     }
+    if parallel_slots is not None and parallel_slots > 0:
+        info['parallel_slots'] = parallel_slots
+    return info
 
 
 def vllm_inventory(
@@ -124,7 +140,16 @@ def vllm_inventory(
         )
         specs.append(_build_catalog_spec('vllm', model_id, max_ctx))
 
-    return specs, _build_runtime_info('vllm', specs)
+    raw_vllm_slots = os.getenv('VLLM_MAX_CONCURRENT_JOBS', '').strip()
+    vllm_slots: int | None = None
+    if raw_vllm_slots:
+        try:
+            parsed_slots = int(raw_vllm_slots)
+            if parsed_slots > 0:
+                vllm_slots = max(1, min(32, parsed_slots))
+        except ValueError:
+            vllm_slots = None
+    return specs, _build_runtime_info('vllm', specs, parallel_slots=vllm_slots)
 
 
 def _fetch_llamacpp_props(client: httpx.Client) -> dict[str, Any] | None:
@@ -181,7 +206,10 @@ def llamacpp_inventory(
 
     props = _fetch_llamacpp_props(client)
     props_n_ctx = _props_context_length(props)
+    props_total_slots = _positive_int(props.get('total_slots')) if isinstance(props, dict) else None
     props_valid = _props_has_llamacpp_signature(props)
+    # Router mode (`--models-dir`/`--models-preset`) serves many models and loads them on demand.
+    router = isinstance(props, dict) and props.get('role') == 'router'
 
     if raw_models is None:
         if props_valid and isinstance(props, dict):
@@ -195,7 +223,7 @@ def llamacpp_inventory(
             specs: list[dict[str, Any]] = []
             if candidate and len(candidate) <= 90:
                 specs.append(_build_catalog_spec('llamacpp', candidate, props_n_ctx))
-            return specs, _build_runtime_info('llamacpp', specs)
+            return specs, _build_runtime_info('llamacpp', specs, parallel_slots=props_total_slots)
         if models_err is not None:
             raise models_err
         raise ValueError('Invalid llama.cpp model inventory')
@@ -228,11 +256,22 @@ def llamacpp_inventory(
             props_n_ctx
             or _positive_int(item.get('max_context_length'))
             or _positive_int(item.get('max_model_len'))
+            or _positive_int(item.get('context_length'))
             or _positive_int(meta.get('n_ctx_train'))
         )
-        specs.append(_build_catalog_spec('llamacpp', model_id, max_ctx))
+        status = item.get('status')
+        # A router model that is still loading already holds its file and VRAM.
+        loaded = not isinstance(status, dict) or status.get('value') in ('loaded', 'loading')
+        specs.append(_build_catalog_spec('llamacpp', model_id, max_ctx, loaded=loaded))
 
-    return specs, _build_runtime_info('llamacpp', specs)
+    info = _build_runtime_info('llamacpp', specs, parallel_slots=props_total_slots)
+    if router:
+        info['router'] = True
+        # `--models-max`: loading one more model evicts the least recently used resident one.
+        max_instances = _positive_int(props.get('max_instances')) if isinstance(props, dict) else None
+        if max_instances is not None:
+            info['max_resident_models'] = max_instances
+    return specs, info
 
 
 def _build_messages(job: dict[str, Any], params: dict[str, Any]) -> list[dict[str, Any]]:
@@ -271,16 +310,78 @@ def _build_messages(job: dict[str, Any], params: dict[str, Any]) -> list[dict[st
     return messages
 
 
-def _extract_usage(usage: Any, prompt_tokens: int | None, completion_tokens: int | None) -> tuple[int | None, int | None]:
-    if not isinstance(usage, dict):
-        return prompt_tokens, completion_tokens
-    raw_pt = usage.get('prompt_tokens')
-    if isinstance(raw_pt, int) and not isinstance(raw_pt, bool) and raw_pt >= 0:
-        prompt_tokens = raw_pt
-    raw_ct = usage.get('completion_tokens')
-    if isinstance(raw_ct, int) and not isinstance(raw_ct, bool) and raw_ct >= 0:
-        completion_tokens = raw_ct
-    return prompt_tokens, completion_tokens
+def _extract_usage(
+    usage: Any,
+    prompt_tokens: int | None,
+    completion_tokens: int | None,
+    cached_tokens: int | None = None,
+    timings: Any = None,
+) -> tuple[int | None, int | None, int | None]:
+    if isinstance(usage, dict):
+        raw_pt = usage.get('prompt_tokens')
+        if isinstance(raw_pt, int) and not isinstance(raw_pt, bool) and raw_pt >= 0:
+            prompt_tokens = raw_pt
+        raw_ct = usage.get('completion_tokens')
+        if isinstance(raw_ct, int) and not isinstance(raw_ct, bool) and raw_ct >= 0:
+            completion_tokens = raw_ct
+        p_details = usage.get('prompt_tokens_details')
+        if isinstance(p_details, dict):
+            raw_cached = p_details.get('cached_tokens')
+            if isinstance(raw_cached, int) and not isinstance(raw_cached, bool) and raw_cached >= 0:
+                cached_tokens = max(cached_tokens or 0, raw_cached)
+    if isinstance(timings, dict):
+        raw_cache_n = timings.get('cache_n')
+        if isinstance(raw_cache_n, int) and not isinstance(raw_cache_n, bool) and raw_cache_n >= 0:
+            cached_tokens = max(cached_tokens or 0, raw_cache_n)
+    return prompt_tokens, completion_tokens, cached_tokens
+
+
+def _merge_stream_tool_calls(acc: dict[int, dict[str, Any]], raw_calls: Any) -> None:
+    if not isinstance(raw_calls, list):
+        return
+    for pos, tc in enumerate(raw_calls):
+        if not isinstance(tc, dict):
+            continue
+        raw_idx = tc.get('index')
+        idx = raw_idx if isinstance(raw_idx, int) and not isinstance(raw_idx, bool) else pos
+        entry = acc.setdefault(
+            idx,
+            {'id': '', 'type': 'function', 'function': {'name': '', 'arguments': ''}},
+        )
+        if isinstance(tc.get('id'), str) and tc['id']:
+            entry['id'] = tc['id']
+        if isinstance(tc.get('type'), str) and tc['type']:
+            entry['type'] = tc['type']
+        fn = tc.get('function')
+        if isinstance(fn, dict):
+            if isinstance(fn.get('name'), str) and fn['name']:
+                entry['function']['name'] += fn['name']
+            if isinstance(fn.get('arguments'), str) and fn['arguments']:
+                entry['function']['arguments'] += fn['arguments']
+
+
+def _finalize_tool_calls(acc: dict[int, dict[str, Any]]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for pos, idx in enumerate(sorted(acc.keys())):
+        item = acc[idx]
+        fn = item.get('function') or {}
+        name = str(fn.get('name') or '').strip()
+        if not name:
+            continue
+        call_id = str(item.get('id') or '').strip() or f'call_{pos}'
+        raw_args = fn.get('arguments')
+        if isinstance(raw_args, dict):
+            args_str = json.dumps(raw_args, ensure_ascii=False)
+        elif isinstance(raw_args, str):
+            args_str = raw_args
+        else:
+            args_str = '{}'
+        out.append({
+            'id': call_id,
+            'type': str(item.get('type') or 'function'),
+            'function': {'name': name, 'arguments': args_str},
+        })
+    return out
 
 
 def generate_openai_compat(
@@ -289,6 +390,7 @@ def generate_openai_compat(
     report: Callable,
     *,
     runtime_name: str,
+    context_length: int | None = None,
 ) -> None:
     """Execute a chat completion against an OpenAI-compatible runtime (vLLM / llama-server)."""
     model_full = job['model']
@@ -297,12 +399,19 @@ def generate_openai_compat(
     label = 'vLLM' if runtime_name == 'vllm' else ('llama.cpp' if runtime_name == 'llamacpp' else runtime_name)
 
     messages = _build_messages(job, params)
+    requested_max_tokens = int(params.get('max_tokens', 256))
+    est_prompt_tokens, _ = estimate_prompt_tokens(params)
+    effective_max_tokens, clamped_from = clamp_max_tokens(
+        requested_max_tokens,
+        est_prompt_tokens,
+        context_length,
+    )
     payload: dict[str, Any] = {
         'model': raw_model,
         'messages': messages,
         'stream': True,
         'stream_options': {'include_usage': True},
-        'max_tokens': params.get('max_tokens', 256),
+        'max_tokens': effective_max_tokens,
     }
     for float_key in ('temperature', 'top_p', 'min_p', 'repeat_penalty', 'presence_penalty', 'frequency_penalty'):
         raw_val = params.get(float_key)
@@ -322,9 +431,18 @@ def generate_openai_compat(
     response_format = params.get('response_format')
     if isinstance(response_format, dict) and response_format:
         payload['response_format'] = response_format
-    reasoning_effort = params.get('reasoning_effort')
-    if isinstance(reasoning_effort, str) and reasoning_effort.strip():
-        payload['reasoning_effort'] = reasoning_effort.strip()
+    raw_tools = params.get('tools')
+    if isinstance(raw_tools, list) and raw_tools:
+        payload['tools'] = raw_tools
+        if params.get('tool_choice') is not None:
+            payload['tool_choice'] = params['tool_choice']
+        if isinstance(params.get('parallel_tool_calls'), bool):
+            payload['parallel_tool_calls'] = params['parallel_tool_calls']
+    apply_openai_reasoning_controls(payload, params)
+    if isinstance(params.get('cache_prompt'), bool):
+        payload['cache_prompt'] = params['cache_prompt']
+    elif runtime_name == 'llamacpp':
+        payload['cache_prompt'] = True
 
     raw_timeout = params.get('timeout_seconds', 180)
     if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool) and raw_timeout > 0:
@@ -344,15 +462,19 @@ def generate_openai_compat(
 
     text = ''
     thinking = ''
+    tool_calls_acc: dict[int, dict[str, Any]] = {}
+    finish_reason: str | None = None
     chunks = 0
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
+    cached_tokens: int | None = None
     started = last = time.monotonic()
+    first_token_at: float | None = None
     done = False
     cancel = False
 
     def _consume_response(req_payload: dict[str, Any]) -> bool:
-        nonlocal text, thinking, chunks, prompt_tokens, completion_tokens, last, done, cancel
+        nonlocal text, thinking, finish_reason, chunks, prompt_tokens, completion_tokens, cached_tokens, last, first_token_at, done, cancel
         with client.stream(
             'POST',
             '/v1/chat/completions',
@@ -361,6 +483,8 @@ def generate_openai_compat(
         ) as response:
             if response.status_code in (400, 422) and 'stream_options' in req_payload:
                 return False
+            if response.is_error:
+                response.read()  # buffer the error body so the agent can report its detail
             response.raise_for_status()
             content_type = (response.headers.get('content-type') or '').lower()
             if 'application/json' in content_type and 'text/event-stream' not in content_type:
@@ -373,12 +497,16 @@ def generate_openai_compat(
                 for choice in part.get('choices') or []:
                     if not isinstance(choice, dict):
                         continue
+                    if isinstance(choice.get('finish_reason'), str):
+                        finish_reason = choice['finish_reason']
                     msg = choice.get('message') or choice.get('delta') or {}
                     if isinstance(msg, dict):
                         text += msg.get('content') or ''
                         thinking += msg.get('reasoning_content') or msg.get('reasoning') or ''
-                prompt_tokens, completion_tokens = _extract_usage(
-                    part.get('usage'), prompt_tokens, completion_tokens
+                        if msg.get('tool_calls'):
+                            _merge_stream_tool_calls(tool_calls_acc, msg['tool_calls'])
+                prompt_tokens, completion_tokens, cached_tokens = _extract_usage(
+                    part.get('usage'), prompt_tokens, completion_tokens, cached_tokens, part.get('timings')
                 )
                 done = True
                 return True
@@ -402,16 +530,23 @@ def generate_openai_compat(
                 for choice in part.get('choices') or []:
                     if not isinstance(choice, dict):
                         continue
+                    if isinstance(choice.get('finish_reason'), str):
+                        finish_reason = choice['finish_reason']
                     delta = choice.get('delta') or {}
                     if isinstance(delta, dict):
                         content_piece = delta.get('content') or ''
                         reasoning_piece = delta.get('reasoning_content') or delta.get('reasoning') or ''
+                        tc_piece = delta.get('tool_calls')
                         text += content_piece
                         thinking += reasoning_piece
-                        if content_piece or reasoning_piece:
+                        if tc_piece:
+                            _merge_stream_tool_calls(tool_calls_acc, tc_piece)
+                        if content_piece or reasoning_piece or tc_piece:
+                            if first_token_at is None:
+                                first_token_at = time.monotonic()
                             chunks += 1
-                prompt_tokens, completion_tokens = _extract_usage(
-                    part.get('usage'), prompt_tokens, completion_tokens
+                prompt_tokens, completion_tokens, cached_tokens = _extract_usage(
+                    part.get('usage'), prompt_tokens, completion_tokens, cached_tokens, part.get('timings')
                 )
                 if time.monotonic() - last > 0.5:
                     ack_mid = report(
@@ -439,11 +574,15 @@ def generate_openai_compat(
         raise ExecutionUncertain(f'{label} 未回報串流完成，保留工作槽。')
 
     elapsed_s = max(0.001, time.monotonic() - started)
+    final_tool_calls = _finalize_tool_calls(tool_calls_acc)
+    effective_finish_reason = finish_reason or ('tool_calls' if final_tool_calls else 'stop')
     state: dict[str, Any] = {
         'phase': 'cancelled' if cancel else 'completed',
         'text': text,
         'thinking': thinking,
     }
+    if final_tool_calls:
+        state['tool_calls'] = final_tool_calls
     if completion_tokens is not None:
         state['tokens_generated'] = completion_tokens
 
@@ -458,17 +597,131 @@ def generate_openai_compat(
         'model': raw_model,
         'text': text,
         'thinking': thinking,
+        'finish_reason': effective_finish_reason,
         'prompt_tokens': prompt_tokens,
         'completion_tokens': completion_tokens,
         'tokens_generated': completion_tokens,
         'total_duration_ms': round(elapsed_s * 1000),
+        'ttft_ms': round((first_token_at - started) * 1000, 1) if first_token_at is not None else round(elapsed_s * 1000, 1),
         'tokens_per_second': tokens_per_second,
         'residency_policy': f'managed_by_{runtime_name}',
     }
+    if final_tool_calls:
+        result['tool_calls'] = final_tool_calls
+    if cached_tokens is not None:
+        result['cached_tokens'] = cached_tokens
+        if isinstance(prompt_tokens, int) and prompt_tokens > 0:
+            result['cache_hit_ratio'] = round(min(1.0, cached_tokens / prompt_tokens), 3)
+    if clamped_from is not None:
+        result['max_tokens_clamped_from'] = clamped_from
+        result['max_tokens_effective'] = effective_max_tokens
+    if isinstance(params.get('_context_truncated'), dict) and params['_context_truncated'].get('truncated'):
+        result['context_truncated'] = True
+        result['context_truncation'] = params['_context_truncated']
     report(
         status='cancelled' if cancel else 'completed',
         progress=100,
         runtime_state=state,
         message=f'{label} 已確認本次生成結束。',
         result=result,
+    )
+
+
+def embed_openai_compat(
+    client: httpx.Client,
+    job: dict[str, Any],
+    report: Callable,
+    *,
+    runtime_name: str,
+) -> None:
+    """Execute an OpenAI-compatible embedding request against LM Studio, vLLM, or llama.cpp."""
+    model_full = job['model']
+    raw_model = model_full.split(':', 1)[1] if ':' in model_full else model_full
+    params = job.get('parameters') if isinstance(job.get('parameters'), dict) else {}
+    label = {
+        'lmstudio': 'LM Studio',
+        'vllm': 'vLLM',
+        'llamacpp': 'llama.cpp',
+    }.get(runtime_name, runtime_name)
+
+    raw_input = params.get('input')
+    if isinstance(raw_input, str):
+        inputs = [raw_input]
+    elif isinstance(raw_input, list) and raw_input:
+        inputs = [str(item) for item in raw_input]
+    else:
+        raise ValueError('Embedding input must be a non-empty string or list of strings')
+
+    payload: dict[str, Any] = {
+        'model': raw_model,
+        'input': inputs if len(inputs) > 1 else inputs[0],
+    }
+    dimensions = params.get('dimensions')
+    if isinstance(dimensions, int) and not isinstance(dimensions, bool) and dimensions > 0:
+        payload['dimensions'] = dimensions
+
+    raw_timeout = params.get('timeout_seconds', 120)
+    timeout_s = max(10.0, min(600.0, float(raw_timeout))) if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool) and raw_timeout > 0 else 120.0
+
+    ack = report(
+        status='running',
+        progress=10,
+        runtime_state={'phase': 'embedding'},
+        message=f'正在透過 {label} 計算向量嵌入。',
+    )
+    if ack.get('status') == 'cancelling':
+        report(status='cancelled', progress=0, message=f'尚未送出 {label} 嵌入請求，已取消。')
+        return
+
+    started = time.monotonic()
+    try:
+        response = client.post(
+            '/v1/embeddings',
+            json=payload,
+            timeout=httpx.Timeout(timeout_s, connect=5),
+        )
+        if response.is_error:
+            response.read()
+        response.raise_for_status()
+        body = response.json()
+    except httpx.HTTPStatusError:
+        raise
+    except (httpx.RequestError, ValueError, TypeError) as exc:
+        raise ExecutionUncertain(f'{label} 嵌入請求連線中斷，無法確認執行狀態。') from exc
+
+    if not isinstance(body, dict) or not isinstance(body.get('data'), list):
+        raise ValueError(f'{label} 回傳無效的 embeddings 格式')
+
+    embeddings: list[list[float]] = []
+    for item in sorted(
+        (entry for entry in body['data'] if isinstance(entry, dict)),
+        key=lambda e: int(e.get('index', 0)),
+    ):
+        vec = item.get('embedding')
+        if not isinstance(vec, list):
+            raise ValueError(f'{label} 回傳無效的向量內容')
+        embeddings.append([float(v) for v in vec])
+
+    usage = body.get('usage') if isinstance(body.get('usage'), dict) else {}
+    prompt_tokens = usage.get('prompt_tokens')
+    if not isinstance(prompt_tokens, int) or isinstance(prompt_tokens, bool):
+        prompt_tokens = sum(max(1, len(text) // 4) for text in inputs)
+    elapsed_ms = round(max(0.001, time.monotonic() - started) * 1000)
+
+    report(
+        status='completed',
+        progress=100,
+        runtime_state={'phase': 'completed'},
+        message=f'{label} 向量嵌入完成（{len(embeddings)} 筆）。',
+        result={
+            'simulated': False,
+            'runtime': runtime_name,
+            'model': raw_model,
+            'task_type': 'embedding',
+            'embeddings': embeddings,
+            'dimensions': len(embeddings[0]) if embeddings else 0,
+            'prompt_tokens': prompt_tokens,
+            'total_tokens': prompt_tokens,
+            'total_duration_ms': elapsed_ms,
+        },
     )

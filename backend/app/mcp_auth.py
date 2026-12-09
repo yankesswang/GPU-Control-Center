@@ -2,6 +2,7 @@
 import hashlib
 import re
 import secrets
+from collections.abc import Sequence
 from typing import Literal
 
 TOKEN_PREFIX = 'gcc_mcp_'
@@ -40,6 +41,27 @@ TOOL_CATALOG: list[dict[str, str]] = [
         'category': 'inference',
         'summary_zh': '一站式同步文字推論：提交任務、自動等待完成並直接回傳生成文字與速度。',
         'summary_en': 'Submit a prompt through the central queue, wait for completion, and return generated text.',
+    },
+    {
+        'name': 'chat',
+        'role': 'infer',
+        'category': 'inference',
+        'summary_zh': '多輪對話推論：傳入完整 messages 對話歷史，等待並回傳助理回覆（可帶 session_id 提升 KV 快取命中）。',
+        'summary_en': 'Multi-turn chat: send the full message history, wait, and return the assistant reply (session_id aids KV-cache routing).',
+    },
+    {
+        'name': 'generate_image',
+        'role': 'infer',
+        'category': 'inference',
+        'summary_zh': '透過中央排程呼叫 ComfyUI 生成圖片，等待完成並回傳成品 artifact_id。',
+        'summary_en': 'Generate images with ComfyUI through the central scheduler and return artifact ids.',
+    },
+    {
+        'name': 'get_artifact',
+        'role': 'read',
+        'category': 'jobs',
+        'summary_zh': '讀取任務產出的成品（圖片會以 MCP 影像內容直接回傳給 Agent）。',
+        'summary_en': 'Fetch a generated artifact; images are returned inline as MCP image content.',
     },
     {
         'name': 'submit_job',
@@ -96,6 +118,27 @@ TOOL_CATALOG: list[dict[str, str]] = [
         'category': 'analytics',
         'summary_zh': '查詢即時 GPU 功耗、區間用電度數、時間電價估算、CO2 與逐卡能耗分析。',
         'summary_en': 'Query live GPU power draw, kWh usage, Time-of-Use cost estimates, CO2, and per-GPU breakdown.',
+    },
+    {
+        'name': 'get_hardware_events',
+        'role': 'read',
+        'category': 'analytics',
+        'summary_zh': '查詢硬體告警事件（GPU 過熱、顯存壓力、主機離線等），可依嚴重度、主機與未確認狀態篩選。',
+        'summary_en': 'List hardware alerts (GPU over-temperature, VRAM pressure, host offline) filtered by severity, host, or ack state.',
+    },
+    {
+        'name': 'get_hardware_analytics',
+        'role': 'read',
+        'category': 'analytics',
+        'summary_zh': '查詢 GPU 溫度／使用率／顯存歷史摘要、叢集健康分數、逐卡與逐主機剖析與建議。',
+        'summary_en': 'Summarize GPU temperature/utilization/VRAM history, fleet health score, per-GPU/host profiles, and insights.',
+    },
+    {
+        'name': 'acknowledge_hardware_events',
+        'role': 'admin',
+        'category': 'admin',
+        'summary_zh': '確認指定硬體告警，或一次確認全部（可限定主機）未處理告警。',
+        'summary_en': 'Acknowledge specific hardware alerts, or all open alerts (optionally for one host).',
     },
     {
         'name': 'get_scheduler_state',
@@ -179,8 +222,24 @@ API_ENDPOINT_CATALOG: list[dict[str, str]] = [
         'path': '/v1/chat/completions',
         'role': 'infer',
         'category': 'openai',
-        'summary_zh': 'OpenAI 相容對話補全端點，經由中央排程佇列執行文字生成（支援串流）。',
-        'summary_en': 'OpenAI-compatible chat completions routed through the central scheduler (supports streaming).',
+        'summary_zh': 'OpenAI 相容對話補全端點，經由中央排程佇列執行文字生成（支援串流與 Tool Calling）。',
+        'summary_en': 'OpenAI-compatible chat completions routed through the central scheduler (supports streaming & tool calling).',
+    },
+    {
+        'method': 'POST',
+        'path': '/v1/embeddings',
+        'role': 'infer',
+        'category': 'openai',
+        'summary_zh': 'OpenAI 相容向量嵌入端點，經由中央排程佇列在 Ollama / LM Studio / vLLM / llama.cpp 計算文本向量。',
+        'summary_en': 'OpenAI-compatible embeddings routed through the central scheduler across Ollama, LM Studio, vLLM, and llama.cpp.',
+    },
+    {
+        'method': 'POST',
+        'path': '/v1/messages',
+        'role': 'infer',
+        'category': 'openai',
+        'summary_zh': 'Anthropic Messages 相容端點，支援 Claude Code（ANTHROPIC_BASE_URL）與 Anthropic SDK 直連本機排程佇列。',
+        'summary_en': 'Anthropic Messages compatible endpoint enabling Claude Code (ANTHROPIC_BASE_URL) and Anthropic SDK clients.',
     },
     {
         'method': 'POST',
@@ -297,7 +356,7 @@ API_ENDPOINT_CATALOG: list[dict[str, str]] = [
 ]
 
 
-def normalize_allowed_apis(raw: list[str] | None) -> list[str]:
+def normalize_allowed_apis(raw: Sequence[str] | None) -> list[str]:
     if raw is None or len(raw) == 0:
         return list(DEFAULT_ALLOWED_APIS)
     seen: set[str] = set()
@@ -319,7 +378,7 @@ def hash_token(raw_token: str) -> str:
     return hashlib.sha256(raw_token.encode('utf-8')).hexdigest()
 
 
-def generate_token(allowed_apis: list[str] | None = None) -> tuple[str, str, str]:
+def generate_token(allowed_apis: Sequence[str] | None = None) -> tuple[str, str, str]:
     """Return (raw_token, display_prefix, sha256_hex)."""
     normalized = normalize_allowed_apis(allowed_apis) if allowed_apis is not None else None
     prefix_tag = API_TOKEN_PREFIX if normalized == ['api'] else TOKEN_PREFIX
@@ -331,7 +390,7 @@ def generate_token(allowed_apis: list[str] | None = None) -> tuple[str, str, str
 def sanitize_source_tag(
     name: str,
     source_tag: str | None = None,
-    allowed_apis: list[str] | None = None,
+    allowed_apis: Sequence[str] | None = None,
 ) -> str:
     candidate = (source_tag or '').strip()
     if not candidate:

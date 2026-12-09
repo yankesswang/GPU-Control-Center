@@ -3,12 +3,11 @@ from __future__ import annotations
 
 import csv
 import io
-import math
-import os
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from sqlalchemy import desc, func, inspect, select
+from .config import demo_enabled
 from .energy import RANGE_SPECS, _bucket_label, _finite_number, _local_datetime, _percentile, get_or_create_tariff
 from .models import HardwareEvent, HardwareSample, Job, Node, now
 
@@ -23,6 +22,14 @@ GPU_VRAM_CRIT_PCT = 95.0
 GPU_POWER_WARN_PCT = 95.0
 HOST_CPU_WARN_PCT = 92.0
 HOST_RAM_WARN_PCT = 90.0
+HOST_DISK_WARN_PCT = 85.0
+HOST_DISK_CRIT_PCT = 92.0
+HOST_DISK_WARN_FREE_GB = 20.0
+HOST_DISK_CRIT_FREE_GB = 10.0
+HOST_INODE_WARN_PCT = 85.0
+HOST_INODE_CRIT_PCT = 95.0
+
+_SEVERITY_RANK = {'info': 0, 'warning': 1, 'critical': 2}
 
 
 def _encode(obj) -> dict[str, Any]:
@@ -45,11 +52,14 @@ def _emit_debounced_event(
     simulated: bool,
 ) -> HardwareEvent | None:
     cutoff = ts - timedelta(seconds=ALERT_DEBOUNCE_S)
+    rank = _SEVERITY_RANK.get(severity, 0)
+    suppress_severities = [sev for sev, r in _SEVERITY_RANK.items() if r >= rank]
     q = (
         select(HardwareEvent.id)
         .where(
             HardwareEvent.node_id == node_id,
             HardwareEvent.event_type == event_type,
+            HardwareEvent.severity.in_(suppress_severities),
             HardwareEvent.recorded_at >= cutoff,
         )
         .limit(1)
@@ -93,14 +103,28 @@ def record_hardware_sample(
     gpus_raw = metrics.get('gpus') if isinstance(metrics.get('gpus'), list) else []
     cpu_pct = _finite_number(metrics.get('cpu_percent'))
     ram_pct = _finite_number(metrics.get('ram_percent'))
-    if not gpus_raw and cpu_pct is None and ram_pct is None:
+    disk_pct = _finite_number(metrics.get('disk_percent'))
+    if not gpus_raw and cpu_pct is None and ram_pct is None and disk_pct is None:
         return None
 
     cpu_temp = _finite_number(metrics.get('cpu_temp_c'))
     load_1m = _finite_number(metrics.get('load_avg_1m'))
     ram_used_gb = _finite_number(metrics.get('ram_used_gb'))
     ram_total_gb = _finite_number(metrics.get('ram_total_gb'))
-    disk_pct = _finite_number(metrics.get('disk_percent'))
+    disk_free_bytes = _finite_number(metrics.get('disk_free_bytes'))
+    disk_total_bytes = _finite_number(metrics.get('disk_total_bytes'))
+    disk_free_gb = (
+        round(disk_free_bytes / (1024**3), 2)
+        if disk_free_bytes is not None and disk_free_bytes >= 0
+        else None
+    )
+    disk_total_gb = (
+        round(disk_total_bytes / (1024**3), 2)
+        if disk_total_bytes is not None and disk_total_bytes > 0
+        else None
+    )
+    disk_inode_pct = _finite_number(metrics.get('disk_inode_percent'))
+    disk_volumes = metrics.get('disk_volumes') if isinstance(metrics.get('disk_volumes'), list) else []
     if ram_used_gb is None and ram_pct is not None and ram_total_gb is not None:
         ram_used_gb = round(ram_total_gb * (ram_pct / 100.0), 1)
 
@@ -199,6 +223,8 @@ def record_hardware_sample(
         ram_used_gb=round(ram_used_gb, 1) if ram_used_gb is not None else None,
         ram_total_gb=round(ram_total_gb, 1) if ram_total_gb is not None else None,
         disk_percent=round(disk_pct, 1) if disk_pct is not None else None,
+        disk_free_gb=disk_free_gb,
+        disk_total_gb=disk_total_gb,
         gpu_count=len(per_gpu),
         avg_gpu_util=round(sum(utils) / len(utils), 2) if utils else None,
         max_gpu_util=round(max(utils), 2) if utils else None,
@@ -297,6 +323,96 @@ def record_hardware_sample(
             simulated=simulated,
         )
 
+    # System disk capacity alert (percent OR absolute free GiB)
+    disk_crit = (
+        (disk_pct is not None and disk_pct >= HOST_DISK_CRIT_PCT)
+        or (disk_free_gb is not None and disk_free_gb < HOST_DISK_CRIT_FREE_GB)
+    )
+    disk_warn = (
+        (disk_pct is not None and disk_pct >= HOST_DISK_WARN_PCT)
+        or (disk_free_gb is not None and disk_free_gb < HOST_DISK_WARN_FREE_GB)
+    )
+    free_detail = f'（僅剩 {disk_free_gb:.1f} GiB）' if disk_free_gb is not None else ''
+    if disk_crit:
+        val = disk_pct if (disk_pct is not None and disk_pct >= HOST_DISK_CRIT_PCT) else disk_free_gb
+        m_name = 'disk_percent' if (disk_pct is not None and disk_pct >= HOST_DISK_CRIT_PCT) else 'disk_free_gb'
+        thr = HOST_DISK_CRIT_PCT if m_name == 'disk_percent' else HOST_DISK_CRIT_FREE_GB
+        pct_text = f'{disk_pct:.1f}%' if disk_pct is not None else '危急'
+        _emit_debounced_event(
+            db, ts=ts, node_id=node_id, node_name=node_name, gpu_index=None,
+            severity='critical', event_type='disk_pressure', metric_name=m_name,
+            metric_value=val, threshold=thr,
+            message=f'主機 {node_name} 系統磁碟空間即將耗盡：{pct_text}{free_detail}，可能導致系統卡死或服務異常，請立即清理空間。',
+            simulated=simulated,
+        )
+    elif disk_warn:
+        val = disk_pct if (disk_pct is not None and disk_pct >= HOST_DISK_WARN_PCT) else disk_free_gb
+        m_name = 'disk_percent' if (disk_pct is not None and disk_pct >= HOST_DISK_WARN_PCT) else 'disk_free_gb'
+        thr = HOST_DISK_WARN_PCT if m_name == 'disk_percent' else HOST_DISK_WARN_FREE_GB
+        pct_text = f'{disk_pct:.1f}%' if disk_pct is not None else '偏低'
+        _emit_debounced_event(
+            db, ts=ts, node_id=node_id, node_name=node_name, gpu_index=None,
+            severity='warning', event_type='disk_pressure', metric_name=m_name,
+            metric_value=val, threshold=thr,
+            message=f'主機 {node_name} 系統磁碟空間偏緊：{pct_text}{free_detail}，建議提早檢視或清理模型與暫存檔。',
+            simulated=simulated,
+        )
+
+    # System disk inode exhaustion alert
+    if disk_inode_pct is not None:
+        if disk_inode_pct >= HOST_INODE_CRIT_PCT:
+            _emit_debounced_event(
+                db, ts=ts, node_id=node_id, node_name=node_name, gpu_index=None,
+                severity='critical', event_type='disk_inode_pressure', metric_name='disk_inode_percent',
+                metric_value=disk_inode_pct, threshold=HOST_INODE_CRIT_PCT,
+                message=f'主機 {node_name} 系統磁碟 Inode 使用率達 {disk_inode_pct:.1f}%（危急），可能導致無法建立任何檔案。',
+                simulated=simulated,
+            )
+        elif disk_inode_pct >= HOST_INODE_WARN_PCT:
+            _emit_debounced_event(
+                db, ts=ts, node_id=node_id, node_name=node_name, gpu_index=None,
+                severity='warning', event_type='disk_inode_pressure', metric_name='disk_inode_percent',
+                metric_value=disk_inode_pct, threshold=HOST_INODE_WARN_PCT,
+                message=f'主機 {node_name} 系統磁碟 Inode 使用率偏高：{disk_inode_pct:.1f}%。',
+                simulated=simulated,
+            )
+
+    # Secondary mounted volumes alert (non-system partitions)
+    worst_vol = None
+    worst_vol_rank = 0
+    for vol in disk_volumes:
+        if not isinstance(vol, dict) or vol.get('is_system'):
+            continue
+        vpct = _finite_number(vol.get('percent'))
+        vfree_b = _finite_number(vol.get('free_bytes'))
+        vfree_gb = (vfree_b / (1024**3)) if (vfree_b is not None and vfree_b >= 0) else None
+        is_vcrit = (vpct is not None and vpct >= HOST_DISK_CRIT_PCT) or (vfree_gb is not None and vfree_gb < HOST_DISK_CRIT_FREE_GB)
+        is_vwarn = (vpct is not None and vpct >= HOST_DISK_WARN_PCT)
+        vrank = 2 if is_vcrit else (1 if is_vwarn else 0)
+        if vrank > worst_vol_rank or (vrank == worst_vol_rank and vrank > 0 and worst_vol is not None and (vpct or 0.0) > (worst_vol[1] or 0.0)):
+            worst_vol_rank = vrank
+            worst_vol = (str(vol.get('mount') or '?'), vpct, vfree_gb)
+    if worst_vol is not None and worst_vol_rank > 0:
+        vmount, vpct, vfree_gb = worst_vol
+        vfree_txt = f'（剩餘 {vfree_gb:.1f} GiB）' if vfree_gb is not None else ''
+        vpct_txt = f'{vpct:.1f}%' if vpct is not None else ''
+        if worst_vol_rank == 2:
+            _emit_debounced_event(
+                db, ts=ts, node_id=node_id, node_name=node_name, gpu_index=None,
+                severity='critical', event_type='disk_volume_pressure', metric_name='disk_percent',
+                metric_value=vpct if vpct is not None else vfree_gb, threshold=HOST_DISK_CRIT_PCT,
+                message=f'主機 {node_name} 掛載磁碟 {vmount} 空間即將耗盡：{vpct_txt}{vfree_txt}。',
+                simulated=simulated,
+            )
+        else:
+            _emit_debounced_event(
+                db, ts=ts, node_id=node_id, node_name=node_name, gpu_index=None,
+                severity='warning', event_type='disk_volume_pressure', metric_name='disk_percent',
+                metric_value=vpct, threshold=HOST_DISK_WARN_PCT,
+                message=f'主機 {node_name} 掛載磁碟 {vmount} 使用率偏高：{vpct_txt}{vfree_txt}。',
+                simulated=simulated,
+            )
+
     return sample
 
 
@@ -327,10 +443,48 @@ def _build_hardware_insights(
             'severity': 'warning',
             'title_zh': f'尚有 {unacked_critical} 筆危急異常待確認',
             'title_en': f'{unacked_critical} unacknowledged critical alert(s)',
-            'body_zh': '偵測到核心高溫或顯存接近 OOM 上限事件，請至下方異常追蹤日誌檢視並確認處置。',
-            'body_en': 'Critical thermal or VRAM saturation events were logged. Review and acknowledge them in the audit log below.',
+            'body_zh': '偵測到核心高溫、顯存接近 OOM 或磁碟空間即將耗盡事件，請至下方異常追蹤日誌檢視並確認處置。',
+            'body_en': 'Critical thermal, VRAM saturation, or low-disk events were logged. Review and acknowledge them in the audit log below.',
             'metric': f'{unacked_critical} crit',
         })
+
+    # Host disk capacity check (prioritized early since disk exhaustion can freeze the entire machine)
+    if host_profiles:
+        worst_disk_host = None
+        for h in host_profiles:
+            d_pct = h.get('live', {}).get('disk_percent') if isinstance(h.get('live'), dict) and h['live'].get('disk_percent') is not None else h.get('latest_disk_pct')
+            d_free = h.get('live', {}).get('disk_free_gb') if isinstance(h.get('live'), dict) and h['live'].get('disk_free_gb') is not None else h.get('latest_disk_free_gb')
+            is_crit = (d_pct is not None and d_pct >= HOST_DISK_CRIT_PCT) or (d_free is not None and d_free < HOST_DISK_CRIT_FREE_GB)
+            is_warn = (d_pct is not None and d_pct >= HOST_DISK_WARN_PCT) or (d_free is not None and d_free < HOST_DISK_WARN_FREE_GB)
+            if is_crit or is_warn:
+                rank = 2 if is_crit else 1
+                if worst_disk_host is None or rank > worst_disk_host[0] or (rank == worst_disk_host[0] and (d_pct or 0.0) > (worst_disk_host[2] or 0.0)):
+                    worst_disk_host = (rank, h['node_name'], d_pct, d_free)
+        if worst_disk_host is not None:
+            rank, hname, d_pct, d_free = worst_disk_host
+            free_zh = f'，僅剩 {d_free:.1f} GiB' if d_free is not None else ''
+            free_en = f' ({d_free:.1f} GiB free)' if d_free is not None else ''
+            pct_str = f'{d_pct:.1f}%' if d_pct is not None else '—'
+            if rank == 2:
+                insights.append({
+                    'id': 'hw_disk_critical',
+                    'severity': 'warning',
+                    'title_zh': f'主機 {hname} 系統磁碟即將耗盡，有系統卡死風險',
+                    'title_en': f'Host {hname} system disk is critically full',
+                    'body_zh': f'系統磁碟目前使用率達 {pct_str}{free_zh}。請至「運算總覽」開啟磁碟與模型儲存空間刪除不再使用的模型，或清理暫存檔與容器快取。',
+                    'body_en': f'System disk usage is {pct_str}{free_en}. Open Disk & Model Storage in Overview to remove unused models or clear caches before the host freezes.',
+                    'metric': f'{d_free:.1f} GiB free' if d_free is not None else f'{d_pct:.0f}% disk',
+                })
+            else:
+                insights.append({
+                    'id': 'hw_disk_warn',
+                    'severity': 'warning',
+                    'title_zh': f'主機 {hname} 系統磁碟空間偏緊',
+                    'title_en': f'Host {hname} system disk space is running low',
+                    'body_zh': f'系統磁碟目前使用率 {pct_str}{free_zh}，建議提前清理不常用模型或日誌以免空間耗盡。',
+                    'body_en': f'System disk usage reached {pct_str}{free_en}. Consider clearing unused models or caches proactively.',
+                    'metric': f'{d_pct:.0f}% disk' if d_pct is not None else f'{d_free:.1f} GiB free',
+                })
 
     # Thermal headroom check
     max_t = summary['thermal']['max_c']
@@ -475,6 +629,9 @@ def compute_hardware_analytics(
             continue
         is_online = n.last_seen >= online_cutoff
         m = n.metrics or {}
+        disk_free_b = _finite_number(m.get('disk_free_bytes'))
+        disk_total_b = _finite_number(m.get('disk_total_bytes'))
+        disk_used_b = _finite_number(m.get('disk_used_bytes'))
         live_hosts[n.id] = {
             'node_id': n.id,
             'node_name': n.name,
@@ -486,6 +643,13 @@ def compute_hardware_analytics(
             'ram_used_gb': _finite_number(m.get('ram_used_gb')),
             'ram_total_gb': _finite_number(m.get('ram_total_gb')),
             'disk_percent': _finite_number(m.get('disk_percent')),
+            'disk_free_gb': round(disk_free_b / (1024**3), 2) if disk_free_b is not None and disk_free_b >= 0 else None,
+            'disk_total_gb': round(disk_total_b / (1024**3), 2) if disk_total_b is not None and disk_total_b > 0 else None,
+            'disk_used_bytes': disk_used_b,
+            'disk_free_bytes': disk_free_b,
+            'disk_total_bytes': disk_total_b,
+            'disk_inode_percent': _finite_number(m.get('disk_inode_percent')),
+            'disk_volumes': m.get('disk_volumes') if isinstance(m.get('disk_volumes'), list) else [],
             'load_avg_1m': _finite_number(m.get('load_avg_1m')),
         }
         for pos, g in enumerate(m.get('gpus') or []):
@@ -516,6 +680,8 @@ def compute_hardware_analytics(
     temp_vals: list[float] = []
     cpu_vals: list[float] = []
     ram_vals: list[float] = []
+    disk_vals: list[float] = []
+    disk_free_vals: list[float] = []
     fan_vals: list[float] = []
     clk_vals: list[float] = []
     cool_n = warm_n = hot_n = 0
@@ -543,6 +709,10 @@ def compute_hardware_analytics(
             cpu_vals.append(float(s.cpu_percent))
         if s.ram_percent is not None:
             ram_vals.append(float(s.ram_percent))
+        if s.disk_percent is not None:
+            disk_vals.append(float(s.disk_percent))
+        if s.disk_free_gb is not None:
+            disk_free_vals.append(float(s.disk_free_gb))
         rt_map = s.runtimes_online or {}
         for rt in ('ollama', 'lmstudio', 'comfyui'):
             if rt in rt_map:
@@ -554,7 +724,7 @@ def compute_hardware_analytics(
         if ha is None:
             ha = {
                 'node_id': s.node_id, 'node_name': s.node_name, 'simulated': s.simulated,
-                'cpus': [], 'rams': [], 'cpu_temps': [], 'disks': [], 'loads': [],
+                'cpus': [], 'rams': [], 'cpu_temps': [], 'disks': [], 'disk_frees': [], 'loads': [],
                 'hours': 0.0, 'samples': 0,
                 'rt': {'ollama': [0, 0], 'lmstudio': [0, 0], 'comfyui': [0, 0]},
             }
@@ -569,6 +739,8 @@ def compute_hardware_analytics(
             ha['cpu_temps'].append(float(s.cpu_temp_c))
         if s.disk_percent is not None:
             ha['disks'].append(float(s.disk_percent))
+        if s.disk_free_gb is not None:
+            ha['disk_frees'].append(float(s.disk_free_gb))
         if s.load_avg_1m is not None:
             ha['loads'].append(float(s.load_avg_1m))
         for rt in ('ollama', 'lmstudio', 'comfyui'):
@@ -599,6 +771,7 @@ def compute_hardware_analytics(
                 'temp_sum': 0.0, 'temp_n': 0, 'max_temp': None,
                 'cpu_sum': 0.0, 'cpu_n': 0,
                 'ram_sum': 0.0, 'ram_n': 0,
+                'disk_sum': 0.0, 'disk_n': 0, 'max_disk_pct': None, 'min_disk_free_gb': None,
                 'power_sum': 0.0, 'power_n': 0,
                 'fan_sum': 0.0, 'fan_n': 0,
                 'clk_sum': 0.0, 'clk_n': 0,
@@ -614,6 +787,14 @@ def compute_hardware_analytics(
         if s.ram_percent is not None:
             b['ram_sum'] += float(s.ram_percent)
             b['ram_n'] += 1
+        if s.disk_percent is not None:
+            dp = float(s.disk_percent)
+            b['disk_sum'] += dp
+            b['disk_n'] += 1
+            b['max_disk_pct'] = dp if b['max_disk_pct'] is None else max(b['max_disk_pct'], dp)
+        if s.disk_free_gb is not None:
+            df = float(s.disk_free_gb)
+            b['min_disk_free_gb'] = df if b['min_disk_free_gb'] is None else min(b['min_disk_free_gb'], df)
 
         # Per-GPU aggregation
         s_vram_used = 0.0
@@ -759,6 +940,13 @@ def compute_hardware_analytics(
     v_st = _stats(vram_pct_vals)
     c_st = _stats(cpu_vals)
     r_st = _stats(ram_vals)
+    d_st = _stats(disk_vals)
+    min_disk_free_gb = round(min(disk_free_vals), 2) if disk_free_vals else None
+    latest_disk_pct = round(disk_vals[-1], 1) if disk_vals else None
+    live_disk_pcts = [h['disk_percent'] for h in live_hosts.values() if h.get('online') and h.get('disk_percent') is not None]
+    live_disk_frees = [h['disk_free_gb'] for h in live_hosts.values() if h.get('online') and h.get('disk_free_gb') is not None]
+    eff_disk_pct = max(live_disk_pcts) if live_disk_pcts else (d_st['max'] if d_st['max'] is not None else latest_disk_pct)
+    eff_disk_free_gb = min(live_disk_frees) if live_disk_frees else min_disk_free_gb
 
     total_t_n = cool_n + warm_n + hot_n
     total_u_n = idle_u_n + mod_u_n + heavy_u_n
@@ -775,6 +963,10 @@ def compute_hardware_analytics(
     if v_st['p95'] is not None and v_st['p95'] >= GPU_VRAM_CRIT_PCT:
         health_score -= 12
     if r_st['p95'] is not None and r_st['p95'] >= HOST_RAM_WARN_PCT:
+        health_score -= 8
+    if (eff_disk_pct is not None and eff_disk_pct >= HOST_DISK_CRIT_PCT) or (eff_disk_free_gb is not None and eff_disk_free_gb < HOST_DISK_CRIT_FREE_GB):
+        health_score -= 20
+    elif (eff_disk_pct is not None and eff_disk_pct >= HOST_DISK_WARN_PCT) or (eff_disk_free_gb is not None and eff_disk_free_gb < HOST_DISK_WARN_FREE_GB):
         health_score -= 8
     health_score = max(0, min(100, int(round(health_score))))
 
@@ -808,6 +1000,9 @@ def compute_hardware_analytics(
             'max_temp_c': round(b['max_temp'], 1) if b['max_temp'] is not None else None,
             'avg_cpu_pct': round(b['cpu_sum'] / b['cpu_n'], 1) if b['cpu_n'] else None,
             'avg_ram_pct': round(b['ram_sum'] / b['ram_n'], 1) if b['ram_n'] else None,
+            'avg_disk_pct': round(b['disk_sum'] / b['disk_n'], 1) if b['disk_n'] else None,
+            'max_disk_pct': round(b['max_disk_pct'], 1) if b['max_disk_pct'] is not None else None,
+            'min_disk_free_gb': round(b['min_disk_free_gb'], 2) if b['min_disk_free_gb'] is not None else None,
             'avg_power_w': round(b['power_sum'] / b['power_n'], 1) if b['power_n'] else None,
             'avg_fan_pct': round(b['fan_sum'] / b['fan_n'], 1) if b['fan_n'] else None,
             'avg_clock_mhz': round(b['clk_sum'] / b['clk_n'], 0) if b['clk_n'] else None,
@@ -865,7 +1060,6 @@ def compute_hardware_analytics(
         hc = _stats(ha['cpus'])
         hr = _stats(ha['rams'])
         ht = _stats(ha['cpu_temps'])
-        hd = _stats(ha['disks'])
         hl = _stats(ha['loads'])
         host_profiles.append({
             'node_id': nid,
@@ -877,6 +1071,9 @@ def compute_hardware_analytics(
             'avg_ram_pct': hr['mean'], 'p95_ram_pct': hr['p95'], 'max_ram_pct': hr['max'],
             'avg_cpu_temp_c': ht['mean'], 'max_cpu_temp_c': ht['max'],
             'latest_disk_pct': round(ha['disks'][-1], 1) if ha['disks'] else None,
+            'max_disk_pct': round(max(ha['disks']), 1) if ha['disks'] else None,
+            'latest_disk_free_gb': round(ha['disk_frees'][-1], 2) if ha['disk_frees'] else None,
+            'min_disk_free_gb': round(min(ha['disk_frees']), 2) if ha['disk_frees'] else None,
             'avg_load_1m': hl['mean'],
             'runtimes_uptime_pct': {
                 rt: round((pair[0] / pair[1]) * 100.0, 1) if pair[1] > 0 else None
@@ -929,6 +1126,8 @@ def compute_hardware_analytics(
         'host': {
             'cpu_mean_pct': c_st['mean'], 'cpu_p95_pct': c_st['p95'], 'cpu_max_pct': c_st['max'],
             'ram_mean_pct': r_st['mean'], 'ram_p95_pct': r_st['p95'], 'ram_max_pct': r_st['max'],
+            'disk_mean_pct': d_st['mean'], 'disk_p95_pct': d_st['p95'], 'disk_max_pct': d_st['max'],
+            'disk_latest_pct': latest_disk_pct, 'disk_min_free_gb': min_disk_free_gb,
         },
         'runtimes_uptime_pct': {
             rt: round((pair[0] / pair[1]) * 100.0, 1) if pair[1] > 0 else None
@@ -941,7 +1140,7 @@ def compute_hardware_analytics(
     # Available filter options
     seen_nodes: dict[str, str] = {}
     for n in db.scalars(select(Node).order_by(Node.name)).all():
-        if n.mode == 'demo' and not include_simulated and os.getenv('ENABLE_DEMO', 'true').lower() != 'true':
+        if n.mode == 'demo' and not include_simulated and not demo_enabled():
             continue
         seen_nodes[n.id] = n.name
     for nid, nname in db.execute(select(HardwareSample.node_id, HardwareSample.node_name).distinct()).all():
@@ -958,6 +1157,10 @@ def compute_hardware_analytics(
             'gpu_temp_crit_c': GPU_TEMP_CRIT_C,
             'gpu_vram_warn_pct': GPU_VRAM_WARN_PCT,
             'gpu_vram_crit_pct': GPU_VRAM_CRIT_PCT,
+            'host_disk_warn_pct': HOST_DISK_WARN_PCT,
+            'host_disk_crit_pct': HOST_DISK_CRIT_PCT,
+            'host_disk_warn_free_gb': HOST_DISK_WARN_FREE_GB,
+            'host_disk_crit_free_gb': HOST_DISK_CRIT_FREE_GB,
         },
         'summary': summary,
         'gpu_series_meta': gpu_series_meta,
@@ -1027,13 +1230,13 @@ def export_hardware_csv(
         'Timestamp (UTC)', 'Local Label', 'Avg GPU Util (%)', 'Max GPU Util (%)',
         'Avg VRAM (%)', 'Max VRAM (%)', 'Avg VRAM (GiB)',
         'Avg Temp (C)', 'Max Temp (C)', 'Avg Fan (%)', 'Avg SM Clock (MHz)',
-        'Avg CPU (%)', 'Avg RAM (%)', 'Avg Power (W)', 'Samples',
+        'Avg CPU (%)', 'Avg RAM (%)', 'Avg Disk (%)', 'Min Disk Free (GiB)', 'Avg Power (W)', 'Samples',
     ])
     for pt in data['timeseries']:
         writer.writerow([
             pt['ts'], pt['label'], pt['avg_gpu_util'], pt['max_gpu_util'],
             pt['avg_vram_pct'], pt['max_vram_pct'], pt['avg_vram_gb'],
             pt['avg_temp_c'], pt['max_temp_c'], pt['avg_fan_pct'], pt['avg_clock_mhz'],
-            pt['avg_cpu_pct'], pt['avg_ram_pct'], pt['avg_power_w'], pt['samples'],
+            pt['avg_cpu_pct'], pt['avg_ram_pct'], pt['avg_disk_pct'], pt['min_disk_free_gb'], pt['avg_power_w'], pt['samples'],
         ])
     return buf.getvalue(), f'hardware-telemetry-{range_key}.csv'

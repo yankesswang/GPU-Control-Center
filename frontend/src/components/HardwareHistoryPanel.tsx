@@ -138,6 +138,9 @@ export function HardwareHistoryPanel({ nodes }: { nodes: Node[] }) {
       case 'high_power': return t('功耗觸頂', 'Power Cap');
       case 'cpu_pressure': return t('CPU 高載', 'CPU Pressure');
       case 'ram_pressure': return t('RAM 壓力', 'RAM Pressure');
+      case 'disk_pressure': return t('磁碟空間警戒', 'Disk Space');
+      case 'disk_inode_pressure': return t('Inode 警戒', 'Inode Pressure');
+      case 'disk_volume_pressure': return t('磁碟分割區警戒', 'Volume Space');
       case 'node_recovered': return t('主機復線', 'Host Recovered');
       case 'maintenance_on': return t('進入維護', 'Maintenance On');
       case 'maintenance_off': return t('解除維護', 'Maintenance Off');
@@ -568,25 +571,43 @@ export function HardwareHistoryPanel({ nodes }: { nodes: Node[] }) {
                   </p>
                 </article>
 
-                <article className="gcc-kpi-card is-accent">
-                  <div className="gcc-kpi-head">
-                    <span><HardDrives size={15} />{t('磁碟與系統負載', 'Disk & Load')}</span>
-                    {primaryHost?.avg_load_1m != null && <code>Load {primaryHost.avg_load_1m}</code>}
-                  </div>
-                  <div className="gcc-kpi-val">
-                    <strong>{primaryHost?.latest_disk_pct != null ? primaryHost.latest_disk_pct.toFixed(0) : '—'}</strong>
-                    <span>{primaryHost?.latest_disk_pct != null ? '%' : ''}</span>
-                  </div>
-                  <p className="gcc-kpi-sub">
-                    {t('磁碟空間使用率', 'Disk usage')}
-                  </p>
-                </article>
+                {(() => {
+                  const diskPct = primaryHost?.live?.disk_percent ?? primaryHost?.latest_disk_pct ?? sum.host.disk_latest_pct ?? null;
+                  const diskFreeGb = primaryHost?.live?.disk_free_gb ?? primaryHost?.latest_disk_free_gb ?? sum.host.disk_min_free_gb ?? null;
+                  const diskWarnPct = analytics.thresholds.host_disk_warn_pct ?? 85;
+                  const diskCritPct = analytics.thresholds.host_disk_crit_pct ?? 92;
+                  const diskWarnFree = analytics.thresholds.host_disk_warn_free_gb ?? 20;
+                  const diskCritFree = analytics.thresholds.host_disk_crit_free_gb ?? 10;
+                  const diskCrit = (diskPct != null && diskPct >= diskCritPct) || (diskFreeGb != null && diskFreeGb < diskCritFree);
+                  const diskWarn = (diskPct != null && diskPct >= diskWarnPct) || (diskFreeGb != null && diskFreeGb < diskWarnFree);
+                  const diskTone = diskCrit ? 'is-error' : diskWarn ? 'is-warn' : 'is-accent';
+                  return (
+                    <article className={`gcc-kpi-card ${diskTone}`}>
+                      <div className="gcc-kpi-head">
+                        <span><HardDrives size={15} />{t('系統磁碟', 'System Disk')}</span>
+                        {primaryHost?.max_disk_pct != null
+                          ? <code>{t('峰值', 'Peak')} {primaryHost.max_disk_pct.toFixed(0)}%</code>
+                          : (primaryHost?.avg_load_1m != null && <code>Load {primaryHost.avg_load_1m}</code>)}
+                      </div>
+                      <div className="gcc-kpi-val">
+                        <strong>{diskPct != null ? diskPct.toFixed(1) : '—'}</strong>
+                        <span>{diskPct != null ? '%' : ''}</span>
+                      </div>
+                      <p className="gcc-kpi-sub">
+                        {diskFreeGb != null
+                          ? t(`可用 ${diskFreeGb.toFixed(1)} GiB`, `${diskFreeGb.toFixed(1)} GiB free`)
+                          : t('磁碟空間使用率', 'Disk usage')}
+                        {primaryHost?.avg_load_1m != null ? ` · Load ${primaryHost.avg_load_1m}` : ''}
+                      </p>
+                    </article>
+                  );
+                })()}
               </div>
 
-              {/* CPU & RAM Timeline Chart */}
+              {/* CPU, RAM & Disk Timeline Chart */}
               <section className="gcc-panel gcc-energy-card">
                 <div className="gcc-panel-head">
-                  <h2>{t('CPU 與記憶體走勢', 'CPU & RAM Timeline')}</h2>
+                  <h2>{t('CPU、記憶體與磁碟走勢', 'CPU, RAM & Disk Timeline')}</h2>
                 </div>
                 <div className="gcc-energy-card-body">
                   <HardwareTelemetryChart
@@ -617,7 +638,18 @@ export function HardwareHistoryPanel({ nodes }: { nodes: Node[] }) {
                             <span>CPU <b>{h.avg_cpu_pct ?? '—'}% / {h.max_cpu_pct ?? '—'}%</b></span>
                             <span>RAM <b>{h.avg_ram_pct ?? '—'}% / {h.max_ram_pct ?? '—'}%</b></span>
                             {h.avg_cpu_temp_c != null && <span>{t('CPU 溫度', 'CPU Temp')} <b>{h.avg_cpu_temp_c}°C</b></span>}
-                            {h.latest_disk_pct != null && <span><HardDrives size={12} /> <b>{h.latest_disk_pct}%</b></span>}
+                            {(h.live?.disk_percent ?? h.latest_disk_pct) != null && (() => {
+                              const dp = h.live?.disk_percent ?? h.latest_disk_pct!;
+                              const df = h.live?.disk_free_gb ?? h.latest_disk_free_gb ?? null;
+                              const isCrit = dp >= (analytics.thresholds.host_disk_crit_pct ?? 92) || (df != null && df < (analytics.thresholds.host_disk_crit_free_gb ?? 10));
+                              const isWarn = dp >= (analytics.thresholds.host_disk_warn_pct ?? 85) || (df != null && df < (analytics.thresholds.host_disk_warn_free_gb ?? 20));
+                              return (
+                                <span className={isCrit ? 'gcc-sched-err' : isWarn ? 'gcc-sched-warn' : undefined}>
+                                  <HardDrives size={12} /> <b>{dp.toFixed(1)}%</b>
+                                  {df != null ? ` (${df.toFixed(1)} GiB)` : ''}
+                                </span>
+                              );
+                            })()}
                             {h.avg_load_1m != null && <span>Load <b>{h.avg_load_1m}</b></span>}
                           </div>
                         </div>

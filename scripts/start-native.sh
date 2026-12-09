@@ -12,17 +12,7 @@ run=$state/run
 logs=$state/logs
 mkdir -p "$run" "$logs"
 
-if [[ ! -f .env ]]; then
-  umask 077
-  cp .env.example .env
-  python3 - <<'PY'
-from pathlib import Path
-import secrets
-p = Path('.env')
-p.write_text(p.read_text().replace('replace-with-random-password', secrets.token_hex(24)).replace('replace-with-random-agent-token', secrets.token_hex(32)))
-PY
-  umask 022
-fi
+python3 scripts/ensure_env.py
 set -a; source .env; set +a
 WEB_PORT=${WEB_PORT:-5180} API_PORT=${API_PORT:-8088} DB_PORT=${DB_PORT:-5440} MCP_PORT=${MCP_PORT:-8090}
 POSTGRES_DB=${POSTGRES_DB:-inference} POSTGRES_USER=${POSTGRES_USER:-inference}

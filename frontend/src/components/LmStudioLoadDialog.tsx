@@ -2,9 +2,14 @@ import React, { useEffect, useRef, useState } from 'react';
 import { ArrowCounterClockwise, DownloadSimple, Shuffle, SlidersHorizontal, X } from '@phosphor-icons/react';
 import type { LmStudioLoadConfig, LoadedModel, Node } from '../api';
 import { useI18n } from '../i18n';
+import { MtpDownloadDialog } from './MtpDownloadDialog';
+import { missingLmStudioMtpForLoad, type MtpPrerequisite } from './mtpDownload';
 
 const CTX_PRESETS = [2048, 4096, 8192, 16384, 32768, 65536];
 const BATCH_PRESETS = [128, 256, 512, 1024, 2048];
+const PARALLEL_PRESETS = [1, 2, 4, 8];
+const CACHE_REUSE_PRESETS = [0, 128, 256, 512];
+const CACHE_RAM_PRESETS = [0, 2048, 4096, 8192];
 
 type TriBool = 'default' | 'on' | 'off';
 
@@ -32,6 +37,10 @@ export function formatLoadConfigSummary(cfg?: LmStudioLoadConfig | null): string
   if (cfg.flash_attention === false) tags.push('No FA');
   if (cfg.kv_cache_quantization) tags.push(`KV ${cfg.kv_cache_quantization}`);
   if (cfg.offload_kv_cache_to_gpu === false) tags.push('KV→RAM');
+  if (typeof cfg.mtp_draft_tokens === 'number' && cfg.mtp_draft_tokens > 0) tags.push(`MTP ×${cfg.mtp_draft_tokens}`);
+  if (typeof cfg.parallel_slots === 'number' && cfg.parallel_slots > 1) tags.push(`×${cfg.parallel_slots} parallel`);
+  if (cfg.prompt_cache === true) tags.push(typeof cfg.cache_reuse === 'number' && cfg.cache_reuse > 0 ? `KV reuse ${cfg.cache_reuse}` : 'KV cache');
+  if (cfg.prompt_cache === false) tags.push('No KV cache');
   if (typeof cfg.eval_batch_size === 'number') tags.push(`batch ${cfg.eval_batch_size}`);
   return tags;
 }
@@ -59,6 +68,10 @@ export function LmStudioLoadDialog({
   const initialCfg = resident?.load_config || {};
   const gpus = (node.metrics.gpus || []).filter((g): g is typeof g & { index: number } => typeof g.index === 'number');
   const canPickGpu = gpus.length > 1 && node.metrics.lmstudio?.gpu_placement_supported !== false;
+  const runtime = node.metrics.lmstudio;
+  const isTextModel = !node.model_catalog?.some(model => model.id === modelId && model.model_type !== 'llm');
+  const canConfigureMtp = isTextModel && (runtime?.backend === 'direct_llama' ||
+    (runtime?.backend === 'lmstudio_app' && runtime.gpu_placement_supported === true));
   const maxCtx = maxContextLength && maxContextLength >= 256 ? Math.min(262144, maxContextLength) : 131072;
 
   const [contextLength, setContextLength] = useState<string>(
@@ -75,6 +88,18 @@ export function LmStudioLoadDialog({
   });
   const [evalBatchSize, setEvalBatchSize] = useState<string>(
     initialCfg.eval_batch_size ? String(initialCfg.eval_batch_size) : ''
+  );
+  const [parallelSlots, setParallelSlots] = useState<string>(
+    initialCfg.parallel_slots ? String(initialCfg.parallel_slots) : ''
+  );
+  const [mtpDownload, setMtpDownload] = useState<MtpPrerequisite | null>(null);
+  const [mtpDraftTokens, setMtpDraftTokens] = useState(initialCfg.mtp_draft_tokens?.toString() ?? '');
+  const [promptCache, setPromptCache] = useState<TriBool>(() => boolToTri(initialCfg.prompt_cache));
+  const [cacheReuse, setCacheReuse] = useState<string>(
+    initialCfg.cache_reuse != null ? String(initialCfg.cache_reuse) : ''
+  );
+  const [kvCacheRamMb, setKvCacheRamMb] = useState<string>(
+    initialCfg.kv_cache_ram_mb != null ? String(initialCfg.kv_cache_ram_mb) : ''
   );
   const [flashAttention, setFlashAttention] = useState<TriBool>(() => boolToTri(initialCfg.flash_attention));
   const [offloadKvCache, setOffloadKvCache] = useState<TriBool>(() => boolToTri(initialCfg.offload_kv_cache_to_gpu));
@@ -99,6 +124,11 @@ export function LmStudioLoadDialog({
     setGpuOffloadPct(100);
     setSelectedGpus([]);
     setEvalBatchSize('');
+    setParallelSlots('');
+    setMtpDraftTokens('');
+    setPromptCache('default');
+    setCacheReuse('');
+    setKvCacheRamMb('');
     setFlashAttention('default');
     setOffloadKvCache('default');
     setKvQuant('');
@@ -119,6 +149,21 @@ export function LmStudioLoadDialog({
     if (Number.isFinite(parsedBatch) && parsedBatch >= 16) {
       cfg.eval_batch_size = Math.min(8192, parsedBatch);
     }
+    const parsedParallel = parseInt(parallelSlots, 10);
+    if (Number.isFinite(parsedParallel) && parsedParallel >= 1) {
+      cfg.parallel_slots = Math.min(16, parsedParallel);
+    }
+    if (canConfigureMtp && mtpDraftTokens.trim()) cfg.mtp_draft_tokens = Number(mtpDraftTokens);
+    const pc = triToBool(promptCache);
+    if (pc !== undefined) cfg.prompt_cache = pc;
+    const parsedReuse = parseInt(cacheReuse, 10);
+    if (cacheReuse.trim() !== '' && Number.isFinite(parsedReuse) && parsedReuse >= 0) {
+      cfg.cache_reuse = Math.min(8192, parsedReuse);
+    }
+    const parsedRam = parseInt(kvCacheRamMb, 10);
+    if (kvCacheRamMb.trim() !== '' && Number.isFinite(parsedRam) && parsedRam >= 0) {
+      cfg.kv_cache_ram_mb = Math.min(65536, parsedRam);
+    }
     const fa = triToBool(flashAttention);
     if (fa !== undefined) cfg.flash_attention = fa;
     const kv = triToBool(offloadKvCache);
@@ -131,6 +176,11 @@ export function LmStudioLoadDialog({
     const parsedSeed = parseInt(seed, 10);
     if (seed.trim() !== '' && Number.isFinite(parsedSeed) && parsedSeed >= 0) {
       cfg.seed = Math.min(2147483647, parsedSeed);
+    }
+    const missingMtp = missingLmStudioMtpForLoad(node, modelId, cfg);
+    if (missingMtp) {
+      setMtpDownload(missingMtp);
+      return;
     }
     const targetGpus = canPickGpu && gpuOffloadPct > 0 && selectedGpus.length > 0 ? selectedGpus : null;
     onApply(targetGpus, !!resident, cfg);
@@ -166,6 +216,7 @@ export function LmStudioLoadDialog({
   );
 
   return (
+    <>
     <dialog
       ref={ref}
       className="gcc-dialog gcc-lms-load-dialog"
@@ -305,6 +356,112 @@ export function LmStudioLoadDialog({
 
               <div className="gcc-param-control">
                 <div className="gcc-param-head">
+                  <span>{t('並發批次槽數 (Parallel Slots)', 'Parallel Batch Slots')}</span>
+                  <small>{parallelSlots ? t(`${parallelSlots} 請求同時推論`, `${parallelSlots} concurrent slots`) : t('預設 (1，單請求)', 'Default (1, sequential)')}</small>
+                </div>
+                <input
+                  type="number"
+                  min={1}
+                  max={16}
+                  step={1}
+                  placeholder={t('預設 (1)', 'Default (1)')}
+                  value={parallelSlots}
+                  onChange={e => setParallelSlots(e.target.value)}
+                  disabled={busy}
+                />
+                <div className="gcc-chip-row">
+                  {PARALLEL_PRESETS.map(val => (
+                    <button
+                      key={val}
+                      type="button"
+                      className={`gcc-param-chip${parseInt(parallelSlots, 10) === val ? ' is-active' : ''}`}
+                      onClick={() => setParallelSlots(String(val))}
+                      disabled={busy}
+                    >{val}×</button>
+                  ))}
+                </div>
+              </div>
+
+              {canConfigureMtp && (
+                <label className="gcc-param-control">
+                  <div className="gcc-param-head">
+                    <span>{t('MTP 草稿 token 數', 'MTP Draft Tokens')}</span>
+                    <small>{t('需模型內嵌 MTP。留空沿用預設，0 關閉。', 'Requires a model with built-in MTP. Blank uses defaults, 0 disables.')}</small>
+                  </div>
+                  <input type="number" min={0} max={32} step={1} placeholder="2"
+                    value={mtpDraftTokens} onChange={e => setMtpDraftTokens(e.target.value)} disabled={busy} />
+                </label>
+              )}
+
+              {renderTri(
+                t('KV 前綴快取 (Prompt Cache)', 'KV Prompt Cache'),
+                t('預設開啟，復用共用前綴降低 TTFT', 'On by default; reuses shared prefixes'),
+                promptCache,
+                setPromptCache,
+              )}
+
+              {promptCache !== 'off' && (
+                <>
+                  <div className="gcc-param-control">
+                    <div className="gcc-param-head">
+                      <span>{t('KV 復用區塊 (Cache Reuse)', 'KV Cache Reuse Chunk')}</span>
+                      <small>{cacheReuse !== '' ? `${cacheReuse} tokens` : t('預設 (256)', 'Default (256)')}</small>
+                    </div>
+                    <input
+                      type="number"
+                      min={0}
+                      max={8192}
+                      step={64}
+                      placeholder={t('預設 (256)', 'Default (256)')}
+                      value={cacheReuse}
+                      onChange={e => setCacheReuse(e.target.value)}
+                      disabled={busy}
+                    />
+                    <div className="gcc-chip-row">
+                      {CACHE_REUSE_PRESETS.map(val => (
+                        <button
+                          key={val}
+                          type="button"
+                          className={`gcc-param-chip${cacheReuse !== '' && parseInt(cacheReuse, 10) === val ? ' is-active' : ''}`}
+                          onClick={() => setCacheReuse(String(val))}
+                          disabled={busy}
+                        >{val === 0 ? t('停用', 'Off') : val}</button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="gcc-param-control">
+                    <div className="gcc-param-head">
+                      <span>{t('KV RAM 快取 (MiB)', 'KV Prompt Cache RAM (MiB)')}</span>
+                      <small>{kvCacheRamMb !== '' ? `${kvCacheRamMb} MiB` : t('預設 (4096 MiB)', 'Default (4096 MiB)')}</small>
+                    </div>
+                    <input
+                      type="number"
+                      min={0}
+                      max={65536}
+                      step={512}
+                      placeholder={t('預設 (4096)', 'Default (4096)')}
+                      value={kvCacheRamMb}
+                      onChange={e => setKvCacheRamMb(e.target.value)}
+                      disabled={busy}
+                    />
+                    <div className="gcc-chip-row">
+                      {CACHE_RAM_PRESETS.map(val => (
+                        <button
+                          key={val}
+                          type="button"
+                          className={`gcc-param-chip${kvCacheRamMb !== '' && parseInt(kvCacheRamMb, 10) === val ? ' is-active' : ''}`}
+                          onClick={() => setKvCacheRamMb(String(val))}
+                          disabled={busy}
+                        >{val === 0 ? '0' : `${val / 1024}G`}</button>
+                      ))}
+                    </div>
+                  </div>
+                </>
+              )}
+
+              <div className="gcc-param-control">
+                <div className="gcc-param-head">
                   <span>{t('批次大小 (Eval Batch Size)', 'Eval Batch Size')}</span>
                   <small>{evalBatchSize || t('預設 (512)', 'Default (512)')}</small>
                 </div>
@@ -401,5 +558,7 @@ export function LmStudioLoadDialog({
         </div>
       </form>
     </dialog>
+    {mtpDownload && <MtpDownloadDialog hostId={node.id} hostName={node.name} prerequisite={mtpDownload} onClose={() => setMtpDownload(null)} />}
+    </>
   );
 }

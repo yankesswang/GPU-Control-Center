@@ -21,7 +21,17 @@ from .placement import (
     normalize_lmstudio_load_config,
     sort_comfyui_models,
 )
-from .runtimes import ExecutionUncertain
+from .comfyui_guard import (
+    ComfyAdaptivePlan,
+    ComfyClientInputError,
+    adaptive_comfyui_enabled,
+    is_comfyui_oom_error,
+    plan_comfyui_candidates,
+    select_best_comfyui_gpu,
+)
+from .context_guard import clamp_max_tokens, estimate_prompt_tokens
+from .runtimes import ExecutionUncertain, MtpPrerequisiteError, apply_openai_reasoning_controls
+from .vram_handoff import estimate_idle_llama_vram_by_gpu, maybe_handoff_vram
 
 _UNSET = object()
 
@@ -123,6 +133,51 @@ def _default_sdk_client(base_url: str):
     return lms.Client(lmstudio_api_host(base_url))
 
 
+# LM Studio 0.4 uses the llama-specific keys. Newer engines use the shared load schema.
+_LMSTUDIO_MTP_KEYS = (
+    ('llm.load.speculativeDecoding.draftMtp', 'llm.load.speculativeDecoding.draftMaxTokens'),
+    ('llm.load.llama.speculativeDecoding.draftMtp', 'llm.load.llama.speculativeDecoding.draftMtpMaxTokens'),
+)
+
+
+def _lmstudio_sdk_load_mtp(namespace, model: str, load_config: dict, draft_tokens: int):
+    # lmstudio-python 1.5's typed config omits these fields. Use its existing load channel
+    # with the engine's KV config, keeping the SDK's connection and result handling.
+    from lmstudio._kv_config import load_config_to_kv_config_stack
+    from lmstudio._sdk_models import LlmChannelLoadModelCreationParameter, LlmLoadModelConfig
+    from lmstudio.json_api import _ModelLoadingEndpoint
+
+    class MtpLoadEndpoint(_ModelLoadingEndpoint):
+        _API_ENDPOINT = 'loadModel'
+        _NOTICE_PREFIX = 'Model load'
+
+    stack = load_config_to_kv_config_stack(load_config, LlmLoadModelConfig).to_dict()
+    fields = stack['layers'][0]['config']['fields']
+    for enabled_key, tokens_key in _LMSTUDIO_MTP_KEYS:
+        fields.append({'key': enabled_key, 'value': draft_tokens > 0})
+        if draft_tokens:
+            fields.append({'key': tokens_key, 'value': draft_tokens})
+    params = LlmChannelLoadModelCreationParameter._from_api_dict({
+        'modelKey': model, 'identifier': model, 'loadConfigStack': stack,
+    })
+    with namespace._create_channel(MtpLoadEndpoint(model, params)) as channel:
+        return channel.wait_for_result().identifier
+
+
+def _lmstudio_sdk_read_mtp(namespace, identifier: str) -> int | None:
+    from lmstudio._sdk_models import LlmRpcGetLoadConfigParameter
+    from lmstudio.json_api import _model_spec_to_api_dict
+
+    params = LlmRpcGetLoadConfigParameter._from_api_dict({'specifier': _model_spec_to_api_dict(identifier)})
+    config = namespace.remote_call('getLoadConfig', params)
+    fields = {field['key']: field.get('value') for field in config.get('fields', [])}
+    for enabled_key, tokens_key in _LMSTUDIO_MTP_KEYS:
+        if fields.get(enabled_key) is True:
+            draft_tokens = fields.get(tokens_key)
+            return draft_tokens if type(draft_tokens) is int and draft_tokens > 0 else None
+    return 0 if any(fields.get(enabled_key) is False for enabled_key, _ in _LMSTUDIO_MTP_KEYS) else None
+
+
 def _lmstudio_sdk_details(lmstudio_url: str, available_gpu_indices: list[int], sdk_client_factory=None):
     factory = sdk_client_factory or _default_sdk_client
     details = {}
@@ -136,10 +191,18 @@ def _lmstudio_sdk_details(lmstudio_url: str, available_gpu_indices: list[int], s
                 ident = getattr(handle, 'identifier', None) or info.get('identifier')
                 if not ident:
                     continue
+                load_config = normalize_lmstudio_load_config(cfg)
+                if info.get('type') == 'llm':
+                    try:
+                        draft_tokens = _lmstudio_sdk_read_mtp(sdk_client.llm, ident)
+                    except Exception:
+                        draft_tokens = None
+                    if draft_tokens is not None:
+                        load_config = {**(load_config or {}), 'mtp_draft_tokens': draft_tokens}
                 details[ident] = {
                     'model_path': info.get('path'),
                     'configured_placement': normalize_lmstudio_gpu_config(cfg, available_gpu_indices),
-                    'load_config': normalize_lmstudio_load_config(cfg),
+                    'load_config': load_config,
                 }
         return details, True
     except Exception:
@@ -283,7 +346,14 @@ def control_lmstudio(
         catalog, before = lmstudio_inventory(client)
         spec = next((m for m in catalog if m['runtime_model'] == model), None)
         model_type = spec['model_type'] if spec else 'llm'
-        existing = [m for m in before['loaded_models'] if m['name'] == model]
+        mtp_tokens = (raw_load_config or {}).get('mtp_draft_tokens')
+        use_sdk = sdk_client_factory is not None or lmstudio_url is not None
+        if action == 'load' and mtp_tokens is not None:
+            if model_type != 'llm':
+                raise RuntimeError('LM Studio MTP 只支援相容的文字生成模型。')
+            if not use_sdk:
+                raise RuntimeError('透過 GPU Control Center 設定原生 MTP 需要 LM Studio SDK 連線。')
+        existing = [m for m in before['loaded_models'] if m['name'] == model or m.get('instance_id') == model]
         if action == 'load' and existing and (replace or target_gpus is not None or bool(raw_load_config)):
             report(status='running', runtime_state={'phase': 'unloading'}, message='正在卸載既有實例以套用新的載入配置。')
             for instance in existing:
@@ -298,7 +368,6 @@ def control_lmstudio(
             else:
                 raise ExecutionUncertain('LM Studio 既有實例尚未卸載完成，保留工作槽。')
         if action == 'load' and not existing:
-            use_sdk = sdk_client_factory is not None or lmstudio_url is not None
             if target_gpus is not None and not use_sdk:
                 raise RuntimeError('LM Studio SDK 未啟用，無法指定 GPU 載入。')
             if use_sdk:
@@ -312,11 +381,25 @@ def control_lmstudio(
                 try:
                     with factory(lmstudio_url or '') as sdk_client:
                         namespace = sdk_client.embedding if model_type == 'embedding' else sdk_client.llm
-                        namespace.load_new_instance(model, instance_identifier=model, ttl=None, config=load_cfg)
+                        if mtp_tokens is None:
+                            namespace.load_new_instance(model, instance_identifier=model, ttl=None, config=load_cfg)
+                        else:
+                            ident = _lmstudio_sdk_load_mtp(namespace, model, load_cfg, mtp_tokens)
+                            if _lmstudio_sdk_read_mtp(namespace, ident) != mtp_tokens:
+                                namespace.unload(ident)
+                                raise ValueError('LM Studio 未確認所要求的 MTP 載入設定。')
                 except Exception as exc:
                     exc_name = type(exc).__name__
+                    if mtp_tokens and 'ServerError' in exc_name:
+                        reason = str(exc).lower()
+                        if 'bundled supported mtp head' in reason or 'does not contain mtp layers' in reason:
+                            raise MtpPrerequisiteError('model', str(exc)) from exc
+                        if 'mtp' in reason and any(word in reason for word in ('engine protocol', 'runtime does not support', 'engine does not support')):
+                            raise MtpPrerequisiteError('engine', str(exc)) from exc
                     if 'ServerError' in exc_name or isinstance(exc, ValueError):
                         raise RuntimeError(f'LM Studio 載入模型失敗：{exc}') from exc
+                    if mtp_tokens is not None:
+                        raise ExecutionUncertain(f'透過 LM Studio SDK 設定 MTP 時連線異常，保留工作槽：{exc}') from exc
                     if target_gpus is None and not replace:
                         # Fallback to REST API when no explicit GPU placement was requested.
                         response = client.post(
@@ -343,14 +426,14 @@ def control_lmstudio(
             for instance in existing:
                 response = client.post('/api/v1/models/unload', json={'instance_id': instance['instance_id']}, timeout=180)
                 response.raise_for_status()
-        for _ in range(20):
+        for attempt in range(20):
             _, inventory = lmstudio_inventory(
                 client,
                 lmstudio_url=lmstudio_url,
                 available_gpu_indices=available_gpu_indices,
                 sdk_client_factory=sdk_client_factory,
             )
-            matched = [m for m in inventory['loaded_models'] if m['name'] == model]
+            matched = [m for m in inventory['loaded_models'] if m['name'] == model or m.get('instance_id') == model]
             loaded = bool(matched)
             if loaded == (action == 'load'):
                 result = {'runtime': 'lmstudio', 'model': model, 'model_action': action, 'loaded': loaded}
@@ -363,17 +446,35 @@ def control_lmstudio(
                         result['load_config'] = matched[0]['load_config']
                     elif raw_load_config:
                         result['load_config'] = raw_load_config
+                    if mtp_tokens is not None:
+                        result.setdefault('load_config', {})['mtp_draft_tokens'] = mtp_tokens
                 report(status='completed', progress=100, runtime_state={'phase': 'completed'},
                        message=f"LM Studio 模型已{'載入' if loaded else '卸載'}。",
                        result=result)
                 return
+            if action == 'unload' and matched and attempt in (3, 9):
+                for instance in matched:
+                    response = client.post('/api/v1/models/unload', json={'instance_id': instance['instance_id']}, timeout=180)
+                    response.raise_for_status()
             time.sleep(.5)
         raise ExecutionUncertain('LM Studio 常駐狀態尚未符合操作，保留工作槽。')
     except (httpx.RequestError, ValueError, KeyError, TypeError) as exc:
         raise ExecutionUncertain('無法確認 LM Studio 模型操作結果，保留工作槽。') from exc
 
 
-def generate_lmstudio(client, job, report):
+def lmstudio_response_format(response_format: dict) -> dict:
+    """Map OpenAI `json_object` mode onto `json_schema`, which both backends behind this path accept.
+
+    The LM Studio app rejects `json_object` ("'response_format.type' must be 'json_schema' or 'text'"), while the
+    agent-managed llama-server accepts both; requests are routed to either, so send the common form.
+    """
+    if response_format.get('type') != 'json_object':
+        return response_format
+    schema = response_format.get('schema') if isinstance(response_format.get('schema'), dict) else {'type': 'object'}
+    return {'type': 'json_schema', 'json_schema': {'name': 'json_object', 'strict': False, 'schema': schema}}
+
+
+def generate_lmstudio(client, job, report, *, cache_prompt: bool | None = None, context_length: int | None = None):
     model = job['model'].split(':', 1)[1]
     params = job.get('parameters', {})
     raw_messages = params.get('messages')
@@ -389,13 +490,24 @@ def generate_lmstudio(client, job, report):
         if isinstance(system_prompt, str) and system_prompt.strip():
             messages.append({'role': 'system', 'content': system_prompt.strip()})
         messages.append({'role': 'user', 'content': params['prompt']})
+    requested_max_tokens = int(params.get('max_tokens', 256))
+    est_prompt_tokens, _ = estimate_prompt_tokens(params)
+    effective_max_tokens, clamped_from = clamp_max_tokens(
+        requested_max_tokens,
+        est_prompt_tokens,
+        context_length,
+    )
     payload = {
         'model': model,
         'messages': messages,
         'stream': True,
         'stream_options': {'include_usage': True},
-        'max_tokens': params.get('max_tokens', 256),
+        'max_tokens': effective_max_tokens,
     }
+    if isinstance(params.get('cache_prompt'), bool):
+        payload['cache_prompt'] = params['cache_prompt']
+    elif cache_prompt is not None:
+        payload['cache_prompt'] = cache_prompt
     for float_key in ('temperature', 'top_p', 'min_p', 'repeat_penalty', 'presence_penalty', 'frequency_penalty'):
         raw_val = params.get(float_key)
         if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
@@ -413,14 +525,25 @@ def generate_lmstudio(client, job, report):
             payload['stop'] = stops
     response_format = params.get('response_format')
     if isinstance(response_format, dict) and response_format:
-        payload['response_format'] = response_format
-    reasoning_effort = params.get('reasoning_effort')
-    if isinstance(reasoning_effort, str) and reasoning_effort.strip():
-        payload['reasoning_effort'] = reasoning_effort.strip()
+        payload['response_format'] = lmstudio_response_format(response_format)
+    raw_tools = params.get('tools')
+    if isinstance(raw_tools, list) and raw_tools:
+        payload['tools'] = raw_tools
+        if params.get('tool_choice') is not None:
+            payload['tool_choice'] = params['tool_choice']
+        if isinstance(params.get('parallel_tool_calls'), bool):
+            payload['parallel_tool_calls'] = params['parallel_tool_calls']
+    apply_openai_reasoning_controls(payload, params)
+    if (payload.get('chat_template_kwargs') or {}).get('enable_thinking') is False:
+        # The LM Studio app ignores chat_template_kwargs and only stops thinking on reasoning_effort="none"
+        # (it rejects "off"); without it a reasoning model spends max_tokens thinking and returns no content.
+        # The agent-managed llama-server accepts "none" as well.
+        payload['reasoning_effort'] = 'none'
 
     raw_timeout = params.get('timeout_seconds', 180)
     if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool) and raw_timeout > 0:
-        timeout_s = max(10.0, min(600.0, float(raw_timeout)))
+        # Long-form generation (a whole-transcript note) can stream for well over 10 minutes.
+        timeout_s = max(10.0, min(1800.0, float(raw_timeout)))
     else:
         timeout_s = 180.0
 
@@ -428,11 +551,19 @@ def generate_lmstudio(client, job, report):
     if ack.get('status') == 'cancelling':
         report(status='cancelled', message='尚未送出 LM Studio 推論，已取消。')
         return
+    from .openai_runtimes import _finalize_tool_calls, _merge_stream_tool_calls
     text, thinking, chunks, tokens = '', '', 0, None
+    prompt_tokens = None
+    cached_tokens: int | None = None
+    tool_calls_acc: dict[int, dict] = {}
+    finish_reason = None
     started = last = time.monotonic()
+    first_token_at: float | None = None
     done, cancel = False, False
     try:
         with client.stream('POST', '/v1/chat/completions', json=payload, timeout=httpx.Timeout(timeout_s, connect=5)) as response:
+            if response.is_error:
+                response.read()  # buffer the error body so the agent can report its detail
             response.raise_for_status()
             for line in response.iter_lines():
                 if time.monotonic() - started > timeout_s:
@@ -447,13 +578,33 @@ def generate_lmstudio(client, job, report):
                 if part.get('error'):
                     raise RuntimeError(str(part['error']))
                 for choice in part.get('choices', []):
+                    if isinstance(choice.get('finish_reason'), str):
+                        finish_reason = choice['finish_reason']
                     delta = choice.get('delta', {})
                     text += delta.get('content') or ''
                     thinking += delta.get('reasoning_content') or ''
-                    if delta.get('content') or delta.get('reasoning_content'):
+                    tc_piece = delta.get('tool_calls')
+                    if tc_piece:
+                        _merge_stream_tool_calls(tool_calls_acc, tc_piece)
+                    if delta.get('content') or delta.get('reasoning_content') or tc_piece:
+                        if first_token_at is None:
+                            first_token_at = time.monotonic()
                         chunks += 1
-                if part.get('usage'):
-                    tokens = part['usage'].get('completion_tokens')
+                usage = part.get('usage')
+                if isinstance(usage, dict):
+                    tokens = usage.get('completion_tokens')
+                    if isinstance(usage.get('prompt_tokens'), int):
+                        prompt_tokens = usage.get('prompt_tokens')
+                    p_details = usage.get('prompt_tokens_details')
+                    if isinstance(p_details, dict):
+                        raw_cached = p_details.get('cached_tokens')
+                        if isinstance(raw_cached, int) and not isinstance(raw_cached, bool) and raw_cached >= 0:
+                            cached_tokens = max(cached_tokens or 0, raw_cached)
+                timings = part.get('timings')
+                if isinstance(timings, dict):
+                    raw_cache_n = timings.get('cache_n')
+                    if isinstance(raw_cache_n, int) and not isinstance(raw_cache_n, bool) and raw_cache_n >= 0:
+                        cached_tokens = max(cached_tokens or 0, raw_cache_n)
                 if time.monotonic() - last > .5:
                     ack = report(status='running', runtime_state={'phase': 'generating', 'text': text, 'thinking': thinking, 'chunks_received': chunks})
                     cancel = cancel or ack.get('status') == 'cancelling'
@@ -463,18 +614,41 @@ def generate_lmstudio(client, job, report):
     if not done:
         raise ExecutionUncertain('LM Studio 未回報串流完成，保留工作槽。')
     elapsed_s = max(0.001, time.monotonic() - started)
+    final_tool_calls = _finalize_tool_calls(tool_calls_acc)
+    effective_finish_reason = finish_reason or ('tool_calls' if final_tool_calls else 'stop')
     state = {'phase': 'cancelled' if cancel else 'completed', 'text': text, 'thinking': thinking}
+    if final_tool_calls:
+        state['tool_calls'] = final_tool_calls
     if tokens is not None:
         state['tokens_generated'] = tokens
     result = {
+        'simulated': False,
         'runtime': 'lmstudio',
         'model': model,
         'text': text,
         'thinking': thinking,
+        'finish_reason': effective_finish_reason,
+        'prompt_tokens': prompt_tokens,
+        'completion_tokens': tokens,
         'tokens_generated': tokens,
         'total_duration_ms': round(elapsed_s * 1000),
+        'ttft_ms': round((first_token_at - started) * 1000, 1) if first_token_at is not None else None,
         'residency_policy': 'managed_by_lmstudio',
     }
+    if final_tool_calls:
+        result['tool_calls'] = final_tool_calls
+    if cached_tokens is not None:
+        result['cached_tokens'] = cached_tokens
+        if isinstance(prompt_tokens, int) and prompt_tokens > 0:
+            result['cache_hit_ratio'] = round(min(1.0, cached_tokens / prompt_tokens), 3)
+    if clamped_from is not None:
+        result['max_tokens_clamped_from'] = clamped_from
+        result['max_tokens_effective'] = effective_max_tokens
+    if isinstance(params.get('_context_truncated'), dict) and params['_context_truncated'].get('truncated'):
+        result['context_truncated'] = True
+        result['context_truncation'] = params['_context_truncated']
+    if isinstance(params.get('_adaptive_context'), dict) and params['_adaptive_context'].get('adapted'):
+        result['adaptive_context'] = params['_adaptive_context']
     if isinstance(tokens, int) and tokens > 0:
         result['tokens_per_second'] = round(tokens / elapsed_s, 2)
     report(status='cancelled' if cancel else 'completed', progress=100, runtime_state=state,
@@ -614,6 +788,30 @@ def comfyui_supports_gpu_select(client) -> bool:
     return comfyui_select_device_options(client) is not None
 
 
+def comfyui_supports_gpu_preload(client) -> bool:
+    """Check whether ComfyUI exposes the GCCLoadToGPU node for real VRAM preloading."""
+    try:
+        response = client.get('/object_info/GCCLoadToGPU', timeout=2)
+        if response.status_code != 200:
+            return False
+        payload = response.json()
+        return isinstance(payload, dict) and 'GCCLoadToGPU' in payload
+    except (httpx.HTTPError, ValueError, TypeError):
+        return False
+
+
+def comfyui_supports_tiled_vae(client) -> bool:
+    """Check whether ComfyUI exposes the built-in VAEDecodeTiled node for low-VRAM high-res decoding."""
+    try:
+        response = client.get('/object_info/VAEDecodeTiled', timeout=2)
+        if response.status_code != 200:
+            return False
+        payload = response.json()
+        return isinstance(payload, dict) and 'VAEDecodeTiled' in payload
+    except (httpx.HTTPError, ValueError, TypeError):
+        return False
+
+
 def _infer_comfyui_clip_type(model_name: str, explicit_clip_type: str | None = None) -> str:
     if isinstance(explicit_clip_type, str) and explicit_clip_type.strip():
         return explicit_clip_type.strip()
@@ -716,7 +914,17 @@ def comfyui_catalog_from_snapshot(snapshot: dict) -> list[dict]:
     return catalog
 
 
-def control_comfyui(client, job, report):
+def control_comfyui(
+    client,
+    job,
+    report,
+    *,
+    host_metrics_snapshot: dict | None = None,
+    llama_manager=None,
+    ollama_url: str | None = None,
+    remote: bool = False,
+    on_model_evicted=None,
+):
     """Load (preload into ComfyUI cache) or unload (POST /free) ComfyUI models."""
     model = job['model'].split(':', 1)[1]
     params = job.get('parameters', {})
@@ -731,6 +939,24 @@ def control_comfyui(client, job, report):
         if action == 'unload':
             response = client.post('/free', json={'unload_models': True, 'free_memory': True}, timeout=30)
             response.raise_for_status()
+            for attempt in range(10):
+                telemetry = comfyui_loaded_models_telemetry(client)
+                if telemetry is not None:
+                    if not telemetry:
+                        break
+                else:
+                    try:
+                        stats = client.get('/system_stats', timeout=5)
+                        stats.raise_for_status()
+                        devs = stats.json().get('devices') or []
+                        if not any((d.get('torch_vram_total') or 0) > 0 for d in devs if isinstance(d, dict)):
+                            break
+                    except (httpx.HTTPError, ValueError, TypeError):
+                        break
+                if attempt == 3:
+                    retry_resp = client.post('/free', json={'unload_models': True, 'free_memory': True}, timeout=30)
+                    retry_resp.raise_for_status()
+                time.sleep(0.4)
             report(
                 status='completed', progress=100, runtime_state={'phase': 'completed'},
                 message='ComfyUI 已卸載快取模型並釋放顯存。',
@@ -741,6 +967,7 @@ def control_comfyui(client, job, report):
         # Discover which loadable folder owns this file.
         loader_node = None
         is_clip_loader = False
+        is_unet_loader = False
         clip_type = None
         clip_device = None
         applied_weight_dtype = None
@@ -779,24 +1006,37 @@ def control_comfyui(client, job, report):
                     else:
                         if folder == 'diffusion_models':
                             applied_weight_dtype = weight_dtype
+                            is_unet_loader = True
                         loader_node = {'class_type': spec[0], 'inputs': spec[1]}
                     break
             except (httpx.HTTPError, ValueError, TypeError):
                 continue
         if loader_node is None:
-            raise RuntimeError(f'在 ComfyUI 的可載入模型目錄中找不到 {model}。')
+            raise ComfyClientInputError(f'在 ComfyUI 的可載入模型目錄中找不到 {model}。')
 
         if replace:
             report(status='running', runtime_state={'phase': 'unloading'}, message='正在先清除 ComfyUI 既有快取模型。')
             free_res = client.post('/free', json={'unload_models': True, 'free_memory': True}, timeout=30)
             free_res.raise_for_status()
 
+        sink_class = 'GCCLoadToGPU' if comfyui_supports_gpu_preload(client) else 'PreviewAny'
+        auto_gpu_reason = None
+        selected_gpu_idx = target_gpus[0] if (isinstance(target_gpus, list) and target_gpus) else None
+
+        def _build_control_wf(node_spec: dict, dev_str: str | None) -> dict:
+            if is_clip_loader or not dev_str or dev_str in ('default', 'gpu:0 (default)'):
+                return {
+                    '1': node_spec,
+                    '2': {'class_type': sink_class, 'inputs': {'source': ['1', 0]}},
+                }
+            return {
+                '1': node_spec,
+                '2': {'class_type': 'SelectModelDevice', 'inputs': {'model': ['1', 0], 'device': dev_str}},
+                '3': {'class_type': sink_class, 'inputs': {'source': ['2', 0]}},
+            }
+
         if is_clip_loader:
             target_device = 'default'
-            workflow = {
-                '1': loader_node,
-                '2': {'class_type': 'PreviewAny', 'inputs': {'source': ['1', 0]}},
-            }
         elif target_gpus:
             requested_device = f'gpu:{target_gpus[0]}'
             device_options = comfyui_select_device_options(client)
@@ -804,76 +1044,126 @@ def control_comfyui(client, job, report):
                 raise RuntimeError('此 ComfyUI 服務不支援 SelectModelDevice 節點，無法指定目標 GPU。')
             if not device_options or requested_device in device_options:
                 target_device = requested_device
-                workflow = {
-                    '1': loader_node,
-                    '2': {'class_type': 'SelectModelDevice', 'inputs': {'model': ['1', 0], 'device': target_device}},
-                    '3': {'class_type': 'PreviewAny', 'inputs': {'source': ['2', 0]}},
-                }
             elif target_gpus == [0] and not any(opt.startswith('gpu:') for opt in device_options):
                 target_device = 'gpu:0 (default)'
-                workflow = {
-                    '1': loader_node,
-                    '2': {'class_type': 'PreviewAny', 'inputs': {'source': ['1', 0]}},
-                }
             else:
-                raise RuntimeError(
+                raise ComfyClientInputError(
                     f'此 ComfyUI 服務的 SelectModelDevice 不支援目標裝置 {requested_device}（可用選項：{", ".join(device_options)}）。'
                 )
         else:
             target_device = 'default'
-            workflow = {
-                '1': loader_node,
-                '2': {'class_type': 'PreviewAny', 'inputs': {'source': ['1', 0]}},
-            }
+            if (
+                adaptive_comfyui_enabled()
+                and isinstance(host_metrics_snapshot, dict)
+                and len(host_metrics_snapshot.get('gpus') or []) >= 2
+            ):
+                dev_opts = comfyui_select_device_options(client)
+                auto_dev, auto_idx, auto_reason = select_best_comfyui_gpu(host_metrics_snapshot, dev_opts)
+                if auto_dev is not None:
+                    target_device = auto_dev
+                    selected_gpu_idx = auto_idx
+                    auto_gpu_reason = auto_reason
 
-        submit = client.post('/prompt', json={'prompt': workflow}, timeout=30)
-        submit.raise_for_status()
-        submit_body = submit.json()
-        if submit_body.get('node_errors'):
-            raise RuntimeError(f"ComfyUI 拒絕載入流程：{json.dumps(submit_body['node_errors'], ensure_ascii=False)[:300]}")
-        prompt_id = submit_body.get('prompt_id')
-        if not prompt_id:
-            raise ExecutionUncertain('ComfyUI 未回傳 prompt_id，無法確認模型是否載入。')
+        adaptive_load_note: dict | None = {'auto_selected_gpu': True, 'reason': auto_gpu_reason} if auto_gpu_reason else None
+        for attempt in range(2):
+            workflow = _build_control_wf(loader_node, target_device)
+            submit = client.post('/prompt', json={'prompt': workflow}, timeout=30)
+            submit.raise_for_status()
+            submit_body = submit.json()
+            if submit_body.get('node_errors'):
+                raise ComfyClientInputError(
+                    f"ComfyUI 拒絕載入流程：{json.dumps(submit_body['node_errors'], ensure_ascii=False)[:300]}"
+                )
+            prompt_id = submit_body.get('prompt_id')
+            if not prompt_id:
+                raise ExecutionUncertain('ComfyUI 未回傳 prompt_id，無法確認模型是否載入。')
 
-        started = time.monotonic()
-        while time.monotonic() - started < 180:
-            hist_res = client.get('/history/' + quote(str(prompt_id), safe=''), timeout=10)
-            hist_res.raise_for_status()
-            history = hist_res.json()
-            entry = history.get(prompt_id) if isinstance(history, dict) else None
-            if isinstance(entry, dict):
-                status_info = entry.get('status') or {}
-                status_str = status_info.get('status_str')
-                if status_str == 'success' or status_info.get('completed') is True:
+            started = time.monotonic()
+            oom_error_text = None
+            while time.monotonic() - started < 180:
+                hist_res = client.get('/history/' + quote(str(prompt_id), safe=''), timeout=10)
+                hist_res.raise_for_status()
+                history = hist_res.json()
+                entry = history.get(prompt_id) if isinstance(history, dict) else None
+                if isinstance(entry, dict):
+                    status_info = entry.get('status') or {}
+                    status_str = status_info.get('status_str')
                     if status_str == 'error':
-                        raise RuntimeError(f'ComfyUI 載入模型失敗：{status_info}')
-                    result = {
-                        'runtime': 'comfyui',
-                        'model': model,
-                        'model_action': 'load',
-                        'loaded': True,
-                        'prompt_id': prompt_id,
-                        'target_device': target_device,
-                        'cache_mode': 'comfyui_prompt_cache',
-                    }
-                    if target_gpus is not None:
-                        result['requested_gpu_indices'] = target_gpus
-                    if is_clip_loader and clip_type:
-                        result['clip_type'] = clip_type
-                    if is_clip_loader and clip_device:
-                        result['clip_device'] = clip_device
-                    if applied_weight_dtype:
-                        result['weight_dtype'] = applied_weight_dtype
-                    report(
-                        status='completed', progress=100, runtime_state={'phase': 'completed'},
-                        message=f'ComfyUI 模型已預載至快取（目標 {target_device}）。',
-                        result=result,
+                        err_text = json.dumps(status_info, ensure_ascii=False)[:300]
+                        if attempt == 0 and adaptive_comfyui_enabled() and is_comfyui_oom_error(err_text):
+                            oom_error_text = err_text
+                            break
+                        raise RuntimeError(f'ComfyUI 載入模型失敗：{err_text}')
+                    if status_str == 'success' or status_info.get('completed') is True:
+                        result = {
+                            'runtime': 'comfyui',
+                            'model': model,
+                            'model_action': 'load',
+                            'loaded': True,
+                            'prompt_id': prompt_id,
+                            'target_device': target_device,
+                            'cache_mode': 'comfyui_vram' if sink_class == 'GCCLoadToGPU' else 'comfyui_prompt_cache',
+                        }
+                        if target_gpus is not None:
+                            result['requested_gpu_indices'] = target_gpus
+                        if is_clip_loader and clip_type:
+                            result['clip_type'] = clip_type
+                        if is_clip_loader and clip_device:
+                            result['clip_device'] = clip_device
+                        if applied_weight_dtype:
+                            result['weight_dtype'] = applied_weight_dtype
+                        if adaptive_load_note:
+                            result['adaptive_comfyui'] = adaptive_load_note
+                        report(
+                            status='completed', progress=100, runtime_state={'phase': 'completed'},
+                            message=f'ComfyUI 模型已預載至快取（目標 {target_device}）。',
+                            result=result,
+                        )
+                        return
+                time.sleep(0.5)
+            else:
+                raise ExecutionUncertain('ComfyUI 模型載入逾時，尚未取得完成確認，保留工作槽。')
+
+            # OOM recovery on first attempt: free ComfyUI cache + idle local LLMs, downgrade precision if eligible.
+            if oom_error_text is not None:
+                try:
+                    client.post('/free', json={'unload_models': True, 'free_memory': True}, timeout=30)
+                except httpx.HTTPError:
+                    pass
+                evicted_llms: list[str] = []
+                if not remote and (llama_manager is not None or ollama_url):
+                    handoff = maybe_handoff_vram(
+                        'comfyui',
+                        ollama_url=ollama_url or '',
+                        comfyui_url='',
+                        remote=False,
+                        report=report,
+                        llama_manager=llama_manager,
+                        target_gpu_indices=[selected_gpu_idx] if selected_gpu_idx is not None else None,
+                        force_on_pressure=True,
                     )
-                    return
-                if status_str == 'error':
-                    raise RuntimeError(f'ComfyUI 載入模型失敗：{json.dumps(status_info, ensure_ascii=False)[:300]}')
-            time.sleep(0.5)
-        raise ExecutionUncertain('ComfyUI 模型載入逾時，尚未取得完成確認，保留工作槽。')
+                    evicted_llms = list(handoff.get('unloaded_models') or []) + list(handoff.get('unloaded_direct_llama') or [])
+                    if evicted_llms and callable(on_model_evicted):
+                        on_model_evicted()
+                downgrade_note = '釋放顯存快取後重試'
+                if is_unet_loader and applied_weight_dtype == 'default':
+                    applied_weight_dtype = 'fp8_e4m3fn'
+                    loader_node = {'class_type': 'UNETLoader', 'inputs': {'unet_name': model, 'weight_dtype': 'fp8_e4m3fn'}}
+                    downgrade_note = '顯存不足，自動釋放快取並改以 fp8_e4m3fn 重新載入'
+                elif is_clip_loader and clip_device != 'cpu':
+                    clip_device = 'cpu'
+                    loader_node = {
+                        'class_type': 'CLIPLoader',
+                        'inputs': {'clip_name': model, 'type': clip_type, 'device': 'cpu'},
+                    }
+                    downgrade_note = '顯存不足，自動釋放快取並將 CLIP 卸載至 CPU 記憶體重新載入'
+                adaptive_load_note = {
+                    'adapted': True,
+                    'oom_recovered': True,
+                    'evicted_idle_llms': evicted_llms,
+                    'reason': downgrade_note,
+                }
+                report(status='running', runtime_state={'phase': 'loading'}, message=f'ComfyUI 預載顯存不足：{downgrade_note}。')
     except (httpx.RequestError, ValueError, KeyError, TypeError) as exc:
         raise ExecutionUncertain('無法確認 ComfyUI 模型操作結果，保留工作槽。') from exc
 
@@ -892,6 +1182,10 @@ def _guess_image_mime(filename: str) -> str:
         return 'image/webp'
     if low.endswith('.gif'):
         return 'image/gif'
+    if low.endswith('.mp4'):
+        return 'video/mp4'
+    if low.endswith('.webm'):
+        return 'video/webm'
     return 'image/png'
 
 
@@ -924,7 +1218,9 @@ def build_comfyui_txt2img_workflow(
     loader_kind: str = 'checkpoint',
     clip_name: str | None = None,
     clip_type: str | None = None,
+    clip_device: str | None = None,
     vae_name: str | None = None,
+    use_tiled_vae: bool = False,
 ) -> dict:
     """Build a standard ComfyUI API prompt graph for txt2img / img2img generation.
 
@@ -933,13 +1229,19 @@ def build_comfyui_txt2img_workflow(
     """
     if loader_kind in ('diffusion', 'diffusion_gguf'):
         if not clip_name:
-            raise RuntimeError('使用 Diffusion / GGUF 模型生圖需要選擇對應的 Text Encoder (CLIP)。')
+            raise ComfyClientInputError('使用 Diffusion / GGUF 模型生圖需要選擇對應的 Text Encoder (CLIP)。')
         if not vae_name:
-            raise RuntimeError('使用 Diffusion / GGUF 模型生圖需要選擇對應的 VAE。')
+            raise ComfyClientInputError('使用 Diffusion / GGUF 模型生圖需要選擇對應的 VAE。')
         raw_weight_dtype = params.get('weight_dtype')
         weight_dtype = (
             raw_weight_dtype
             if isinstance(raw_weight_dtype, str) and raw_weight_dtype in ('default', 'fp8_e4m3fn', 'fp8_e4m3fn_fast', 'fp8_e5m2')
+            else 'default'
+        )
+        raw_clip_dev = clip_device if clip_device is not None else params.get('clip_device')
+        effective_clip_device = (
+            raw_clip_dev
+            if isinstance(raw_clip_dev, str) and raw_clip_dev in ('default', 'cpu')
             else 'default'
         )
         effective_clip_type = _infer_comfyui_clip_type(clip_name, clip_type or params.get('clip_type'))
@@ -951,7 +1253,7 @@ def build_comfyui_txt2img_workflow(
             ),
             '12': {
                 'class_type': 'CLIPLoader',
-                'inputs': {'clip_name': clip_name, 'type': effective_clip_type, 'device': 'default'},
+                'inputs': {'clip_name': clip_name, 'type': effective_clip_type, 'device': effective_clip_device},
             },
             '13': {
                 'class_type': 'VAELoader',
@@ -1060,13 +1362,24 @@ def build_comfyui_txt2img_workflow(
             'denoise': _num_param(params, 'denoise', default_denoise),
         },
     }
-    workflow['7'] = {
-        'class_type': 'VAEDecode',
-        'inputs': {
-            'samples': ['6', 0],
-            'vae': vae_ref,
-        },
-    }
+    if use_tiled_vae:
+        workflow['7'] = {
+            'class_type': 'VAEDecodeTiled',
+            'inputs': {
+                'samples': ['6', 0],
+                'vae': vae_ref,
+                'tile_size': 512,
+                'overlap': 64,
+            },
+        }
+    else:
+        workflow['7'] = {
+            'class_type': 'VAEDecode',
+            'inputs': {
+                'samples': ['6', 0],
+                'vae': vae_ref,
+            },
+        }
     workflow['8'] = {
         'class_type': 'SaveImage',
         'inputs': {
@@ -1159,8 +1472,225 @@ def _upload_comfyui_image(client, filename: str, raw_b64_or_data_url: str) -> st
     return f'{subfolder}/{uploaded_name}' if subfolder else uploaded_name
 
 
-def generate_comfyui(client, job, report, *, upload_artifact=None):
-    """Execute real ComfyUI txt2img/img2img or arbitrary workflow jobs through central scheduling."""
+WORKFLOW_MAX_TIMEOUT_S = 3600.0
+
+
+def comfyui_workflow_required_models(workflow) -> list[str]:
+    """GCC capability ids (`comfyui:<file>`) of the diffusion/checkpoint models a workflow loads.
+
+    Agents advertise exactly these as capabilities, so the scheduler only places the workflow on hosts that
+    have its weights instead of on any ComfyUI host.
+    """
+    return sorted({
+        f"comfyui:{m['name']}" for m in extract_comfyui_models_from_prompt(workflow)
+        if m.get('role') in ('checkpoint', 'diffusion', 'diffusion_gguf', 'unet')
+    })
+
+
+class _ComfyExecutionOom(RuntimeError):
+    """Internal signal raised when ComfyUI fails mid-run with a GPU/VRAM OOM error."""
+
+
+def _collect_comfyui_output_items(entry: dict, *, limit: int = 8) -> list[dict]:
+    items: list[dict] = []
+    outputs = entry.get('outputs') or {}
+    if not isinstance(outputs, dict):
+        return items
+    for node_out in outputs.values():
+        if not isinstance(node_out, dict):
+            continue
+        for media_key in ('images', 'gifs', 'videos'):
+            media_list = node_out.get(media_key)
+            if not isinstance(media_list, list):
+                continue
+            for item in media_list:
+                if len(items) >= limit:
+                    return items
+                if isinstance(item, dict) and isinstance(item.get('filename'), str) and item['filename']:
+                    items.append(item)
+    return items
+
+
+def _execute_comfyui_prompt(
+    client,
+    workflow: dict,
+    *,
+    client_id: str,
+    task_type: str,
+    timeout_s: float,
+    started: float,
+    report,
+    progress_base: int = 5,
+    progress_span: int = 85,
+    status_message: str = 'ComfyUI 已排程流程，正在生成影像。',
+) -> tuple[str | None, dict | None, bool]:
+    """Submit one prompt graph to ComfyUI and poll until completion, cancellation, or error.
+
+    Returns `(prompt_id, completed_entry, cancelled)`.
+    Raises `ComfyClientInputError` on HTTP 4xx / `node_errors`, `_ComfyExecutionOom` on
+    CUDA/VRAM OOM errors, `RuntimeError` on other execution errors, or `ExecutionUncertain`
+    on transport/timeout failures.
+    """
+    try:
+        submit = client.post('/prompt', json={'prompt': workflow, 'client_id': client_id}, timeout=30)
+        if submit.status_code >= 400:
+            detail = ''
+            try:
+                err_body = submit.json()
+                if isinstance(err_body, dict):
+                    detail = json.dumps(err_body.get('node_errors') or err_body.get('error') or err_body, ensure_ascii=False)[:300]
+            except ValueError:
+                detail = (submit.text or '')[:300]
+            err_cls = ComfyClientInputError if 400 <= submit.status_code < 500 else RuntimeError
+            raise err_cls(f'ComfyUI 拒絕執行流程（HTTP {submit.status_code}）：{detail}')
+        submit_body = submit.json()
+    except (httpx.RequestError, ValueError) as exc:
+        raise ExecutionUncertain('ComfyUI 提交流程連線異常，無法確認是否已開始執行，保留工作槽。') from exc
+
+    if isinstance(submit_body, dict) and submit_body.get('node_errors'):
+        raise ComfyClientInputError(
+            f"ComfyUI 拒絕執行流程：{json.dumps(submit_body['node_errors'], ensure_ascii=False)[:300]}"
+        )
+    prompt_id = submit_body.get('prompt_id') if isinstance(submit_body, dict) else None
+    if not prompt_id:
+        raise ExecutionUncertain('ComfyUI 未回傳 prompt_id，無法確認流程是否已開始執行。')
+
+    ack = report(
+        status='running',
+        progress=progress_base,
+        runtime_state={'phase': 'generating', 'prompt_id': prompt_id, 'task_type': task_type},
+        message=status_message,
+    )
+    cancel_requested = ack.get('status') == 'cancelling'
+    interrupt_sent = False
+    if cancel_requested:
+        try:
+            client.post('/interrupt', timeout=10)
+            interrupt_sent = True
+        except httpx.HTTPError:
+            pass
+
+    completed_entry = None
+    last_report = time.monotonic()
+    while time.monotonic() - started < timeout_s:
+        try:
+            hist_res = client.get('/history/' + quote(str(prompt_id), safe=''), timeout=15)
+            hist_res.raise_for_status()
+            history = hist_res.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            raise ExecutionUncertain('ComfyUI 執行期間連線中斷，無法確認生成是否停止，保留工作槽。') from exc
+
+        entry = history.get(prompt_id) if isinstance(history, dict) else None
+        if isinstance(entry, dict):
+            status_info = entry.get('status') or {}
+            status_str = status_info.get('status_str')
+            if cancel_requested:
+                report(
+                    status='cancelled',
+                    message='ComfyUI 已確認流程停止，已取消。',
+                    runtime_state={'phase': 'cancelled', 'prompt_id': prompt_id, 'task_type': task_type},
+                )
+                return prompt_id, None, True
+            if status_str == 'error':
+                err_detail = json.dumps(status_info.get('messages') or status_info, ensure_ascii=False)[:300]
+                if is_comfyui_oom_error(err_detail):
+                    raise _ComfyExecutionOom(f'ComfyUI 顯存不足（OOM）：{err_detail}')
+                raise RuntimeError(f'ComfyUI 生成失敗：{err_detail}')
+            if status_str == 'success' or status_info.get('completed') is True:
+                completed_entry = entry
+                break
+
+        if cancel_requested:
+            if not interrupt_sent:
+                try:
+                    client.post('/interrupt', timeout=10)
+                    interrupt_sent = True
+                except httpx.HTTPError:
+                    pass
+            try:
+                q_res = client.get('/queue', timeout=10)
+                if q_res.status_code == 200:
+                    q_data = q_res.json()
+                    if isinstance(q_data, dict):
+                        running_ids = {
+                            str(item[1]) for item in (q_data.get('queue_running') or [])
+                            if isinstance(item, list) and len(item) >= 2
+                        }
+                        pending_ids = {
+                            str(item[1]) for item in (q_data.get('queue_pending') or [])
+                            if isinstance(item, list) and len(item) >= 2
+                        }
+                        if str(prompt_id) in pending_ids:
+                            try:
+                                client.post('/queue', json={'delete': [str(prompt_id)]}, timeout=10)
+                            except httpx.HTTPError:
+                                pass
+                        elif str(prompt_id) not in running_ids:
+                            report(
+                                status='cancelled',
+                                message='ComfyUI 已確認中斷並停止執行。',
+                                runtime_state={'phase': 'cancelled', 'prompt_id': prompt_id, 'task_type': task_type},
+                            )
+                            return prompt_id, None, True
+            except (httpx.HTTPError, ValueError, TypeError):
+                pass
+
+        if time.monotonic() - last_report >= 1.0:
+            elapsed = time.monotonic() - started
+            est_progress = min(
+                progress_base + progress_span,
+                progress_base + int(elapsed / max(10.0, timeout_s) * progress_span),
+            )
+            ack = report(
+                status='running',
+                progress=est_progress,
+                runtime_state={'phase': 'generating', 'prompt_id': prompt_id, 'task_type': task_type},
+            )
+            if ack.get('status') == 'cancelling':
+                cancel_requested = True
+                if not interrupt_sent:
+                    try:
+                        client.post('/interrupt', timeout=10)
+                        interrupt_sent = True
+                    except httpx.HTTPError:
+                        pass
+            last_report = time.monotonic()
+        time.sleep(0.5)
+
+    if completed_entry is None:
+        raise ExecutionUncertain(f'ComfyUI 生成超過 {int(timeout_s)} 秒，尚未取得完成確認，保留工作槽。')
+
+    if cancel_requested:
+        report(
+            status='cancelled',
+            message='ComfyUI 已確認流程停止，已取消。',
+            runtime_state={'phase': 'cancelled', 'prompt_id': prompt_id, 'task_type': task_type},
+        )
+        return prompt_id, None, True
+
+    return prompt_id, completed_entry, False
+
+
+def generate_comfyui(
+    client,
+    job,
+    report,
+    *,
+    upload_artifact=None,
+    host_metrics_snapshot: dict | None = None,
+    llama_manager=None,
+    ollama_url: str | None = None,
+    remote: bool = False,
+    on_model_evicted=None,
+):
+    """Execute real ComfyUI txt2img/img2img or arbitrary workflow jobs through central scheduling.
+
+    Hardware-aware features (when enabled via `GCC_ADAPTIVE_COMFYUI`, default on):
+    - Multi-GPU hosts automatically pick the healthiest non-display GPU via `SelectModelDevice`.
+    - Tight VRAM automatically applies zero/low-impact mitigations: `VAEDecodeTiled`, idle LLM
+      VRAM eviction (`direct_llama` + Ollama), split CLIP CPU offload, `fp8_e4m3fn`, sequential
+      sub-batch splitting (preserving total requested image count & resolution), and OOM retry.
+    """
     params = job.get('parameters') or {}
     raw_task_type = params.get('task_type')
     if raw_task_type in ('image_generate', 'comfy_workflow'):
@@ -1185,16 +1715,97 @@ def generate_comfyui(client, job, report, *, upload_artifact=None):
     resolved_model = model_name
     seed: int | None = None
 
+    raw_timeout = params.get('timeout_seconds', 300)
+    # Video workflows (e.g. MiniMax H3 FL2VA at 720p) take ~15 min per clip; plain image jobs stay at 10 min.
+    max_timeout = WORKFLOW_MAX_TIMEOUT_S if task_type == 'comfy_workflow' else 600.0
+    if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool) and raw_timeout > 0:
+        timeout_s = max(30.0, min(max_timeout, float(raw_timeout)))
+    else:
+        timeout_s = 300.0
+
+    started = time.monotonic()
+    client_id = f"gcc-{job.get('id', 'job')}"
+    evicted_llms: list[str] = []
+    eviction_done = False
+
+    def _evict_idle_llms_on_pressure(gpu_indices: list[int] | None = None) -> list[str]:
+        nonlocal eviction_done
+        if eviction_done or remote or (llama_manager is None and not ollama_url):
+            return []
+        eviction_done = True
+        handoff = maybe_handoff_vram(
+            'comfyui',
+            ollama_url=ollama_url or '',
+            comfyui_url='',
+            remote=False,
+            report=report,
+            llama_manager=llama_manager,
+            target_gpu_indices=gpu_indices,
+            force_on_pressure=True,
+        )
+        unloaded = list(handoff.get('unloaded_models') or []) + list(handoff.get('unloaded_direct_llama') or [])
+        if unloaded:
+            evicted_llms.extend(unloaded)
+            if callable(on_model_evicted):
+                on_model_evicted()
+        return unloaded
+
+    def _free_comfyui_vram() -> None:
+        try:
+            client.post('/free', json={'unload_models': True, 'free_memory': True}, timeout=30)
+        except httpx.HTTPError:
+            pass
+
+    adaptive_meta: dict | None = None
+    output_items: list[dict] = []
+    last_prompt_id: str | None = None
+
     if task_type == 'comfy_workflow':
         raw_workflow = params.get('workflow')
         if not isinstance(raw_workflow, dict) or not raw_workflow:
-            raise RuntimeError('ComfyUI workflow 必須為非空物件。')
+            raise ComfyClientInputError('ComfyUI workflow 必須為非空物件。')
         input_images = params.get('input_images')
         if isinstance(input_images, dict) and input_images:
             for fname, b64_val in input_images.items():
                 if isinstance(fname, str) and isinstance(b64_val, str):
                     _upload_comfyui_image(client, fname, b64_val)
         workflow = apply_workflow_overrides(raw_workflow, params.get('overrides'))
+
+        for attempt in range(2):
+            try:
+                last_prompt_id, completed_entry, cancelled = _execute_comfyui_prompt(
+                    client,
+                    workflow,
+                    client_id=client_id,
+                    task_type=task_type,
+                    timeout_s=timeout_s,
+                    started=started,
+                    report=report,
+                )
+                if cancelled:
+                    return
+                assert completed_entry is not None
+                output_items = _collect_comfyui_output_items(completed_entry, limit=8)
+                break
+            except _ComfyExecutionOom:
+                if attempt == 0 and adaptive_comfyui_enabled():
+                    _free_comfyui_vram()
+                    _evict_idle_llms_on_pressure()
+                    adaptive_meta = {
+                        'adapted': True,
+                        'tier': 'oom_free_retry',
+                        'oom_recovered': True,
+                        'evicted_idle_llms': list(evicted_llms),
+                        'reason': '自訂工作流發生顯存不足，已自動釋放快取與閒置本地 LLM 後重試',
+                    }
+                    report(
+                        status='running',
+                        progress=5,
+                        runtime_state={'phase': 'preparing', 'task_type': task_type},
+                        message='ComfyUI 顯存不足，已自動釋放顯存快取並重新執行工作流。',
+                    )
+                    continue
+                raise
     else:
         loader_kind = 'checkpoint'
         raw_model_type = params.get('model_type')
@@ -1272,193 +1883,211 @@ def generate_comfyui(client, job, report, *, upload_artifact=None):
                 in_name = f"gcc_in_{job.get('id', 'img')}.png"
             uploaded_input_image = _upload_comfyui_image(client, in_name, raw_input_image)
 
-        target_device = None
+        explicit_target_device = None
         gpu_index = params.get('gpu_index')
+        device_options: list[str] | None = None
         if gpu_index is not None:
             if isinstance(gpu_index, bool) or not isinstance(gpu_index, int) or gpu_index < 0:
-                raise RuntimeError('gpu_index 必須為非負整數。')
+                raise ComfyClientInputError('gpu_index 必須為非負整數。')
             requested_device = f'gpu:{gpu_index}'
             device_options = comfyui_select_device_options(client)
             if device_options is None:
                 raise RuntimeError('此 ComfyUI 服務不支援 SelectModelDevice 節點，無法指定目標 GPU。')
             if not device_options or requested_device in device_options:
-                target_device = requested_device
+                explicit_target_device = requested_device
             elif gpu_index == 0 and not any(opt.startswith('gpu:') for opt in device_options):
-                target_device = None
+                explicit_target_device = None
             else:
-                raise RuntimeError(
+                raise ComfyClientInputError(
                     f'此 ComfyUI 服務的 SelectModelDevice 不支援目標裝置 {requested_device}（可用選項：{", ".join(device_options)}）。'
                 )
 
-        wf_params = dict(params)
-        wf_params['seed'] = seed
-        workflow = build_comfyui_txt2img_workflow(
-            wf_params,
-            checkpoint_name,
-            uploaded_input_image=uploaded_input_image,
-            target_device=target_device,
-            loader_kind=loader_kind,
-            clip_name=resolved_clip_name,
-            clip_type=params.get('clip_type') if isinstance(params.get('clip_type'), str) else None,
-            vae_name=resolved_vae_name,
-        )
+        req_width = _int_param(params, 'width', 1024, minimum=64, maximum=4096)
+        req_height = _int_param(params, 'height', 1024, minimum=64, maximum=4096)
+        req_batch = _int_param(params, 'batch_size', 1, minimum=1, maximum=8)
+        raw_wd = params.get('weight_dtype')
+        explicit_wd = isinstance(raw_wd, str) and raw_wd in ('default', 'fp8_e4m3fn', 'fp8_e4m3fn_fast', 'fp8_e5m2')
+        req_wd = raw_wd if explicit_wd else 'default'
+        raw_cd = params.get('clip_device')
+        explicit_cd = isinstance(raw_cd, str) and raw_cd in ('default', 'cpu')
+        req_cd = raw_cd if explicit_cd else 'default'
+        allow_scale = params.get('allow_adaptive_scale') is not False
 
-    raw_timeout = params.get('timeout_seconds', 300)
-    if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool) and raw_timeout > 0:
-        timeout_s = max(30.0, min(600.0, float(raw_timeout)))
-    else:
-        timeout_s = 300.0
+        use_adaptive = adaptive_comfyui_enabled()
+        supports_tiled = False
+        idle_llm_map: dict[int, float] = {}
+        if use_adaptive and isinstance(host_metrics_snapshot, dict):
+            gpus_list = host_metrics_snapshot.get('gpus') if isinstance(host_metrics_snapshot.get('gpus'), list) else []
+            if gpu_index is None and len(gpus_list) >= 2:
+                device_options = comfyui_select_device_options(client)
+            # Only probe VAEDecodeTiled when host telemetry is present (avoids extra calls in minimal mock tests).
+            supports_tiled = comfyui_supports_tiled_vae(client)
+            idle_llm_map = estimate_idle_llama_vram_by_gpu(llama_manager, host_metrics_snapshot)
 
-    started = time.monotonic()
-    client_id = f"gcc-{job.get('id', 'job')}"
-    try:
-        submit = client.post('/prompt', json={'prompt': workflow, 'client_id': client_id}, timeout=30)
-        if submit.status_code >= 400:
-            detail = ''
-            try:
-                err_body = submit.json()
-                if isinstance(err_body, dict):
-                    detail = json.dumps(err_body.get('node_errors') or err_body.get('error') or err_body, ensure_ascii=False)[:300]
-            except ValueError:
-                detail = (submit.text or '')[:300]
-            raise RuntimeError(f'ComfyUI 拒絕執行流程（HTTP {submit.status_code}）：{detail}')
-        submit_body = submit.json()
-    except (httpx.RequestError, ValueError) as exc:
-        raise ExecutionUncertain('ComfyUI 提交流程連線異常，無法確認是否已開始執行，保留工作槽。') from exc
-
-    if isinstance(submit_body, dict) and submit_body.get('node_errors'):
-        raise RuntimeError(f"ComfyUI 拒絕執行流程：{json.dumps(submit_body['node_errors'], ensure_ascii=False)[:300]}")
-    prompt_id = submit_body.get('prompt_id') if isinstance(submit_body, dict) else None
-    if not prompt_id:
-        raise ExecutionUncertain('ComfyUI 未回傳 prompt_id，無法確認流程是否已開始執行。')
-
-    ack = report(
-        status='running',
-        progress=5,
-        runtime_state={'phase': 'generating', 'prompt_id': prompt_id, 'task_type': task_type},
-        message='ComfyUI 已排程流程，正在生成影像。',
-    )
-    cancel_requested = ack.get('status') == 'cancelling'
-    interrupt_sent = False
-    if cancel_requested:
-        try:
-            client.post('/interrupt', timeout=10)
-            interrupt_sent = True
-        except httpx.HTTPError:
-            pass
-
-    completed_entry = None
-    last_report = time.monotonic()
-    while time.monotonic() - started < timeout_s:
-        try:
-            hist_res = client.get('/history/' + quote(str(prompt_id), safe=''), timeout=15)
-            hist_res.raise_for_status()
-            history = hist_res.json()
-        except (httpx.HTTPError, ValueError) as exc:
-            raise ExecutionUncertain('ComfyUI 執行期間連線中斷，無法確認生成是否停止，保留工作槽。') from exc
-
-        entry = history.get(prompt_id) if isinstance(history, dict) else None
-        if isinstance(entry, dict):
-            status_info = entry.get('status') or {}
-            status_str = status_info.get('status_str')
-            if cancel_requested:
-                report(
-                    status='cancelled',
-                    message='ComfyUI 已確認流程停止，已取消。',
-                    runtime_state={'phase': 'cancelled', 'prompt_id': prompt_id, 'task_type': task_type},
-                )
-                return
-            if status_str == 'error':
-                err_detail = json.dumps(status_info.get('messages') or status_info, ensure_ascii=False)[:300]
-                raise RuntimeError(f'ComfyUI 生成失敗：{err_detail}')
-            if status_str == 'success' or status_info.get('completed') is True:
-                completed_entry = entry
-                break
-
-        if cancel_requested:
-            if not interrupt_sent:
-                try:
-                    client.post('/interrupt', timeout=10)
-                    interrupt_sent = True
-                except httpx.HTTPError:
-                    pass
-            try:
-                q_res = client.get('/queue', timeout=10)
-                if q_res.status_code == 200:
-                    q_data = q_res.json()
-                    if isinstance(q_data, dict):
-                        running_ids = {
-                            str(item[1]) for item in (q_data.get('queue_running') or [])
-                            if isinstance(item, list) and len(item) >= 2
-                        }
-                        pending_ids = {
-                            str(item[1]) for item in (q_data.get('queue_pending') or [])
-                            if isinstance(item, list) and len(item) >= 2
-                        }
-                        if str(prompt_id) in pending_ids:
-                            try:
-                                client.post('/queue', json={'delete': [str(prompt_id)]}, timeout=10)
-                            except httpx.HTTPError:
-                                pass
-                        elif str(prompt_id) not in running_ids:
-                            report(
-                                status='cancelled',
-                                message='ComfyUI 已確認中斷並停止執行。',
-                                runtime_state={'phase': 'cancelled', 'prompt_id': prompt_id, 'task_type': task_type},
-                            )
-                            return
-            except (httpx.HTTPError, ValueError, TypeError):
-                pass
-
-        if time.monotonic() - last_report >= 1.0:
-            elapsed = time.monotonic() - started
-            est_progress = min(90, 10 + int(elapsed / max(10.0, timeout_s) * 80))
-            ack = report(
-                status='running',
-                progress=est_progress,
-                runtime_state={'phase': 'generating', 'prompt_id': prompt_id, 'task_type': task_type},
+        if use_adaptive:
+            candidates = plan_comfyui_candidates(
+                width=req_width,
+                height=req_height,
+                batch_size=req_batch,
+                loader_kind=loader_kind,
+                model_name=checkpoint_name,
+                clip_name=resolved_clip_name,
+                requested_weight_dtype=req_wd,
+                requested_clip_device=req_cd,
+                explicit_weight_dtype=explicit_wd,
+                explicit_clip_device=explicit_cd,
+                explicit_gpu_index=gpu_index,
+                explicit_target_device=explicit_target_device,
+                host_metrics=host_metrics_snapshot,
+                device_options=device_options,
+                supports_tiled_vae=supports_tiled,
+                idle_llm_vram_by_gpu=idle_llm_map,
+                is_img2img=bool(uploaded_input_image),
+                allow_adaptive_scale=allow_scale,
             )
-            if ack.get('status') == 'cancelling':
-                cancel_requested = True
-                if not interrupt_sent:
-                    try:
-                        client.post('/interrupt', timeout=10)
-                        interrupt_sent = True
-                    except httpx.HTTPError:
-                        pass
-            last_report = time.monotonic()
-        time.sleep(0.5)
+        else:
+            candidates = [
+                ComfyAdaptivePlan(
+                    target_device=explicit_target_device,
+                    gpu_index=gpu_index,
+                    width=req_width,
+                    height=req_height,
+                    sub_batch_size=req_batch,
+                    requested_batch_size=req_batch,
+                    weight_dtype=req_wd,
+                    clip_device=req_cd,
+                    use_tiled_vae=False,
+                    evict_idle_llm=False,
+                    tier='optimal',
+                    estimated_vram_mb=0.0,
+                    reason='停用自動適配',
+                )
+            ]
 
-    if completed_entry is None:
-        raise ExecutionUncertain(f'ComfyUI 生成超過 {int(timeout_s)} 秒，尚未取得完成確認，保留工作槽。')
+        max_attempts = min(4, len(candidates))
+        oom_recovered = False
+        chosen_plan: ComfyAdaptivePlan = candidates[0]
+        for attempt_idx in range(max_attempts):
+            plan = candidates[attempt_idx]
+            chosen_plan = plan
+            if plan.evict_idle_llm:
+                _evict_idle_llms_on_pressure([plan.gpu_index] if plan.gpu_index is not None else None)
 
-    if cancel_requested:
-        report(
-            status='cancelled',
-            message='ComfyUI 已確認流程停止，已取消。',
-            runtime_state={'phase': 'cancelled', 'prompt_id': prompt_id, 'task_type': task_type},
-        )
-        return
+            is_split = plan.sub_batch_size < req_batch and not uploaded_input_image
+            sub_batches: list[tuple[int, int]] = []
+            if is_split:
+                rem = req_batch
+                offset = 0
+                while rem > 0:
+                    take = min(plan.sub_batch_size, rem)
+                    sub_batches.append((take, seed + offset))
+                    offset += take
+                    rem -= take
+            else:
+                sub_batches.append((req_batch, seed))
 
-    output_items = []
-    outputs = completed_entry.get('outputs') or {}
-    if isinstance(outputs, dict):
-        for node_out in outputs.values():
-            if not isinstance(node_out, dict):
-                continue
-            for media_key in ('images', 'gifs'):
-                media_list = node_out.get(media_key)
-                if not isinstance(media_list, list):
-                    continue
-                for item in media_list:
-                    if len(output_items) >= 8:
-                        break
-                    if isinstance(item, dict) and isinstance(item.get('filename'), str) and item['filename']:
-                        output_items.append(item)
-                if len(output_items) >= 8:
-                    break
-            if len(output_items) >= 8:
+            if attempt_idx == 0 and plan.tier != 'optimal':
+                report(
+                    status='running',
+                    progress=4,
+                    runtime_state={'phase': 'preparing', 'task_type': task_type},
+                    message=f'硬體自適應調整（{plan.tier}）：{plan.reason}。',
+                )
+
+            attempt_outputs: list[dict] = []
+            try:
+                total_runs = len(sub_batches)
+                for run_idx, (sub_b, run_seed) in enumerate(sub_batches):
+                    wf_params = dict(params)
+                    wf_params['seed'] = run_seed
+                    wf_params['width'] = plan.width
+                    wf_params['height'] = plan.height
+                    wf_params['batch_size'] = sub_b
+                    if loader_kind == 'diffusion':
+                        wf_params['weight_dtype'] = plan.weight_dtype
+                    workflow = build_comfyui_txt2img_workflow(
+                        wf_params,
+                        checkpoint_name,
+                        uploaded_input_image=uploaded_input_image,
+                        target_device=plan.target_device,
+                        loader_kind=loader_kind,
+                        clip_name=resolved_clip_name,
+                        clip_type=params.get('clip_type') if isinstance(params.get('clip_type'), str) else None,
+                        clip_device=plan.clip_device,
+                        vae_name=resolved_vae_name,
+                        use_tiled_vae=plan.use_tiled_vae,
+                    )
+                    seg_span = max(10, 85 // total_runs)
+                    seg_base = 5 + run_idx * seg_span
+                    msg = (
+                        f'ComfyUI 分段生成中（第 {run_idx + 1}/{total_runs} 批，每次 {sub_b} 張）。'
+                        if total_runs > 1
+                        else 'ComfyUI 已排程流程，正在生成影像。'
+                    )
+                    last_prompt_id, completed_entry, cancelled = _execute_comfyui_prompt(
+                        client,
+                        workflow,
+                        client_id=client_id,
+                        task_type=task_type,
+                        timeout_s=timeout_s,
+                        started=started,
+                        report=report,
+                        progress_base=seg_base,
+                        progress_span=seg_span,
+                        status_message=msg,
+                    )
+                    if cancelled:
+                        return
+                    assert completed_entry is not None
+                    attempt_outputs.extend(_collect_comfyui_output_items(completed_entry, limit=max(1, 8 - len(attempt_outputs))))
+                output_items = attempt_outputs[:8]
                 break
+            except _ComfyExecutionOom:
+                _free_comfyui_vram()
+                _evict_idle_llms_on_pressure([plan.gpu_index] if plan.gpu_index is not None else None)
+                if attempt_idx + 1 < max_attempts:
+                    oom_recovered = True
+                    nxt = candidates[attempt_idx + 1]
+                    report(
+                        status='running',
+                        progress=5,
+                        runtime_state={'phase': 'preparing', 'task_type': task_type},
+                        message=f'ComfyUI 顯存不足，已釋放快取並自動降階改採「{nxt.reason}」重試。',
+                    )
+                    continue
+                raise
+
+        was_adapted = (
+            oom_recovered
+            or chosen_plan.auto_selected_gpu
+            or chosen_plan.use_tiled_vae
+            or chosen_plan.sub_batch_size != req_batch
+            or chosen_plan.width != req_width
+            or chosen_plan.height != req_height
+            or chosen_plan.weight_dtype != req_wd
+            or chosen_plan.clip_device != req_cd
+            or bool(evicted_llms)
+        )
+        if was_adapted:
+            adaptive_meta = {
+                'adapted': True,
+                'tier': chosen_plan.tier,
+                'target_device': chosen_plan.target_device,
+                'gpu_index': chosen_plan.gpu_index,
+                'auto_selected_gpu': chosen_plan.auto_selected_gpu,
+                'requested_width': req_width,
+                'requested_height': req_height,
+                'effective_width': chosen_plan.width,
+                'effective_height': chosen_plan.height,
+                'requested_batch_size': req_batch,
+                'effective_sub_batch_size': chosen_plan.sub_batch_size,
+                'weight_dtype': chosen_plan.weight_dtype,
+                'clip_device': chosen_plan.clip_device,
+                'use_tiled_vae': chosen_plan.use_tiled_vae,
+                'oom_recovered': oom_recovered,
+                'evicted_idle_llms': list(evicted_llms),
+                'reason': chosen_plan.reason,
+            }
 
     images = []
     for item in output_items:
@@ -1491,24 +2120,27 @@ def generate_comfyui(client, job, report, *, upload_artifact=None):
             })
 
     total_duration_ms = round((time.monotonic() - started) * 1000)
+    final_result = {
+        'simulated': False,
+        'runtime': 'comfyui',
+        'task_type': task_type,
+        'model': resolved_model,
+        'prompt_id': last_prompt_id,
+        'seed': seed,
+        'images': images,
+        'total_duration_ms': total_duration_ms,
+    }
+    if adaptive_meta:
+        final_result['adaptive_comfyui'] = adaptive_meta
     report(
         status='completed',
         progress=100,
         runtime_state={
             'phase': 'completed',
-            'prompt_id': prompt_id,
+            'prompt_id': last_prompt_id,
             'image_count': len(images),
             'task_type': task_type,
         },
         message=f'ComfyUI 生成完成（輸出 {len(images)} 張影像）。',
-        result={
-            'simulated': False,
-            'runtime': 'comfyui',
-            'task_type': task_type,
-            'model': resolved_model,
-            'prompt_id': prompt_id,
-            'seed': seed,
-            'images': images,
-            'total_duration_ms': total_duration_ms,
-        },
+        result=final_result,
     )

@@ -176,16 +176,26 @@ export function HardwareTelemetryChart({
           </>
         )}
 
-        {/* System mode: Host CPU % & RAM % */}
+        {/* System mode: Host CPU %, RAM % & Disk % */}
         {mode === 'system' && (
           <>
+            <line x1={pad.left} x2={W - pad.right} y1={yFor(92)} y2={yFor(92)} stroke="var(--color-error)" strokeWidth="1" strokeDasharray="4 4" opacity="0.65" />
+            <text x={W - pad.right - 4} y={yFor(92) - 4} textAnchor="end" className="gcc-chart-ref-label" style={{ fill: 'var(--color-error)' }}>
+              DISK CRIT 92%
+            </text>
+            <line x1={pad.left} x2={W - pad.right} y1={yFor(85)} y2={yFor(85)} stroke="var(--color-warning)" strokeWidth="1" strokeDasharray="3 4" opacity="0.6" />
+            <text x={W - pad.right - 4} y={yFor(85) - 4} textAnchor="end" className="gcc-chart-ref-label is-warn">
+              DISK WARN 85%
+            </text>
             {n > 1 ? (
               <>
+                <path d={buildPath(p => p.avg_disk_pct)} fill="none" stroke="var(--color-warning)" strokeWidth="2.2" strokeLinejoin="round" />
                 <path d={buildPath(p => p.avg_ram_pct)} fill="none" stroke="var(--color-purple)" strokeWidth="2.2" strokeLinejoin="round" />
                 <path d={buildPath(p => p.avg_cpu_pct)} fill="none" stroke="var(--color-info)" strokeWidth="2.2" strokeLinejoin="round" />
               </>
             ) : (
               <>
+                {points[0].avg_disk_pct != null && <circle cx={xFor(0)} cy={yFor(points[0].avg_disk_pct)} r="5" fill="var(--color-warning)" />}
                 {points[0].avg_ram_pct != null && <circle cx={xFor(0)} cy={yFor(points[0].avg_ram_pct)} r="5" fill="var(--color-purple)" />}
                 {points[0].avg_cpu_pct != null && <circle cx={xFor(0)} cy={yFor(points[0].avg_cpu_pct)} r="5" fill="var(--color-info)" />}
               </>
@@ -254,6 +264,7 @@ export function HardwareTelemetryChart({
             <>
               <span><i style={{ background: 'var(--color-info)' }} />{t('主機 CPU (%)', 'Host CPU (%)')}</span>
               <span><i style={{ background: 'var(--color-purple)' }} />{t('系統 RAM (%)', 'Host RAM (%)')}</span>
+              <span><i style={{ background: 'var(--color-warning)' }} />{t('系統磁碟 (%)', 'System Disk (%)')}</span>
             </>
           )}
         </div>
@@ -283,6 +294,7 @@ export function HardwareTelemetryChart({
               <>
                 {hovered.avg_cpu_pct != null && <span>CPU <b>{hovered.avg_cpu_pct.toFixed(1)}%</b></span>}
                 {hovered.avg_ram_pct != null && <span>RAM <b>{hovered.avg_ram_pct.toFixed(1)}%</b></span>}
+                {hovered.avg_disk_pct != null && <span>{t('磁碟', 'Disk')} <b>{hovered.avg_disk_pct.toFixed(1)}%</b>{hovered.min_disk_free_gb != null ? ` (${hovered.min_disk_free_gb.toFixed(1)} GiB)` : ''}</span>}
                 <span>{hovered.samples} {t('樣本', 'samples')}</span>
               </>
             )}

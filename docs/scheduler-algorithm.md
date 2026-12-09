@@ -1,0 +1,212 @@
+# GPU Control Center 動態排程演算法規格書
+
+本文記錄 GPU Control Center（GCC）中央排程引擎的完整演算法、Hybrid 多卡槽模型、資源保護條件、評分公式與多機路由規則，對應實作位於 `backend/app/scheduler/` 與 `backend/app/routers/agent_api.py`。
+
+> **設計原則**：佇列所有權、槽位鎖定與任務狀態轉換完全集中於中央 API（PostgreSQL 交易內完成）；本機與遠端 Agent 只負責回報遙測並透過 `/api/agent/nodes/{node_id}/claim` 競爭認領任務。
+
+---
+
+## 1. 模組地圖
+
+| 檔案 | 職責 |
+| :--- | :--- |
+| `backend/app/scheduler/policy.py` | 7 種排程策略預設權重（`POLICY_PRESETS`）、SLA 級別與預設值 |
+| `backend/app/scheduler/node_state.py` | 節點健康度、單卡槽狀態（`GpuSlotInfo`）、真實閒置度、叢集算力歸一化、多服務公平負載 |
+| `backend/app/scheduler/throughput.py` | 歷史實測吞吐（24h 半衰期 tok/s）、Peak-EWMA TTFT（30m 半衰期）、硬體算力估算、雙層熔斷器 |
+| `backend/app/scheduler/cache.py` | 隱私保護 SHA-256 對話與提示詞前綴指紋（`session` / `p1024` / `turn1` / `p256` / `sys`） |
+| `backend/app/scheduler/evaluation.py` | 硬性阻擋檢查、單卡選卡與 RAM 預扣保護、多維度總分與 `node_fit_score` 計算 |
+| `backend/app/scheduler/dispatch.py` | 三階段認領流程、多機讓位（`yield`）、備援降級（`fallback`）、自動資源回收（`scheduler-recovery`） |
+| `backend/app/scheduler/insight.py` | 排程器即時狀態（`/api/scheduler/state`）、模擬派送（`/api/scheduler/simulate`）、等待原因解釋（`/api/jobs/{id}/explain`） |
+| `backend/app/routers/agent_api.py` | `/claim` 交易鎖、寫入 `assigned_gpu_index`、回傳 `assigned_gpu_uuid` 與 30 秒執行租約 |
+| `backend/app/runtime_autostart.py` | 遠端主機偏好推論引擎（LM Studio / Ollama）離線時透過 SSH 自動拉起 |
+
+---
+
+## 2. 排程總覽與三階段流程
+
+```mermaid
+flowchart TD
+    A["Agent 呼叫 POST /api/agent/nodes/{node_id}/claim"] --> B["DB 鎖定 Node (SELECT FOR UPDATE)<br/>快篩：離線 / 維護 / 獨占槽已滿 / 全卡已滿"]
+    B --> C["建立叢集快照<br/>(節點狀態、單卡槽、實測吞吐、熔斷、服務公平壓力)"]
+    C --> D["Stage 1：逐筆檢查排隊任務<br/>硬性 Blockers ＋ 單卡/整機 Guard Blockers"]
+    D -->|"無可跑且為模型層阻擋<br/>且無他機可跑主模型"| E["嘗試 fallback_models 降級評估"]
+    E --> F
+    D -->|"無硬性阻擋但觸發保護"| G["記錄 defer 決策並略過"]
+    D -->|"可執行"| F["Stage 2：計算總分<br/>S_total = S_task + S_node_fit"]
+    F --> H{"Stage 3：多機讓位檢查<br/>wait < 8s 且他機適配分高 >= 1.5 ?"}
+    H -->|"是"| I["記錄 yield 決策<br/>禮讓更佳主機認領"]
+    H -->|"否"| J["加入可執行候選清單"]
+    J --> K{"候選清單非空？"}
+    K -->|"是"| L["依 (model_action 優先, -S_total, created_at, id) 排序<br/>FOR UPDATE SKIP LOCKED 鎖定任務並指派 GPU"]
+    K -->|"否"| M["若本機完全空閒且因資源保護卡單<br/>檢查是否建立自動資源回收卸載任務"]
+```
+
+---
+
+## 3. 執行槽模型：Hybrid 混合鎖定（單卡並行 vs 主機獨占）
+
+為兼顧多卡吞吐與無法做硬隔離引擎的安全性，系統依任務是否能以獨立子行程綁定單一 GPU，區分兩種槽位模式：
+
+| 任務類型 | 槽位模式 | `Job.assigned_gpu_index` | 並行規則 |
+| :--- | :--- | :--- | :--- |
+| `dkol:minimax`（原生獨立 `systemd-run` 行程，非控制操作） | **單卡綁定（GPU-pinned）** | `0`, `1`, … | 只要主機無獨占任務、尚有健康空閒 GPU 且系統 RAM 足夠，可每卡並行 1 筆 |
+| 本機多卡 CUDA 上由 Agent 管理的直接 llama-server 推論 | **單卡綁定（GPU-pinned）** | `0`, `1`, … | 同一模型可在每張有足夠 VRAM 的空閒卡上各跑 1 筆，每卡重用自己的模型副本 |
+| 遠端多卡主機（無 LM Studio App，由 GCC 從 SSD 直接執行）的 `lmstudio:` 推論 | **單卡綁定（GPU-pinned）** | `0`, `1`, … | 與本機相同：放得進單卡的模型每卡各一份副本，不切層分散；同一主機 llama.cpp router 的請求只與副本競爭 VRAM，可同時執行 |
+| `dkol:qwen`（單筆需 `MemoryMax=28G` 系統記憶體） | **主機獨占（Host-exclusive）** | `NULL` | 需等主機上所有活躍任務結束（`holders == 0`），執行期間阻擋全機其他任務 |
+| 共用 Ollama / LM Studio / vLLM / llama.cpp / ComfyUI 與控制操作 | **主機槽** | `NULL` | 預設主機獨占，已載入且回報多個推論槽的 LLM 可併行同模型請求 |
+
+### 3.1 單卡選卡順序（`_pick_free_gpu_slot`）
+當 `dkol:minimax` 符合單卡綁定條件時：
+1. 若請求明確指定 `parameters.gpu_index`：只檢查該張卡（不存在回 `gpu_index_unknown`；已被占用回 `slot_occupied` 或 `unconfirmed_execution`）。
+2. 未指定時，從所有「未被活躍任務占用」且「通過單卡健康保護」的 GPU 中，依以下鍵值由小到大挑選最佳卡片：
+   1. **非顯示器輸出卡優先**（若 `protect_display_gpu = true` 且 `display_active = true` 排後）
+   2. **剩餘 VRAM 最多**（`-free_vram_mb`）
+   3. **溫度較低**（`temp_c`）
+   4. **GPU 編號較小**（`index`）
+3. 認領時將 `assigned_gpu_index` 寫入資料庫，並從 `node.metrics.gpus` 解析該卡的 `uuid` 回傳為 `assigned_gpu_uuid`。Host Agent 啟動子行程時注入 `CUDA_DEVICE_ORDER=PCI_BUS_ID` 與 `CUDA_VISIBLE_DEVICES=<GPU_UUID>`，避免 PCI 與 CUDA 編號不一致。
+
+直接 llama-server 依請求的輸入、完整輸出預算與 `num_ctx` 估算單卡顯存。排程優先重用 context 足夠的副本，其次在合格空卡載入新副本。顯存不足時可量化 KV cache，仍無法單卡執行時走原有的主機槽與自適應載入流程。Agent 在主機無執行任務且副本閒置滿 120 秒時回收副本。
+
+遠端多卡主機的副本由中央 API 經 SSH 在指定 GPU 啟動（`remote_llama_router.py` 的 `instance_load` + `replica`）。已有副本的模型在副本全忙時排隊等副本槽，不會退回 router 再載入一份跨全部卡片的拷貝。冷載入時若剩餘 VRAM 不足、但 router 閒置且其模型佔用的顯存可回收，排程在 `replica_load_config.reclaim_router` 標記，Agent 先卸載 router 模型再載入副本；每卡另保留 512 MiB 給 router 的小模型（它們分散在所有卡上，每卡佔用很少）。遠端副本目前不會自動閒置回收。
+
+llama.cpp router 的常駐模型上限（`--models-max`）依 GPU 總顯存計算：每個模型以「權重 ×2.5 + 1 GiB」估算，從最大的開始累加，最壞情況全部同時常駐也不超過總顯存 90%。排程器從 router `/props` 讀取 `max_instances`；router 已滿時載入新模型會判為 `cold_evict`（需先卸載常駐模型），即使顯存仍有餘裕。遠端 router 已載入的 `llamacpp:X` 也視為 `lmstudio:X` 的熱模型。
+
+### 3.2 並發安全與防重入
+- `/claim` 交易一開始以 `SELECT ... FOR UPDATE` 鎖住 `Node` 列，確保同主機兩個執行緒同時認領時嚴格串行，不會把同一張 GPU 分配給兩筆任務。
+- 任務鎖定採用 `SELECT ... WHERE status='queued' FOR UPDATE SKIP LOCKED`，確保多台主機同時認領不同任務時不互相阻塞。
+- 任務狀態若進入 `unknown`（租約逾時未確認）：
+  - 若該 `unknown` 任務是**主機獨占**，整台主機鎖定為 `unconfirmed_execution`。
+  - 若該 `unknown` 任務是**單卡綁定**（例如 GPU 0），GPU 0 維持占用、主機獨占任務被阻擋，但其他空閒健康 GPU（例如 GPU 1）仍可安全執行單卡任務。
+
+---
+
+## 4. Stage 1：硬性資格過濾與資源保護
+
+### 4.1 硬性阻擋（`blockers`，不可繞過）
+| 代碼 | 意義 |
+| :--- | :--- |
+| `unsupported_capability` | 節點不具備該模型或所需的 LoRA / pose 能力 |
+| `different_target_node` | 任務指定了其他 `target_node_id` |
+| `offline` | 節點超過 20 秒無心跳，或遠端節點所有推論服務皆離線 |
+| `maintenance` | 節點處於維護模式 |
+| `slot_occupied` | 主機獨占槽已占用，或單卡任務已無空閒 GPU |
+| `unconfirmed_execution` | 目標槽位正被 `unknown`（未確認停止）任務占用 |
+| `gpu_index_unknown` | 任務指定的 `gpu_index` 在該主機上不存在 |
+
+### 4.2 資源與安全保護（`guard_blockers`，`unload` / `delete` 控制任務除外）
+| 代碼 | 預設門檻 | 適用範圍與說明 |
+| :--- | :--- | :--- |
+| `ram_pressure_guard` | `ram_guard_pct = 92%` | 整機系統記憶體使用率過高 |
+| `ram_headroom_guard` | `ram_min_available_gb = 4.0 GB` | 整機可用記憶體低於底線；**多卡並行第 2 筆起另啟用預扣公式**（見下） |
+| `memory_stall_guard` | `memory_psi_guard_pct = 20%` | Linux Memory PSI (`some avg10`) 停頓過高 |
+| `external_inference_busy` | `comfyui_running > 0` | 外部 ComfyUI 正在執行生圖佇列 |
+| `vram_cold_load_guard` | `vram_guard_pct = 94%` | **主機獨占**：任一張卡顯存 ≥ 94% 且非熱命中／不可合作交接；**單卡綁定**：僅檢查目標空閒卡自身顯存 |
+| `thermal_guard` | `thermal_hard_c = 88°C` | **主機獨占**：全機最高溫 ≥ 88°C；**單卡綁定**：僅檢查目標空閒卡自身溫度 |
+| `display_gpu_guard` | `protect_display_gpu = true` | 顯示器輸出卡忙碌（使用率 ≥ 90% 或顯存 ≥ 94%）；單卡任務可自動改選其他非顯示卡 |
+| `circuit_breaker_open` / `model_circuit_open` | 連續失敗 `3` 次，冷卻 `60s` | 節點或 `(節點, 模型)` 連續失敗達門檻；冷卻期內 `open` 阻擋，`60s–180s` 進入 `half_open` 探測（扣分 -1.2） |
+| `peak_tariff_deferred` | `defer_batch_on_peak_tariff` | 電價處於尖峰時段且為可延後批次／背景任務，但若截止時間迫近（剩餘 ≤ `max(300s, 0.25 * deadline)`）則豁免 |
+
+#### 並行單卡任務的系統 RAM 預扣公式
+當主機已有活躍任務、準備認領下一筆單卡任務時，為避免第一筆剛啟動尚未把模型載進記憶體造成瞬間超買，會計算預估剩餘 RAM：
+
+$$\text{RAM}_{\text{projected}} = \text{RAM}_{\text{avail}} - \sum_{\substack{h \in \text{holders} \\ \text{age}(h) < 45\text{s}}} \text{RAM}_{\text{est}}(h) - \text{RAM}_{\text{est}}(\text{job})$$
+
+- 一般 `dkol:minimax` 預估 $\text{RAM}_{\text{est}} = 8.0\text{ GB}$；同時帶姿勢與參考圖預估 $13.0\text{ GB}$。
+- 若 $\text{RAM}_{\text{projected}} < \text{ram\_min\_available\_gb}$（預設 `4.0 GB`），觸發 `ram_headroom_guard` 暫緩該筆並行認領。
+
+---
+
+## 5. Stage 2：多維度動態評分公式
+
+### 5.1 控制任務（`model_action`）
+模型載入／卸載等控制任務享有插隊權：
+
+$$S_{\text{control}} = 100.0 + \text{priority} + \frac{\text{wait\_s}}{\max(1, \text{aging\_interval\_s})}$$
+
+### 5.2 一般推論與生圖任務
+總分拆分為**任務急迫與公平（$S_{\text{task}}$）**與**節點適配度（$S_{\text{node\_fit}}$）**兩部分：
+
+$$S_{\text{total}} = S_{\text{task}} + S_{\text{node\_fit}}$$
+
+#### A. 任務層分數 $S_{\text{task}}$
+$$S_{\text{task}} = w_{\text{pri}} \cdot \text{priority} + w_{\text{pri}} \cdot \text{SLA}_{\text{boost}} + w_{\text{age}} \cdot \frac{\text{wait\_s}}{\text{aging\_interval\_s}} + w_{\text{ddl}} \cdot U_{\text{ddl}} - w_{\text{fair}} \cdot P_{\text{fair}} + w_{\text{sjf}} \cdot \left(1 - \frac{\min(\max(1, \text{max\_tokens}), 2048)}{2048}\right)$$
+
+- **SLA 加成（`SLA_BASE_BOOST`）**：`realtime: +4.0`、`interactive: +2.0`、`standard: 0.0`、`batch: -1.5`、`background: -3.0`。
+- **Deadline 急迫度 $U_{\text{ddl}}$（EDF 思路）**：設 `remaining = deadline_s - wait_s`：
+  - 若 `remaining <= 0`：$U_{\text{ddl}} = 4.0$。
+  - 否則：$U_{\text{ddl}} = \min\!\Big(4.0,\ \max\!\big(0,\ (1 - \frac{\text{remaining}}{\max(10, \text{deadline\_s})}) \times 2.5 + (0.6 \text{ if } \text{remaining} \le 30)\big)\Big)$。
+- **多服務公平壓力 $P_{\text{fair}}$（加權滑動視窗 DRR 思路）**：
+  - 視窗預設 `fairness_window_s = 300s`，計算各服務 `source` 的加權負載：
+    $$\text{weighted\_load}(s) = \frac{\text{active\_jobs}(s) \times 35 + \text{recent\_compute\_s}(s)}{\text{source\_weight}(s)}$$
+  - 服務間依中位數／相對佔比正規化出 $P_{\text{fair}} \ge 0$，高流量批次服務會被扣分，防止餓死其他微服務。
+
+#### B. 節點適配度 $S_{\text{node\_fit}}$（亦用於多機讓位比較）
+$$S_{\text{node\_fit}} = T_{\text{warm}} + T_{\text{cache}} + T_{\text{compute}} + T_{\text{idle}} + T_{\text{health}} + T_{\text{reliability}} + T_{\text{pref}} + T_{\text{host}} + T_{\text{fallback}}$$
+
+| 分項 | 計算方式 |
+| :--- | :--- |
+| **$T_{\text{warm}}$（三層熱命中與顯存容納）** | 熱命中：`+w_warm`。冷載入：符合主機 `default_runtime` 加 `+0.20 * w_warm`；再依模型體積×1.15 與剩餘顯存判定 `cold_fits (+0.20)`、`cold_evict (-0.45 * w_warm)`、`cold_spill (-0.85 * w_warm)` |
+| **$T_{\text{cache}}$（KV-Cache / 對話黏著）** | $w_{\text{cache}} \times \text{tier} \times \max(0.35, 0.5^{\text{age\_s}/300})$，TTL 900s；層級係數：`session = 1.0`、`p1024 = 0.90`、`turn1 = 0.78`、`p256 = 0.72`、`sys = 0.52` |
+| **$T_{\text{compute}}$（混合算力＋TTFT）** | 結合硬體階級評分（多卡採 `1.0 / 0.75 / 0.60` 遞減加權、筆電卡 ×0.72）與歷史實測（24h 半衰期 tok/s 與 30m 半衰期 Peak-EWMA TTFT），隨樣本數平滑過渡（$\alpha = \min(0.80, \frac{n}{n+1.5})$） |
+| **$T_{\text{idle}}$（真實閒置度）** | 全滿或獨占中：`0.0`；雙卡半滿：`0.55 * (free_gpus / total_gpus)`；全空閒：綜合 `0.50*GPU閒置 + 0.20*外部顯存閒置 + 0.15*CPU閒置 + 0.15*RAM閒置`，扣除 ComfyUI 忙線懲罰並加上最長空閒微幅加分（+0.05） |
+| **$T_{\text{health}}$（溫控與顯存健康）** | $w_{\text{health}} \times (0.45\cdot\text{vram} + 0.20\cdot\text{util} + 0.35\cdot\text{temp})$；65°C 以下滿分，65–80°C 線性遞減，80–88°C 陡降，≥ 88°C 為 -1.2；高顯存冷載入再扣 2.5 |
+| **$T_{\text{reliability}}$（穩定度）** | `half_open` 扣 `-1.2`；有近期連續失敗則扣 `-0.35 * min(3, failures)` |
+| **$T_{\text{pref}}$ / $T_{\text{fallback}}$** | 命中 `preferred_node_id` 加 `+1.5`；使用降級備援模型扣 `-0.75` |
+| **$T_{\text{host}}$（全域主機優先順序）** | `weight_host_preference`（預設 3.0，0–10）× 係數。`host_preference`：`auto` 恆為 0；`local_first` 本機 1／遠端 0；`remote_first` 遠端 1／本機 0；`compute_first` 依線上主機 `compute_score` 排名，最快 1、最慢 0（同分同名次）；`custom` 依 `host_preference_order` 第 i 位得 $(n-i)/n$，未列入者 0。遠端判定：節點有 `connection_host` 或 metrics `remote=true` |
+
+### 5.3 七種內建策略預設權重（`POLICY_PRESETS`）
+
+| 策略 (`mode`) | priority | aging | deadline | fairness | warm | cache | compute | idle | health | sjf | 尖峰緩批次 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `balanced`（預設） | 1.0 | 1.0 | 2.5 | 2.2 | 2.8 | 1.6 | 1.8 | 2.2 | 1.8 | 0.8 | 否 |
+| `compute_first` | 1.1 | 1.0 | 2.5 | 1.8 | 1.8 | 1.2 | **4.5** | 1.5 | 1.6 | 1.0 | 否 |
+| `idle_first` | 1.0 | 1.0 | 2.2 | 2.2 | 1.6 | 1.0 | 1.4 | **4.5** | 2.4 | 0.8 | 否 |
+| `latency_first` | 1.4 | 0.8 | **4.0** | 1.5 | 3.2 | **2.6** | 2.8 | 2.0 | 2.0 | **1.8** | 否 |
+| `fair_share` | 0.9 | 1.2 | 2.0 | **4.5** | 1.8 | 1.2 | 1.5 | 1.8 | 1.8 | 0.6 | 否 |
+| `throughput_warm` | 0.9 | 0.9 | 2.0 | 1.5 | **4.8** | 2.4 | 2.0 | 1.6 | 1.8 | 0.5 | 否 |
+| `thermal_eco` | 1.0 | 0.8 | 2.2 | 2.0 | 2.2 | 1.4 | 1.0 | 2.6 | **4.0** | 0.7 | **是** |
+
+---
+
+## 6. Stage 3：多機路由、溢流、降級與自動資源回收
+
+### 6.1 本機與遠端之間的讓位（`yield`）與自動溢流（Overflow）
+每次主機來 `/claim` 時，若任務尚未指定 `target_node_id`：
+- **讓位條件**：在 `wait_s < route_reservation_s`（預設 **8 秒**）期間，檢查其他**當下有空槽**（`ready_slot` 或 `ready_gpu_slot`）且可執行該任務的主機。若他機的 `node_fit_score` 高出自己達 `routing_margin`（預設 **1.5 分**）以上，本機主動記錄 `yield` 並讓位給更適合的主機。
+- **LM Studio 積壓**：同模型、未綁定主機的等待任務超過其他候選主機的可用槽位估計時，有餘裕的主機也可立即接單。
+- **立即溢流**：若較佳主機（例如本機）當下**正在忙、開維護模式、顯存／溫控觸發保護或熔斷**，則它不在 `other_ready_states` 清單內，遠端主機（例如 `Emily-PC`）**不會讓位，會立即接手執行**。
+- **逾時兜底**：等待超過 8 秒後不再讓位，哪一台先空出來就直接認領。
+- **主機優先順序（`host_preference`）**：$T_{\text{host}}$ 計入 `node_fit_score`，因此透過同一套讓位機制生效：偏好主機有空時，其他主機在讓位窗口內會讓給它；偏好主機忙碌、離線或觸發保護時照常溢流。強度須比他機在熱命中等分項上的優勢再多出 `routing_margin` 才會讓位；想近乎強制，可把強度調到 8–10。
+
+### 6.2 跨引擎選型與備援模型降級（`fallback_models`）
+- 若任務帶有 `candidate_models`（例如不指定引擎的裸模型名），同一主機內依序比對：`熔斷未開 > 非顯存阻擋 > 熱命中 > 顯存容納 > 符合 default_runtime > 實測 tok/s 較快`。
+- 若任務帶有 `fallback_models`，僅在**「其他所有空閒主機都無法跑主模型」**且本機僅因 `unsupported_capability`、`model_circuit_open` 或 `vram_cold_load_guard` 受阻時，才自動降級改跑備援模型，並記錄 `fallback` 決策。
+
+### 6.3 自動資源回收（`_schedule_resource_recovery`）
+當原生本機完全空閒（`ready_slot = true`、無外部 ComfyUI 排隊、GPU 使用率 ≤ 20%）、卻有排隊任務因資源保護（RAM / PSI / VRAM / Display）卡單，且無其他主機可代跑時：
+1. 確認距離上次任務結束與上次回收已超過 `recovery_idle_s`（30s）與 `recovery_cooldown_s`（60s），且同一任務最多回收 3 次。
+2. 僅針對 **Agent 自管且非手動常駐（pinned）** 的 LM Studio 模型或閒置 ComfyUI 快取，依 **LRU（最久未使用）** 挑 1 個目標建立 `scheduler-recovery` 卸載任務。
+3. 卸載完成後，強制等待下一次新的心跳回報（確認 RAM/VRAM 真實釋放）才會重新開放派工。
+
+### 6.4 遠端推論服務自動啟動（`runtime_autostart`）
+若遠端節點開啟 `runtime_autostart: true`、未開維護、SSH 遙測已連線且其 `default_runtime`（`lmstudio` 或 `ollama`）離線，GCC 背景任務會自動透過 SSH 啟動該推論服務並將連線註冊回節點，讓該遠端主機重新具備接單能力。
+
+---
+
+## 7. 租約逾時與死鎖防護（`reconcile`）
+
+位於 `backend/app/main.py` 的背景巡檢（`sweep`）：
+1. 每個執行中任務持有 **30 秒租約**，由 Agent 的獨立 `pulse` 執行緒每 5 秒續約。
+2. 租約過期未續約 → 狀態轉為 `unknown`（不自動重送，避免重複執行造成副作用）。
+3. 若任務停在 `unknown` 超過 `GCC_UNKNOWN_STALE_SECONDS`（預設 **300 秒**，節點離線時寬限至 **600 秒**）且 Agent 仍未回報 → 系統自動將其結案為 `failed`（若曾請求取消則為 `cancelled`）並釋放節點／GPU 插槽，防止殭屍任務永久鎖死主機。
+
+---
+
+## 8. 除錯與可觀測性介面
+
+| 用途 | REST API | MCP 工具 |
+| :--- | :--- | :--- |
+| 查看即時叢集狀態、每台主機空閒 GPU 與近期決策 | `GET /api/scheduler/state` | `get_scheduler_state` |
+| 模擬某模型／SLA／前綴會派去哪一台與各維度分數 | `POST /api/scheduler/simulate` | `simulate_dispatch` |
+| 解釋某筆排隊中任務在每台主機受阻的詳細原因 | `GET /api/jobs/{job_id}/explain` | `explain_wait` |
+| 查詢或調整策略模式與權重 | `GET/PUT /api/scheduler/policy` | — |

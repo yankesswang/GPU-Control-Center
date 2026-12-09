@@ -1,4 +1,4 @@
-"""Per-host operation password hashing and signed short-lived unlock sessions."""
+"""Per-host operation password hashing and signed unlock sessions."""
 import base64
 from datetime import datetime, timezone
 import hashlib
@@ -9,11 +9,15 @@ import secrets
 import threading
 import time
 
-from fastapi import HTTPException, Request, Response
+from fastapi import Request, Response
+
+from .errors import ApiError
+from .net_trust import client_ip, is_secure_request
 
 COOKIE_NAME = 'gcc_host_auth'
 HEADER_NAME = 'X-Host-Auth-Token'
 DEFAULT_TTL_SECONDS = 1800  # 30 minutes
+REMEMBER_BROWSER_SECONDS = 365 * 86400
 MAX_COOKIE_NODES = 50
 RATE_LIMIT_WINDOW_SECONDS = 60
 RATE_LIMIT_MAX_FAILURES = 5
@@ -64,7 +68,8 @@ def verify_password(password: str, stored_hash: str | None) -> bool:
 
 
 def _signing_key() -> bytes:
-    secret = os.getenv('HOST_AUTH_SECRET') or os.getenv('AGENT_TOKEN') or _EPHEMERAL_FALLBACK
+    # Independent of AGENT_TOKEN, which every GPU host holds and must not be able to forge unlocks.
+    secret = os.getenv('HOST_AUTH_SECRET', '').strip() or _EPHEMERAL_FALLBACK
     return hmac.new(b'gcc-host-auth-v1', secret.encode('utf-8'), hashlib.sha256).digest()
 
 
@@ -98,8 +103,7 @@ def _verify_payload(token: str | None) -> dict | None:
 
 
 def _is_secure_request(request: Request) -> bool:
-    proto = request.headers.get('x-forwarded-proto', '').split(',')[0].strip().lower()
-    return proto == 'https' or request.url.scheme == 'https'
+    return is_secure_request(request)
 
 
 def _read_cookie_entries(request: Request, now_ts: float | None = None) -> dict[str, tuple[int, int]]:
@@ -128,7 +132,7 @@ def _write_cookie_entries(request: Request, response: Response, entries: dict[st
         keep = sorted(pruned.items(), key=lambda item: item[1][1], reverse=True)[:MAX_COOKIE_NODES]
         pruned = dict(keep)
     if not pruned:
-        response.delete_cookie(COOKIE_NAME, path='/api', samesite='lax')
+        clear_browser_unlocks(request, response)
         return
     max_exp = max(exp for _, exp in pruned.values())
     max_age = max(1, int(max_exp - now_ts))
@@ -144,13 +148,21 @@ def _write_cookie_entries(request: Request, response: Response, entries: dict[st
     )
 
 
-def issue_unlock(request: Request, response: Response, node_id: str, auth_version: int) -> tuple[str, str, int]:
-    """Grant a short-lived unlock for `node_id` via HttpOnly cookie and single-host token."""
+def clear_browser_unlocks(request: Request, response: Response) -> None:
+    response.delete_cookie(COOKIE_NAME, path='/api', samesite='lax',
+                           httponly=True, secure=_is_secure_request(request))
+
+
+def issue_unlock(
+    request: Request, response: Response, node_id: str, auth_version: int, *, remember_browser: bool = False,
+) -> tuple[str, str, int]:
+    """Issue a signed browser cookie and a separate, short-lived API token."""
     now_ts = time.time()
     ttl = ttl_seconds()
     exp = int(now_ts + ttl)
     entries = _read_cookie_entries(request, now_ts)
-    entries[node_id] = (auth_version, exp)
+    cookie_exp = int(now_ts + REMEMBER_BROWSER_SECONDS) if remember_browser else exp
+    entries[node_id] = (auth_version, cookie_exp)
     _write_cookie_entries(request, response, entries, now_ts)
     single_token = _sign_payload({'n': node_id, 'v': auth_version, 'e': exp})
     expires_at = datetime.fromtimestamp(exp, tz=timezone.utc).isoformat()
@@ -191,9 +203,7 @@ def get_node_unlock_expiry(request: Request | None, node) -> str | None:
 
 
 def _rate_key(request: Request, node_id: str) -> tuple[str, str]:
-    forwarded = request.headers.get('x-forwarded-for', '').split(',')[0].strip()
-    client = forwarded or (request.client.host if request.client else 'unknown')
-    return (client, node_id)
+    return (client_ip(request), node_id)
 
 
 def check_rate_limit(request: Request, node_id: str) -> None:
@@ -206,7 +216,7 @@ def check_rate_limit(request: Request, node_id: str) -> None:
         else:
             _failed_attempts.pop(key, None)
         if len(recent) >= RATE_LIMIT_MAX_FAILURES:
-            raise HTTPException(429, '密碼嘗試次數過多，請稍後再試。')
+            raise ApiError(429, 'host_password_rate_limited', 'Too many failed password attempts. Try again shortly.')
 
 
 def record_auth_failure(request: Request, node_id: str) -> None:
