@@ -12,3 +12,6 @@ build/
 test-results/
 *.tsbuildinfo
 data/
+
+# Local experiment/debug logs (see AGENTS.md)
+.experiment-logs/
