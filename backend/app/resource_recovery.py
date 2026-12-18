@@ -20,9 +20,17 @@ def is_local_runtime_url(url):
         return False
 
 
-def _quiet_gpu(metrics):
+def _quiet_gpu(metrics, *, gpu_index=None):
+    gpus = metrics.get('gpus') or []
     values = []
-    for gpu in metrics.get('gpus') or []:
+    for pos, gpu in enumerate(gpus):
+        if not isinstance(gpu, dict):
+            continue
+        if gpu_index is not None:
+            raw_idx = gpu.get('index')
+            idx = raw_idx if isinstance(raw_idx, int) and not isinstance(raw_idx, bool) else pos
+            if idx != gpu_index:
+                continue
         value = gpu.get('utilization')
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
             return False
@@ -44,9 +52,14 @@ def execute_resource_recovery(job, report, *, manager, comfyui_url, collect_metr
     params = job.get('parameters') or {}
     if remote or params.get('model_action') != 'unload':
         raise RuntimeError('Automatic recovery requires a local unload action.')
-    if not _quiet_gpu(collect_metrics()):
-        raise RuntimeError('Recovery deferred: GPU activity changed or is unknown; nothing unloaded.')
     model_id = job['model']
+    raw_gpu_index = params.get('gpu_index')
+    gpu_index = raw_gpu_index if isinstance(raw_gpu_index, int) and not isinstance(raw_gpu_index, bool) else None
+    # Managed llama-server instances can take direct traffic, so a busy GPU defers their unload. ComfyUI's empty
+    # queue is checked below and is the exact proof; GPU load may come from another process sharing the card,
+    # which is when releasing the cache matters most.
+    if model_id != 'comfyui:*' and not _quiet_gpu(collect_metrics(), gpu_index=gpu_index):
+        raise RuntimeError('Recovery deferred: GPU activity changed or is unknown; nothing unloaded.')
     ack = report(status='running', runtime_state={'phase': 'resource_recovery'},
                  message='正在確認閒置狀態並自動釋放模型；不會執行新推論。')
     if ack.get('status') == 'cancelling':
@@ -85,7 +98,10 @@ def execute_resource_recovery(job, report, *, manager, comfyui_url, collect_metr
             raise RuntimeError('Managed model became busy; nothing unloaded.')
     else:
         raise RuntimeError('Runtime does not support safe automatic recovery.')
+    result = {'resource_recovery': True, 'model_action': 'unload', 'model': model_id,
+              'awaiting_fresh_telemetry': True, 'simulated': False}
+    if gpu_index is not None:
+        result['gpu_index'] = gpu_index
     report(status='completed', progress=100, runtime_state={'phase': 'awaiting_resource_telemetry'},
            message='已提交閒置模型釋放；等待主機重新回報 RAM／VRAM 後再派工。',
-           result={'resource_recovery': True, 'model_action': 'unload', 'model': model_id,
-                   'awaiting_fresh_telemetry': True, 'simulated': False})
+           result=result)

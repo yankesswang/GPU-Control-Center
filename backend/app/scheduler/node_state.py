@@ -100,19 +100,23 @@ class NodeState:
     catalog_model_ctx: dict[str, int] = field(default_factory=dict)
     active_batch_model: str | None = None
     ready_batch_slot: bool = False
+    # GPUs of the host's ComfyUI process (None = unknown): its generations hold only those cards.
+    comfy_gpus: frozenset[int] | None = None
+    # Queued image work this host can run: its ComfyUI cards are kept free of new LLM instances.
+    comfy_demand: bool = False
     # Agent-managed llama-server layout: shared process GPUs (None = unknown placement) and per-GPU replicas.
     shared_llm_gpus: frozenset[int] | None = frozenset()
     shared_llm_models: frozenset[str] = frozenset()
     replica_holder_counts: dict[int, int] = field(default_factory=dict)
-    replica_slot_caps: dict[int, int] = field(default_factory=dict)
-    # On-demand llama.cpp router (`--models-max`): loading a model beyond the cap evicts a resident one.
+    # Requests running in each scheduler-placed instance, keyed (first GPU, `lmstudio:<file>`).
+    instance_inflight: dict[tuple[int, str], int] = field(default_factory=dict)
+    # Remote host serving its SSD models only through scheduler-placed instances (see scheduler/instances.py).
+    instance_host: bool = False
+    # A llama.cpp server in router mode (`--models-max`): loading a model beyond the cap evicts a resident one.
     router_resident_cap: int | None = None
     router_loaded_models: frozenset[str] = frozenset()
-    router_serves_lmstudio: bool = False
-    # Remote host whose router shares the cards with per-GPU replicas (see remote_router_replica_host).
-    router_replica_host: bool = False
-    router_reclaim_mb_per_gpu: float = 0.0
-    replica_models: frozenset[str] = frozenset()
+    # GPUs the user keeps for personal use (Node.reserved_gpus): never placed on; whole-host jobs skip the host.
+    reserved_gpu_indices: frozenset[int] = frozenset()
 
 
 @dataclass
@@ -150,6 +154,9 @@ class CandidateEval:
     concurrent_llm_slots: int = 1
     needs_ctx_expand: bool = False
     replica_load_config: dict[str, Any] | None = None
+    # Remote instance host: this request runs in an operator-loaded instance pinned to known GPUs, so it coexists
+    # with the host's other work. The scheduler bounds that concurrency; the agent must not serialize it.
+    shares_host: bool = False
 
     @property
     def runnable(self) -> bool:
@@ -163,14 +170,6 @@ def _online_router(metrics: dict[str, Any] | None) -> dict[str, Any] | None:
     return None
 
 
-def remote_router_serves_lmstudio(metrics: dict[str, Any] | None) -> bool:
-    """A remote host without the LM Studio app serves `lmstudio:X` from its llama.cpp router as `llamacpp:X`."""
-    if not isinstance(metrics, dict) or not metrics.get('remote') or _online_router(metrics) is None:
-        return False
-    lms = metrics.get('lmstudio')
-    return isinstance(lms, dict) and lms.get('backend') == 'direct_llama'
-
-
 def _loaded_names(info: dict[str, Any] | None) -> list[str]:
     if not isinstance(info, dict):
         return []
@@ -178,58 +177,24 @@ def _loaded_names(info: dict[str, Any] | None) -> list[str]:
             if isinstance(item, dict) and isinstance(item.get('name'), str) and item['name'].strip()]
 
 
-def router_residency(metrics: dict[str, Any] | None) -> tuple[int | None, frozenset[str], bool]:
-    """(resident-model cap, models resident in the router, whether `lmstudio:` jobs also run there)."""
+def router_residency(metrics: dict[str, Any] | None) -> tuple[int | None, frozenset[str]]:
+    """(resident-model cap, resident models) of a llama.cpp server running in router mode on the host."""
     router = _online_router(metrics)
     if router is None:
-        return None, frozenset(), False
-    cap = _positive_slot_int(router.get('max_resident_models'))
-    return cap, frozenset(_loaded_names(router)), remote_router_serves_lmstudio(metrics)
+        return None, frozenset()
+    return _positive_slot_int(router.get('max_resident_models')), frozenset(_loaded_names(router))
 
 
-def remote_router_replica_host(metrics: dict[str, Any] | None) -> bool:
-    """Remote host serving SSD models itself: per-GPU replicas for models that fit one card, the router for the rest.
-
-    The router's processes spread over every card and only compete for VRAM, so its requests run beside the
-    replicas instead of locking the whole host.
-    """
-    if not remote_router_serves_lmstudio(metrics):
+def remote_instance_host(metrics: dict[str, Any] | None) -> bool:
+    """Remote host whose SSD models GCC serves only through scheduler-placed llama-server instances."""
+    if not isinstance(metrics, dict) or not metrics.get('remote'):
         return False
     lms = metrics.get('lmstudio')
     gpus = metrics.get('gpus')
-    return lms.get('cuda_replicas') is True and isinstance(gpus, list) and len(gpus) >= 2
-
-
-def is_router_holder(holder: Job, shared_models: frozenset[str]) -> bool:
-    """A request served by the on-demand router (not a replica, not a pinned shared instance)."""
-    model = holder.model or ''
     return (
-        getattr(holder, 'assigned_gpu_index', None) is None
-        and model.split(':', 1)[0] in ('lmstudio', 'llamacpp')
-        and model not in shared_models
+        isinstance(lms, dict) and lms.get('status') == 'online' and lms.get('backend') == 'direct_llama'
+        and lms.get('cuda_replicas') is True and isinstance(gpus, list) and len(gpus) >= 1
     )
-
-
-ROUTER_FOOTPRINT_FACTOR = 2.5  # Kept in step with remote_llama_router: weights plus full-context KV cache.
-ROUTER_FOOTPRINT_PAD_MB = 1024.0
-
-
-def router_reclaim_mb_per_gpu(node: Node, metrics: dict[str, Any] | None, router_holders: list[Job]) -> float:
-    """VRAM per card an idle router frees when its models are unloaded before a replica cold load."""
-    router = _online_router(metrics)
-    gpus = metrics.get('gpus') if isinstance(metrics, dict) else None
-    if router is None or router_holders or not isinstance(gpus, list) or not gpus:
-        return 0.0
-    catalog = {item.get('id'): item for item in (node.model_catalog or []) if isinstance(item, dict)}
-    total = 0.0
-    for name in _loaded_names(router):
-        # The router's own catalog lists no file sizes; the SSD scan of the same files does.
-        size = max(
-            sum(_finite((catalog.get(f'{rt}:{name}') or {}).get(k)) or 0.0 for k in ('size_bytes', 'mmproj_size_bytes'))
-            for rt in ('llamacpp', 'lmstudio')
-        )
-        total += size / (1024.0 * 1024.0) * ROUTER_FOOTPRINT_FACTOR + ROUTER_FOOTPRINT_PAD_MB
-    return total / len(gpus)
 
 
 def extract_warm_models(metrics: dict[str, Any] | None) -> set[str]:
@@ -239,9 +204,6 @@ def extract_warm_models(metrics: dict[str, Any] | None) -> set[str]:
     for runtime in ('ollama', 'lmstudio', 'vllm', 'llamacpp'):
         for name in _loaded_names(metrics.get(runtime)):
             warm.add(f'{runtime}:{name}')
-    if remote_router_serves_lmstudio(metrics):
-        for name in _loaded_names(metrics.get('llamacpp')):
-            warm.add(f'lmstudio:{name}')
     comfy = metrics.get('comfyui')
     if isinstance(comfy, dict):
         for key in ('loaded_models', 'active_models'):
@@ -285,17 +247,20 @@ def extract_warm_model_parallel_slots(metrics: dict[str, Any] | None) -> dict[st
                 or 1
             )
             slots[model_id] = max(slots.get(model_id, 1), cap)
-    if remote_router_serves_lmstudio(metrics):
-        for model_id, cap in list(slots.items()):
-            if model_id.startswith('llamacpp:'):
-                alias = 'lmstudio:' + model_id.split(':', 1)[1]
-                slots[alias] = max(slots.get(alias, 1), cap)
     return slots
+
+
+def replica_model_id(model: str | None) -> str | None:
+    """The instance identity of an SSD-served model: `llamacpp:X` and `lmstudio:X` name the same GGUF file."""
+    if not model or ':' not in model:
+        return None
+    runtime, name = model.split(':', 1)
+    return f'lmstudio:{name}' if runtime in ('lmstudio', 'llamacpp') and name else None
 
 
 def is_direct_replica_holder(holder: Job) -> bool:
     """A request served by a single-GPU llama-server replica (scheduler-assigned GPU)."""
-    return (holder.model or '').startswith('lmstudio:') and getattr(holder, 'assigned_gpu_index', None) is not None
+    return replica_model_id(holder.model) is not None and getattr(holder, 'assigned_gpu_index', None) is not None
 
 
 def _direct_llama_entries(metrics: dict[str, Any] | None) -> list[dict[str, Any]]:
@@ -326,6 +291,67 @@ def shared_direct_llama_placement(metrics: dict[str, Any] | None) -> tuple[froze
             return None, frozenset(models)
         gpus.update(i for i in indices if isinstance(i, int) and not isinstance(i, bool))
     return frozenset(gpus), frozenset(models)
+
+
+def is_comfyui_job(job: Job) -> bool:
+    """A ComfyUI generation (not a model action, deletion or recovery)."""
+    params = job.parameters if isinstance(job.parameters, dict) else {}
+    return (job.model or '').startswith('comfyui:') and not any(
+        params.get(k) for k in ('model_action', 'storage_delete', 'resource_recovery'))
+
+
+def comfyui_gpu_placement(metrics: dict[str, Any] | None) -> frozenset[int] | None:
+    """GPUs the host's ComfyUI process runs on, or None when unknown.
+
+    Read from the per-GPU process list (a ComfyUI started with CUDA_VISIBLE_DEVICES shows up on its own card
+    only); a single-GPU host has nowhere else to run it.
+    """
+    if not isinstance(metrics, dict):
+        return None
+    comfy = metrics.get('comfyui')
+    gpus = [g for g in metrics.get('gpus') or [] if isinstance(g, dict)]
+    if not isinstance(comfy, dict) or comfy.get('status') != 'online' or not gpus:
+        return None
+    # SSH-monitored hosts store the cards found in the sampled process list.
+    sampled = comfy.get('gpu_indices')
+    if isinstance(sampled, list) and sampled and all(isinstance(i, int) and not isinstance(i, bool) for i in sampled):
+        return frozenset(sampled)
+    found = set()
+    for pos, g in enumerate(gpus):
+        index = g.get('index') if isinstance(g.get('index'), int) and not isinstance(g.get('index'), bool) else pos
+        if any(isinstance(p, dict) and p.get('category') == 'comfyui' for p in g.get('other_processes') or []):
+            found.add(index)
+    if found:
+        return frozenset(found)
+    if len(gpus) == 1:
+        index = gpus[0].get('index')
+        return frozenset({index if isinstance(index, int) and not isinstance(index, bool) else 0})
+    return None
+
+
+def comfy_cards_reserved(node_state: 'NodeState') -> frozenset[int]:
+    """ComfyUI cards to keep free for queued images; never every card, so the host still serves LLMs."""
+    comfy = node_state.comfy_gpus
+    if not node_state.comfy_demand or not comfy:
+        return frozenset()
+    others = [g for g in node_state.gpu_slots if g.index not in comfy]
+    return comfy if others else frozenset()
+
+
+def mark_comfy_demand(node_states: dict[str, 'NodeState'], queued_jobs) -> None:
+    """Flag hosts with a known ComfyUI card that some queued image job could run on."""
+    wanted = {j.model for j in queued_jobs if is_comfyui_job(j)}
+    if not wanted:
+        return
+    for st in node_states.values():
+        if st.comfy_gpus:
+            caps = set(st.node.capabilities or [])
+            st.comfy_demand = bool(wanted & caps)
+
+
+def is_confined_comfyui_holder(holder: Job, comfy_gpus: frozenset[int] | None) -> bool:
+    """A ComfyUI generation running in a ComfyUI process pinned to known GPUs."""
+    return getattr(holder, 'assigned_gpu_index', None) is None and comfy_gpus is not None and is_comfyui_job(holder)
 
 
 def is_confined_shared_holder(holder: Job, shared_gpus: frozenset[int] | None, shared_models: frozenset[str]) -> bool:
@@ -397,7 +423,7 @@ def evaluate_node_state(
     is_remote = bool(node.connection_host or metrics.get('remote'))
     warm_models = extract_warm_models(metrics)
     warm_model_slots = extract_warm_model_parallel_slots(metrics)
-    router_cap, router_loaded, router_serves_lmstudio = router_residency(metrics)
+    router_cap, router_loaded = router_residency(metrics)
     warm_model_ctx, catalog_model_ctx = extract_node_model_context_limits(metrics, node.model_catalog)
     active_batch_model, active_batch_cap = active_llm_batch_model(metrics, holders)
     gpus = metrics.get('gpus') if isinstance(metrics.get('gpus'), list) else []
@@ -416,25 +442,29 @@ def evaluate_node_state(
     display_gpu_busy = False
     shared_gpus, shared_models = shared_direct_llama_placement(metrics)
     shared_holders = [h for h in holders if getattr(h, 'assigned_gpu_index', None) is None]
-    router_replica_host = is_remote and remote_router_replica_host(metrics)
-    router_holders = [h for h in shared_holders if is_router_holder(h, shared_models)]
-    # Shared llama-server requests confined to known GPUs leave the host's other GPUs free for replicas.
+    instance_host = is_remote and remote_instance_host(metrics)
+    comfy_gpus = comfyui_gpu_placement(metrics)
+    # Shared llama-server requests and ComfyUI generations confined to known GPUs leave the other GPUs usable.
     has_exclusive_holder = any(
-        not is_confined_shared_holder(h, shared_gpus, shared_models)
-        and not (router_replica_host and is_router_holder(h, shared_models))
+        not is_confined_shared_holder(h, shared_gpus, shared_models) and not is_confined_comfyui_holder(h, comfy_gpus)
         for h in shared_holders
     )
     occupied_gpu_map: dict[int, str] = {}
     replica_holder_counts: dict[int, int] = {}
+    instance_inflight: dict[tuple[int, str], int] = {}
     for h in holders:
         g_idx = getattr(h, 'assigned_gpu_index', None)
         if isinstance(g_idx, int) and not isinstance(g_idx, bool):
             occupied_gpu_map[g_idx] = h.id
             if is_direct_replica_holder(h):
                 replica_holder_counts[g_idx] = replica_holder_counts.get(g_idx, 0) + 1
-    if shared_holders and not has_exclusive_holder and shared_gpus:
-        for g_idx in shared_gpus:
-            occupied_gpu_map.setdefault(g_idx, shared_holders[0].id)
+                key = (g_idx, replica_model_id(h.model))
+                instance_inflight[key] = instance_inflight.get(key, 0) + 1
+    if shared_holders and not has_exclusive_holder:
+        for h in shared_holders:
+            cards = comfy_gpus if is_confined_comfyui_holder(h, comfy_gpus) else shared_gpus
+            for g_idx in cards or ():
+                occupied_gpu_map.setdefault(g_idx, h.id)
     gpu_slots: list[GpuSlotInfo] = []
 
     for pos, g in enumerate(gpus):
@@ -611,28 +641,35 @@ def evaluate_node_state(
     health_notes.extend(resource_guards)
     if ram_pct is None and ram_available is None:
         health_notes.append('ram_telemetry_unavailable')
-    # Router requests run beside the replicas, so the router is free whenever no shared request holds it.
-    ready_slot = online and (not node.maintenance) and (
-        len(holders) == 0 or (router_replica_host and not shared_holders)
+    reserved_gpu_indices = frozenset(
+        i for i in (node.reserved_gpus or []) if isinstance(i, int) and not isinstance(i, bool)
+    ) & frozenset(g.index for g in gpu_slots)
+    # Instance requests run in their own processes, so the host is free whenever no shared request holds it.
+    ready_slot = online and (not node.maintenance) and (not reserved_gpu_indices) and (
+        len(holders) == 0 or (instance_host and not shared_holders)
     )
-    free_gpu_indices = [g.index for g in gpu_slots if g.occupied_by_job_id is None] if not has_exclusive_holder else []
+    free_gpu_indices = [
+        g.index for g in gpu_slots if g.occupied_by_job_id is None and g.index not in reserved_gpu_indices
+    ] if not has_exclusive_holder else []
+    # Where instances run, a card busy with one model may still take an instance of another: VRAM decides.
+    instance_capable = isinstance(metrics.get('lmstudio'), dict) and metrics['lmstudio'].get('backend') == 'direct_llama' \
+        and metrics['lmstudio'].get('cuda_replicas') is True
+    open_gpus = [g.index for g in gpu_slots if g.index not in reserved_gpu_indices] if not has_exclusive_holder else []
     ready_gpu_slot = (
-        online and (not node.maintenance) and (not is_remote or router_replica_host)
-        and (not has_exclusive_holder) and bool(free_gpu_indices)
+        online and (not node.maintenance) and (not is_remote or instance_host) and (not has_exclusive_holder)
+        and bool(open_gpus if instance_capable else free_gpu_indices)
     )
     uuid_to_index = {g.uuid: g.index for g in gpu_slots if g.uuid}
-    replica_slot_caps: dict[int, int] = {}
+    instance_slot_caps: dict[tuple[int, str], int] = {}
     for item in _direct_llama_entries(metrics):
         g_idx = uuid_to_index.get(item.get('replica_gpu_uuid'))
-        if g_idx is None:
+        if g_idx is None or not isinstance(item.get('name'), str):
             continue
         load_cfg = item.get('load_config') if isinstance(item.get('load_config'), dict) else {}
-        replica_slot_caps[g_idx] = (
+        instance_slot_caps[(g_idx, f"lmstudio:{item['name'].strip()}")] = (
             _positive_slot_int(item.get('parallel_slots')) or _positive_slot_int(load_cfg.get('parallel_slots')) or 1
         )
-    replica_spare = any(
-        count < replica_slot_caps.get(g_idx, 1) for g_idx, count in replica_holder_counts.items()
-    )
+    replica_spare = any(count < instance_slot_caps.get(key, 1) for key, count in instance_inflight.items())
     ready_batch_slot = (
         online
         and (not node.maintenance)
@@ -807,17 +844,12 @@ def evaluate_node_state(
         shared_llm_gpus=shared_gpus,
         shared_llm_models=shared_models,
         replica_holder_counts=replica_holder_counts,
+        instance_inflight=instance_inflight,
+        instance_host=instance_host,
+        comfy_gpus=comfy_gpus,
+        reserved_gpu_indices=reserved_gpu_indices,
         router_resident_cap=router_cap,
         router_loaded_models=router_loaded,
-        router_serves_lmstudio=router_serves_lmstudio,
-        router_replica_host=router_replica_host,
-        router_reclaim_mb_per_gpu=round(router_reclaim_mb_per_gpu(node, metrics, router_holders), 1)
-        if router_replica_host else 0.0,
-        replica_models=frozenset(
-            f"lmstudio:{item['name']}" for item in _direct_llama_entries(metrics)
-            if item.get('replica_gpu_uuid') and isinstance(item.get('name'), str)
-        ),
-        replica_slot_caps=replica_slot_caps,
     )
 
 

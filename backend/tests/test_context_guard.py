@@ -128,9 +128,9 @@ def _register_node(
 
 def test_cjk_aware_token_estimation_and_clamping():
     cjk_est, cjk_min = estimate_text_tokens('繁體中文測試文字' * 200)  # 1,600 CJK chars
-    en_est, en_min = estimate_text_tokens('hello world test ' * 100)  # 1,700 ASCII chars
+    en_est, en_min = estimate_text_tokens('hello world test ' * 100)  # 1,700 ASCII chars, 300 Qwen tokens
     assert cjk_est > 1400 and cjk_min >= 800
-    assert 350 <= en_est <= 550 and en_min >= 250
+    assert 300 <= en_est <= 550 and en_min >= 250
 
     # Prompt fits (3,500 tok), max_tokens=2048 -> clamped to 4096 - 3500 - 32 = 564
     eff, orig = clamp_max_tokens(2048, 3500, 4096)
@@ -139,6 +139,23 @@ def test_cjk_aware_token_estimation_and_clamping():
     # Prompt + max_tokens fits -> unchanged
     eff2, orig2 = clamp_max_tokens(256, 1000, 4096)
     assert eff2 == 256 and orig2 is None
+
+
+def test_token_estimate_counts_math_symbols_and_digits():
+    # Math-heavy HTML extraction from a paper (paper-atlas-notes chunk, 2026-12-16). Qwen3.8 tokenizes this x10
+    # to 1,571 tokens; chars/3.8 gave 655, so a replica sized from the old estimate overflowed.
+    excerpt = ('Define 𝐏 := 𝟏𝟏 ⊤ / K \\mathbf{P}:=\\mathbf{1}\\mathbf{1}^{\\top}/K . Since 𝐏 2 = 𝐏 '
+               '( a ​ 𝐈 + ( 1 − a ) ​ 𝐏 ) ​ ( b ​ 𝐈 + ( 1 − b ) ​ 𝐏 ) = a ​ b '
+               'π θ ​ ( o s , i n | ℐ s , 𝒬 s ) \\pi_{\\theta}\\!\\;\\big(o_{s,i}^{n}\\big) , 2026-12-16 '
+               'run 1234567 / 89 . \n \n \n ')
+    est, min_bound = estimate_text_tokens(excerpt * 10)
+    flat = round(len(excerpt * 10) / 3.8)
+    assert est >= flat * 1.6
+    assert min_bound <= est
+    # Plain English prose is not inflated (Qwen3.8: 341 tokens).
+    prose = 'The scheduler places each request on a replica whose context fits the prompt and its answer. ' * 20
+    prose_est, _ = estimate_text_tokens(prose)
+    assert 16 * 20 <= prose_est <= 24 * 20
 
 
 def test_truncate_params_preserves_system_and_latest_user():

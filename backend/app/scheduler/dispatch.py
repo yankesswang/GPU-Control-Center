@@ -5,16 +5,33 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import desc, func, select
+from sqlalchemy import desc, func, or_, select
 
 from ..config import demo_enabled
 from ..context_guard import estimate_needed_context_tokens
 from ..energy import get_or_create_tariff, rate_at_timestamp
+from ..manual_unload import draining_models, is_draining, is_manual_unload
 from ..models import Event, Job, Node, SchedulerDecision, SchedulerPolicy, now
-from .evaluation import _job_compatible_model_for_node, evaluate_job_on_node
-from .node_state import CandidateEval, NodeState, ServiceUsage, _normalize_cluster_compute_scores, compute_service_usage, evaluate_node_state
-from .policy import ACTIVE_STATUSES, _ensure_utc, get_job_sla_class, get_or_create_policy
-from .throughput import compute_cluster_throughput
+from .evaluation import (
+    _job_compatible_model_for_node,
+    evaluate_job_on_node,
+    is_gpu_pinned_job,
+    pinned_job_min_vram_mb,
+    vram_recovery_candidate_gpus,
+)
+from .node_state import CandidateEval, GpuSlotInfo, NodeState, ServiceUsage, _normalize_cluster_compute_scores, compute_service_usage, evaluate_node_state, mark_comfy_demand
+from .policy import (
+    ACTIVE_STATUSES,
+    BAND_LOW,
+    BAND_NAMES,
+    _ensure_utc,
+    effective_band,
+    get_job_sla_class,
+    get_or_create_policy,
+    priority_band,
+)
+from .throughput import ThroughputStats, compute_cluster_throughput
+from .timeline import request_features
 
 
 def _visible_nodes(db) -> list[Node]:
@@ -42,6 +59,7 @@ def _cluster_snapshot(db, now_ts: datetime):
         for n in nodes
     }
     _normalize_cluster_compute_scores(node_states)
+    mark_comfy_demand(node_states, queued_jobs)
     service_usage = compute_service_usage(db, policy, active_jobs, queued_jobs, now_ts)
     return policy, tariff, tariff_tier, node_states, active_jobs, queued_jobs, service_usage, throughput
 
@@ -117,6 +135,50 @@ def pick_best_candidate_model(
     return best_model
 
 
+def _telemetry_age_s(node: Node, ts: datetime) -> float | None:
+    raw = (node.metrics or {}).get('resource_metrics_sampled_at') if isinstance(node.metrics, dict) else None
+    sampled = None
+    if isinstance(raw, str) and raw:
+        try:
+            sampled = _ensure_utc(datetime.fromisoformat(raw))
+        except ValueError:
+            sampled = None
+    ref = sampled or _ensure_utc(node.last_seen)
+    return round(max(0.0, (ts - ref).total_seconds()), 1) if ref else None
+
+
+def _candidate_snapshot(ev: CandidateEval, ts: datetime) -> dict[str, Any]:
+    """One host's view of a job at decision time: eligibility, residency, slots, load, freshness."""
+    st = ev.node_state
+    return {
+        'node_id': st.node.id,
+        'effective_model': ev.effective_model,
+        'runnable': ev.runnable,
+        'blockers': list(ev.blockers),
+        'guard_blockers': list(ev.guard_blockers),
+        'warm_hit': ev.warm_hit,
+        'model_fit': ev.model_fit,
+        'cache_hit': ev.cache_hit,
+        'node_fit_score': round(ev.node_fit_score, 3),
+        'score': round(ev.score, 3),
+        'slots': {
+            'ready': st.ready_slot,
+            'ready_gpu': st.ready_gpu_slot,
+            'ready_batch': st.ready_batch_slot,
+            'holders': len(st.holders),
+            'free_gpus': len(st.free_gpu_indices),
+        },
+        'load': {
+            'avg_util_pct': st.avg_util_pct,
+            'vram_used_pct': st.vram_used_pct,
+            'idle_score': round(st.idle_score, 3),
+            'external_gpu_vram_mb': st.external_gpu_vram_mb,
+        },
+        'observed_model_ttft_ms': ev.observed_model_ttft_ms,
+        'telemetry_age_s': _telemetry_age_s(st.node, ts),
+    }
+
+
 def _record_decision(
     db,
     *,
@@ -163,6 +225,51 @@ def _record_decision(
     )
     db.add(dec)
     return dec
+
+
+BLOCKED_LOG_INTERVAL_S = 60
+BLOCKED_LOG_MAX_JOBS = 20
+
+
+def _record_blocked(db, *, policy: SchedulerPolicy, node_state: NodeState, ts: datetime, reason_code: str,
+                    queued_count: int, blocked: list[tuple[Job, list[str]]] | None = None) -> None:
+    """Why a host with a claim attempt took nothing: one summary per host per interval.
+
+    Hard blockers (no capability, wrong target, no slot, ...) skip a job silently in the claim loop;
+    without this record an idle GPU next to a waiting queue cannot be explained afterwards.
+    """
+    node = node_state.node
+    recent = db.scalar(select(SchedulerDecision.id).where(
+        SchedulerDecision.action == 'blocked',
+        SchedulerDecision.selected_node_id == node.id,
+        SchedulerDecision.recorded_at >= ts - timedelta(seconds=BLOCKED_LOG_INTERVAL_S),
+    ).limit(1))
+    if recent is not None:
+        return
+    blocked = blocked or []
+    counts = Counter(b for _, blockers in blocked for b in blockers)
+    jobs = [
+        {'job_id': j.id, 'model': j.model, 'source': j.source, 'blockers': blockers}
+        for j, blockers in blocked[:BLOCKED_LOG_MAX_JOBS]
+    ]
+    top = '、'.join(f'{k}×{v}' for k, v in counts.most_common(3))
+    reason = f'{node.name} 有認領請求但未派工（{reason_code}' + (f'；{top}' if top else '') + '）。'
+    _record_decision(db, action='blocked', policy=policy, node_state=node_state, reason=reason, now_ts=ts, breakdown={
+        'reason_code': reason_code,
+        'queued': queued_count,
+        'blocker_counts': dict(counts),
+        'jobs': jobs,
+        'jobs_truncated': max(0, len(blocked) - BLOCKED_LOG_MAX_JOBS),
+        'slots': {
+            'ready': node_state.ready_slot,
+            'ready_gpu': node_state.ready_gpu_slot,
+            'ready_batch': node_state.ready_batch_slot,
+            'holders': len(node_state.holders),
+            'free_gpus': len(node_state.free_gpu_indices),
+        },
+        'resource_guards': list(node_state.resource_guard_blockers),
+        'telemetry_age_s': _telemetry_age_s(node, ts),
+    })
 
 
 def check_admission(
@@ -293,6 +400,170 @@ def _latest_recovery(db, node_id: str) -> Job | None:
     ).order_by(desc(Job.created_at), desc(Job.id)).limit(1))
 
 
+def _recovery_attempts(db) -> dict[str, int]:
+    """Recovery jobs created so far, by the waiting job each one was for."""
+    counts: dict[str, int] = {}
+    for job_id in db.scalars(select(Job.parameters['recovery_for_job_id'].as_string()).where(
+            Job.source == 'scheduler-recovery')):
+        if job_id:
+            counts[job_id] = counts.get(job_id, 0) + 1
+    return counts
+
+
+def _pinned_models(db, node_id: str) -> set[str]:
+    """Models an operator's latest completed load/unload left loaded on a host; recovery never evicts them."""
+    controls = db.scalars(select(Job).where(
+        Job.node_id == node_id, Job.status == 'completed',
+        Job.parameters['model_action'].as_string().in_(('load', 'unload')),
+    ).order_by(desc(Job.finished_at), desc(Job.created_at))).all()
+    pinned: set[str] = set()
+    seen: set[str] = set()
+    comfy_reset = False
+    for control in controls:
+        if control.model == 'comfyui:*' and (control.parameters or {}).get('model_action') == 'unload':
+            comfy_reset = True
+        if comfy_reset and control.model.startswith('comfyui:'):
+            continue
+        if control.model not in seen:
+            seen.add(control.model)
+            if (control.parameters or {}).get('model_action') == 'load':
+                pinned.add(control.model)
+    return pinned
+
+
+def _positive_float(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    val = float(value)
+    return val if val > 0.0 else None
+
+
+def _gpu_slots_by_index(state: NodeState) -> dict[int, GpuSlotInfo]:
+    return {g.index: g for g in state.gpu_slots}
+
+
+def _gpu_is_quiet(gpu: GpuSlotInfo | None) -> bool:
+    return gpu is not None and gpu.util_pct is not None and 0.0 <= gpu.util_pct <= 20.0
+
+
+def _comfyui_reclaimable_on_gpu(state: NodeState, gpu_index: int) -> float:
+    """Reclaimable MiB from an idle ComfyUI cache on `gpu_index`, or 0 when absent/unsafe/unknown."""
+    comfy_gpus = state.comfy_gpus
+    if not comfy_gpus or gpu_index not in comfy_gpus:
+        return 0.0
+    if state.comfyui_running or state.comfyui_pending:
+        return 0.0
+    if comfy_gpus & state.occupied_gpu_indices:
+        return 0.0
+    by_idx = _gpu_slots_by_index(state)
+    if any(not _gpu_is_quiet(by_idx.get(idx)) for idx in comfy_gpus):
+        return 0.0
+
+    metrics = state.node.metrics if isinstance(state.node.metrics, dict) else {}
+    proc_mb = 0.0
+    for pos, raw_gpu in enumerate(metrics.get('gpus') or []):
+        if not isinstance(raw_gpu, dict):
+            continue
+        raw_idx = raw_gpu.get('index')
+        idx = raw_idx if isinstance(raw_idx, int) and not isinstance(raw_idx, bool) else pos
+        if idx != gpu_index:
+            continue
+        for proc in raw_gpu.get('other_processes') or []:
+            if isinstance(proc, dict) and proc.get('category') == 'comfyui':
+                mb = _positive_float(proc.get('memory_used_mb'))
+                if mb is not None:
+                    proc_mb += mb
+
+    if len(comfy_gpus) == 1:
+        comfy = metrics.get('comfyui') if isinstance(metrics.get('comfyui'), dict) else {}
+        torch_reserved = sum(
+            _positive_float(d.get('torch_vram_total')) or 0.0
+            for d in comfy.get('devices') or []
+            if isinstance(d, dict)
+        )
+        cached_models = sum(
+            _positive_float(m.get('vram_bytes')) or 0.0
+            for m in comfy.get('loaded_models') or []
+            if isinstance(m, dict)
+        )
+        cache_mb = max(torch_reserved, cached_models) / (1024.0 * 1024.0)
+        if cache_mb > 0.0:
+            return cache_mb
+    return proc_mb
+
+
+def _managed_llama_reclaimable_on_gpu(state: NodeState, model_id: str, gpu_index: int) -> float:
+    """Reclaimable MiB from an idle agent-managed llama-server instance on `gpu_index`."""
+    if not model_id.startswith('lmstudio:'):
+        return 0.0
+    model_name = model_id.split(':', 1)[1]
+    metrics = state.node.metrics if isinstance(state.node.metrics, dict) else {}
+    lms = metrics.get('lmstudio') if isinstance(metrics.get('lmstudio'), dict) else {}
+    loaded = lms.get('loaded_models') if isinstance(lms.get('loaded_models'), list) else []
+    entry = next(
+        (
+            item for item in loaded
+            if isinstance(item, dict) and item.get('name') == model_name and not item.get('replica_gpu_uuid')
+        ),
+        None,
+    )
+    if entry is None:
+        return 0.0
+
+    def _entry_fallback_mb(gpu_count: int) -> float:
+        raw_bytes = _positive_float(entry.get('vram_bytes')) or _positive_float(entry.get('size_bytes'))
+        if raw_bytes is None or gpu_count <= 0:
+            return 0.0
+        return (raw_bytes / (1024.0 * 1024.0)) / gpu_count
+
+    observed = entry.get('observed_gpus')
+    model_gpus: set[int] = set()
+    on_gpu_mb = 0.0
+    if isinstance(observed, list) and observed:
+        for row in observed:
+            if not isinstance(row, dict):
+                continue
+            idx = row.get('index')
+            if isinstance(idx, int) and not isinstance(idx, bool):
+                model_gpus.add(idx)
+                if idx == gpu_index:
+                    mb = _positive_float(row.get('memory_used_mb'))
+                    if mb is not None:
+                        on_gpu_mb += mb
+        if gpu_index not in model_gpus:
+            return 0.0
+        if on_gpu_mb <= 0.0:
+            on_gpu_mb = _entry_fallback_mb(len(model_gpus))
+    else:
+        placement = entry.get('configured_placement') if isinstance(entry.get('configured_placement'), dict) else {}
+        indices = placement.get('gpu_indices')
+        if not isinstance(indices, list) or not indices:
+            return 0.0
+        model_gpus = {i for i in indices if isinstance(i, int) and not isinstance(i, bool)}
+        if gpu_index not in model_gpus:
+            return 0.0
+        on_gpu_mb = _entry_fallback_mb(len(model_gpus))
+
+    if on_gpu_mb <= 0.0 or (model_gpus & state.occupied_gpu_indices):
+        return 0.0
+    by_idx = _gpu_slots_by_index(state)
+    if any(not _gpu_is_quiet(by_idx.get(idx)) for idx in model_gpus):
+        return 0.0
+    return on_gpu_mb
+
+
+def _gpu_fits_after_reclaim(gpu: GpuSlotInfo, reclaim_mb: float, min_vram_mb: int, policy: SchedulerPolicy) -> bool:
+    if reclaim_mb <= 0.0 or gpu.free_vram_mb is None:
+        return False
+    if min_vram_mb > 0 and (gpu.free_vram_mb + reclaim_mb) < min_vram_mb:
+        return False
+    if gpu.total_vram_mb is not None and gpu.total_vram_mb > 0.0 and gpu.used_vram_mb is not None:
+        projected_used = max(0.0, gpu.used_vram_mb - reclaim_mb)
+        if (projected_used / gpu.total_vram_mb * 100.0) >= policy.vram_guard_pct:
+            return False
+    return True
+
+
 def _schedule_resource_recovery(db, state, queued_jobs, node_states, usage, policy, tier, ts):
     """Create one bounded, host-locked unload job; clients never own recovery state.
 
@@ -303,13 +574,10 @@ def _schedule_resource_recovery(db, state, queued_jobs, node_states, usage, poli
     node = state.node
     metrics = node.metrics or {}
     support = metrics.get('resource_recovery') or {}
-    if (not policy.auto_resource_recovery or not state.ready_slot or state.is_remote
-            or node.mode != 'host' or node.auth_password_hash
+    if (not policy.auto_resource_recovery or not (state.ready_slot or state.ready_gpu_slot)
+            or state.is_remote or node.mode != 'host' or node.auth_password_hash
             or 'resource.recovery' not in (node.capabilities or [])
             or not isinstance(support, dict) or support.get('supported') is not True):
-        return None
-    # Never clear caches while work (including an external pending queue) is active.
-    if state.comfyui_running or state.comfyui_pending or state.max_util_pct is None or state.max_util_pct > 20:
         return None
     previous = _latest_recovery(db, node.id)
     if previous:
@@ -318,23 +586,103 @@ def _schedule_resource_recovery(db, state, queued_jobs, node_states, usage, poli
         last_attempt = _ensure_utc(previous.finished_at or previous.created_at)
         if last_attempt and (ts - last_attempt).total_seconds() < policy.recovery_cooldown_s:
             return None
-    # The quiet interval starts after the last centrally managed work, or after a
-    # blocked request arrived if this host has no work history.
-    last_finished = db.scalar(select(Job.finished_at).where(
-        Job.node_id == node.id, Job.finished_at.is_not(None),
-    ).order_by(desc(Job.finished_at)).limit(1))
-    if last_finished and (ts - _ensure_utc(last_finished)).total_seconds() < policy.recovery_idle_s:
-        return None
     if any((j.parameters or {}).get('model_action') and
            (j.parameters or {}).get('target_node_id') == node.id for j in queued_jobs):
         return None
+
+    # Whole-host recovery requires every card on the host to be idle and quiet.
+    host_last_finished = db.scalar(select(Job.finished_at).where(
+        Job.node_id == node.id, Job.finished_at.is_not(None),
+    ).order_by(desc(Job.finished_at)).limit(1))
+    host_quiet = (
+        state.ready_slot
+        and not state.comfyui_running
+        and not state.comfyui_pending
+        and state.max_util_pct is not None
+        and state.max_util_pct <= 20
+        and (not host_last_finished or (ts - _ensure_utc(host_last_finished)).total_seconds() >= policy.recovery_idle_s)
+    )
+
+    caps = set(node.capabilities or [])
+    comfy = metrics.get('comfyui') or {}
+    comfy_cache_idle = (
+        support.get('comfyui_cache') is True
+        and 'comfyui.model_control' in caps
+        and comfy.get('queue_status') == 'online'
+        and isinstance(comfy.get('running'), list) and not comfy['running']
+        and isinstance(comfy.get('pending'), list) and not comfy['pending']
+        and not state.comfyui_running
+        and not state.comfyui_pending
+    )
+
+    attempts_by_job: dict[str, int] | None = None
+    pinned: set[str] | None = None
+    gpu_last_finished_cache: dict[int, datetime | None] = {}
+
+    def _gpu_quiet_interval_elapsed(gpu_index: int) -> bool:
+        if gpu_index not in gpu_last_finished_cache:
+            gpu_last_finished_cache[gpu_index] = db.scalar(select(Job.finished_at).where(
+                Job.node_id == node.id,
+                Job.finished_at.is_not(None),
+                or_(Job.assigned_gpu_index == gpu_index, Job.assigned_gpu_index.is_(None)),
+            ).order_by(desc(Job.finished_at)).limit(1))
+        last_fin = gpu_last_finished_cache[gpu_index]
+        return not last_fin or (ts - _ensure_utc(last_fin)).total_seconds() >= policy.recovery_idle_s
+
+    def last_used(model: str) -> datetime:
+        cond = Job.model.like('comfyui:%') if model == 'comfyui:*' else (Job.model == model)
+        used = db.scalar(select(Job.finished_at).where(
+            Job.node_id == node.id, cond, Job.finished_at.is_not(None),
+        ).order_by(desc(Job.finished_at)).limit(1))
+        return _ensure_utc(used) or datetime.min.replace(tzinfo=timezone.utc)
+
+    def _emit_recovery(waiting: Job, evaluation: CandidateEval, model: str, gpu: GpuSlotInfo | None = None):
+        params: dict[str, Any] = {
+            'model_action': 'unload',
+            'target_node_id': node.id,
+            'resource_recovery': True,
+            'recovery_for_job_id': waiting.id,
+            'recovery_guards': evaluation.guard_blockers,
+        }
+        if gpu is not None:
+            params['gpu_index'] = gpu.index
+        recovery = Job(
+            name='自動調整：釋放閒置模型 ' + model[:95],
+            source='scheduler-recovery',
+            model=model,
+            priority=10,
+            created_at=ts,
+            parameters=params,
+        )
+        db.add(recovery)
+        db.flush()
+        gpu_note = f'（GPU {gpu.index}）' if gpu is not None else ''
+        reason = f'資源不足，自動釋放閒置模型 {model}{gpu_note}；完成後等待新的資源回報再派工。'
+        db.add(Event(job_id=waiting.id, message=reason))
+        db.add(Event(job_id=recovery.id, message=reason))
+        meta: dict[str, Any] = {
+            'resource_recovery': True,
+            'recovery_for_job_id': waiting.id,
+            'guard_blockers': evaluation.guard_blockers,
+        }
+        if gpu is not None:
+            meta['gpu_index'] = gpu.index
+            meta['assigned_gpu_index'] = gpu.index
+            meta['assigned_gpu_uuid'] = gpu.uuid
+        _record_decision(
+            db, action='dispatch', policy=policy, job=recovery,
+            node_state=state, reason=reason, breakdown=meta, now_ts=ts,
+        )
+        return recovery, reason, meta
+
     for waiting in sorted(queued_jobs, key=lambda j: (-j.priority, _ensure_utc(j.created_at) or ts)):
         if (waiting.parameters or {}).get('model_action'):
             continue
         evaluation = evaluate_job_on_node(waiting, state, usage, policy, tier, ts)
         if evaluation.blockers or not evaluation.guard_blockers:
             continue
-        if not set(evaluation.guard_blockers).intersection({
+        guard_set = set(evaluation.guard_blockers)
+        if not guard_set.intersection({
             'ram_pressure_guard', 'ram_headroom_guard', 'memory_stall_guard',
             'vram_cold_load_guard', 'display_gpu_guard',
         }):
@@ -344,63 +692,209 @@ def _schedule_resource_recovery(db, state, queued_jobs, node_states, usage, poli
         if any(other.node.id != node.id and evaluate_job_on_node(
             waiting, other, usage, policy, tier, ts).runnable for other in node_states.values()):
             continue
-        attempts = db.scalar(select(func.count()).select_from(Job).where(
-            Job.source == 'scheduler-recovery',
-            Job.parameters['recovery_for_job_id'].as_string() == waiting.id,
-        ))
-        if attempts >= 3:
+        # Both lookups read jobs.parameters (it holds whole prompts) and run inside the claim's node lock: once per
+        # host per claim, not once per waiting job. Per job they held the lock for minutes with many guard-blocked jobs.
+        if attempts_by_job is None:
+            attempts_by_job = _recovery_attempts(db)
+        if attempts_by_job.get(waiting.id, 0) >= 3:
             continue
-        pinned = set()
-        controls = db.scalars(select(Job).where(
-            Job.node_id == node.id, Job.status == 'completed',
-            Job.parameters['model_action'].as_string().in_(('load', 'unload')),
-        ).order_by(desc(Job.finished_at), desc(Job.created_at))).all()
-        seen = set()
-        comfy_reset = False
-        for control in controls:
-            if control.model == 'comfyui:*' and (control.parameters or {}).get('model_action') == 'unload':
-                comfy_reset = True
-            if comfy_reset and control.model.startswith('comfyui:'):
-                continue
-            if control.model not in seen:
-                seen.add(control.model)
-                if (control.parameters or {}).get('model_action') == 'load':
-                    pinned.add(control.model)
+        if pinned is None:
+            pinned = _pinned_models(db, node.id)
         # Only the agent's own llama-server processes and idle ComfyUI cache.
-        choices = [m for m in support.get('managed_models', [])
-                   if isinstance(m, str) and len(m) <= 100 and m.startswith('lmstudio:') and m != evaluation.effective_model and m not in pinned]
-        comfy = metrics.get('comfyui') or {}
-        if (support.get('comfyui_cache') is True and comfy.get('queue_status') == 'online'
-                and isinstance(comfy.get('running'), list) and not comfy['running']
-                and isinstance(comfy.get('pending'), list) and not comfy['pending']
-                and not any(m.startswith('comfyui:') for m in pinned)
-                and not (waiting.model.startswith('comfyui:') and evaluation.warm_hit)):
-            choices.append('comfyui:*')
-        # Least recently used model first; clear one target then measure again.
-        def last_used(model):
-            used = db.scalar(select(Job.finished_at).where(Job.node_id == node.id,
-                Job.model == model, Job.finished_at.is_not(None)).order_by(desc(Job.finished_at)).limit(1))
-            return _ensure_utc(used) or datetime.min.replace(tzinfo=timezone.utc)
-        choices = [m for m in choices if m.split(':', 1)[0] + '.model_control' in (node.capabilities or [])]
+        managed_choices = [
+            m for m in support.get('managed_models', [])
+            if isinstance(m, str) and len(m) <= 100 and m.startswith('lmstudio:')
+            and m != evaluation.effective_model and m not in pinned
+            and (m.split(':', 1)[0] + '.model_control') in caps
+        ]
+        comfy_eligible = (
+            comfy_cache_idle
+            and not any(m.startswith('comfyui:') for m in pinned)
+            and not (waiting.model.startswith('comfyui:') and evaluation.warm_hit)
+        )
+
+        # Per-GPU recovery for single-GPU pinned jobs blocked by VRAM on otherwise-eligible cards:
+        # check each card's own idle state and reclaimable VRAM (ComfyUI cache + managed llama) rather than the whole host.
+        ram_or_stall_blocked = bool(guard_set.intersection({'ram_pressure_guard', 'ram_headroom_guard', 'memory_stall_guard'}))
+        if is_gpu_pinned_job(waiting, evaluation.effective_model) and 'vram_cold_load_guard' in guard_set and not ram_or_stall_blocked:
+            min_vram_mb = pinned_job_min_vram_mb(waiting, evaluation.effective_model)
+            for gpu in vram_recovery_candidate_gpus(waiting, evaluation.effective_model, state, policy):
+                if not _gpu_is_quiet(gpu) or not _gpu_quiet_interval_elapsed(gpu.index):
+                    continue
+                items_on_gpu: list[tuple[str, float]] = []
+                if comfy_eligible:
+                    comfy_mb = _comfyui_reclaimable_on_gpu(state, gpu.index)
+                    if comfy_mb > 0.0:
+                        items_on_gpu.append(('comfyui:*', comfy_mb))
+                for m in managed_choices:
+                    llama_mb = _managed_llama_reclaimable_on_gpu(state, m, gpu.index)
+                    if llama_mb > 0.0:
+                        items_on_gpu.append((m, llama_mb))
+                total_reclaim_mb = sum(mb for _, mb in items_on_gpu)
+                if not _gpu_fits_after_reclaim(gpu, total_reclaim_mb, min_vram_mb, policy):
+                    continue
+                model = min((m for m, _ in items_on_gpu), key=lambda m: (last_used(m), m))
+                return _emit_recovery(waiting, evaluation, model, gpu=gpu)
+            continue
+
+        if not host_quiet:
+            continue
+        choices = list(managed_choices) + (['comfyui:*'] if comfy_eligible else [])
         if not choices:
             continue
         model = min(choices, key=lambda m: (last_used(m), m))
-        recovery = Job(name='自動調整：釋放閒置模型 ' + model[:95],
-            source='scheduler-recovery', model=model, priority=10, created_at=ts,
-            parameters={'model_action': 'unload', 'target_node_id': node.id,
-                        'resource_recovery': True, 'recovery_for_job_id': waiting.id,
-                        'recovery_guards': evaluation.guard_blockers})
-        db.add(recovery)
-        db.flush()
-        reason = f'資源不足，自動釋放閒置模型 {model}；完成後等待新的資源回報再派工。'
-        db.add(Event(job_id=waiting.id, message=reason))
-        db.add(Event(job_id=recovery.id, message=reason))
-        meta = {'resource_recovery': True, 'recovery_for_job_id': waiting.id,
-                'guard_blockers': evaluation.guard_blockers}
-        _record_decision(db, action='dispatch', policy=policy, job=recovery,
-            node_state=state, reason=reason, breakdown=meta, now_ts=ts)
-        return recovery, reason, meta
+        return _emit_recovery(waiting, evaluation, model)
     return None
+
+
+# Blockers a host clears by itself once its current work finishes (jobs are never interrupted).
+_DRAINABLE_BLOCKERS = frozenset({'slot_occupied'})
+_DRAINABLE_GUARDS = frozenset({'vram_cold_load_guard', 'ram_pressure_guard', 'ram_headroom_guard', 'memory_stall_guard'})
+
+
+def _is_service_job(job: Job) -> bool:
+    params = job.parameters or {}
+    return any(params.get(k) for k in ('model_action', 'storage_delete', 'resource_recovery'))
+
+
+def _drainable(ev: CandidateEval) -> bool:
+    """Waiting on this host only for running work to finish or for resources that work holds."""
+    return (
+        not ev.runnable
+        and set(ev.blockers) <= _DRAINABLE_BLOCKERS
+        and set(ev.guard_blockers) <= _DRAINABLE_GUARDS
+    )
+
+
+def _drain_for_higher_priority(
+    db,
+    claiming_state: NodeState,
+    queued_jobs: list[Job],
+    runnable_candidates: list[CandidateEval],
+    evals_here: dict[str, CandidateEval],
+    node_states: dict[str, NodeState],
+    service_usage,
+    policy: SchedulerPolicy,
+    tariff_tier: str,
+    throughput,
+    ts: datetime,
+) -> list[CandidateEval]:
+    """Stop starting lower-priority work on a host a higher-priority job is waiting for.
+
+    Running jobs are never interrupted: the host finishes them, then the waiting job takes the
+    freed slot (or resource recovery frees memory for it). Only one host drains per waiting job,
+    the one it fits best, and only while the job cannot run anywhere right now.
+    Returns the candidates that must not start on this host.
+    """
+    if not getattr(policy, 'strict_priority_bands', True):
+        return []
+    lower = [c for c in runnable_candidates if not _is_service_job(c.job)]
+    if not lower:
+        return []
+    lowest_band = min(effective_band(c.job, ts, policy) for c in lower)
+    drain_after = float(getattr(policy, 'drain_after_s', 10) or 0)
+    drain_max = float(getattr(policy, 'drain_max_s', 900) or 0)
+
+    waiting = sorted(
+        (j for j in queued_jobs if not _is_service_job(j) and priority_band(j.priority) > lowest_band),
+        key=lambda j: (-priority_band(j.priority), _ensure_utc(j.created_at) or ts, j.id),
+    )
+    for held in waiting:
+        here = evals_here.get(held.id)
+        if here is None or not _drainable(here):
+            continue
+        wait_s = max(0.0, (ts - (_ensure_utc(held.created_at) or ts)).total_seconds())
+        if wait_s < drain_after or (drain_max > 0 and wait_s >= drain_after + drain_max):
+            continue
+        best: CandidateEval | None = here
+        runnable_elsewhere = False
+        for nid, st in node_states.items():
+            if nid == claiming_state.node.id:
+                continue
+            ev = evaluate_job_on_node(held, st, service_usage, policy, tariff_tier, ts,
+                                      allow_fallback=False, throughput=throughput, all_node_states=node_states)
+            if ev.runnable:
+                runnable_elsewhere = True
+                break
+            if _drainable(ev) and (ev.node_fit_score, nid) > (best.node_fit_score, best.node_state.node.id):
+                best = ev
+        if runnable_elsewhere or best is not here:
+            continue
+
+        held_band = priority_band(held.priority)
+        scoped_gpu = here.assigned_gpu_index
+        drained = [
+            c for c in lower
+            if effective_band(c.job, ts, policy) < held_band
+            and (scoped_gpu is None or c.assigned_gpu_index is None or c.assigned_gpu_index == scoped_gpu)
+        ]
+        if not drained:
+            continue
+        reasons = list(here.blockers) + list(here.guard_blockers)
+        _record_decision(
+            db,
+            action='drain',
+            policy=policy,
+            job=held,
+            node_state=claiming_state,
+            score=here.score,
+            reason=(
+                f"{claiming_state.node.name} 暫停開始較低優先任務（{len(drained)} 筆），"
+                f"執行中的任務照常完成後改派高優先任務（{'、'.join(reasons)}）。"
+            ),
+            breakdown={
+                'held_job_id': held.id,
+                'held_band': BAND_NAMES.get(held_band, str(held_band)),
+                'held_priority': held.priority,
+                'held_wait_s': round(wait_s, 1),
+                'held_blockers': reasons,
+                'scoped_gpu_index': scoped_gpu,
+                'drained_job_ids': [c.job.id for c in drained[:20]],
+                'drained_count': len(drained),
+            },
+            throttle_s=30,
+            now_ts=ts,
+        )
+        return drained
+    return []
+
+
+def _prefer_work_only_this_host_can_run(
+    candidates: list[CandidateEval],
+    node_id: str,
+    node_states: dict[str, NodeState],
+    throughput: ThroughputStats | None,
+    policy: SchedulerPolicy,
+    ts: datetime,
+) -> list[CandidateEval]:
+    """A host that can run queued work no other online host can take runs that work first.
+
+    Work other hosts can also serve then waits for them rather than taking the one host able to drain the rest
+    of the queue (e.g. chat requests filling the only ComfyUI host while images pile up). It applies only while
+    such work is runnable here, never against a higher priority band, and never to model actions.
+    """
+    others = [st for nid, st in node_states.items() if nid != node_id and st.online and not st.maintenance]
+
+    def only_here(cand: CandidateEval) -> bool:
+        params = cand.job.parameters or {}
+        if any(params.get(k) for k in ('model_action', 'storage_delete', 'resource_recovery')):
+            return False
+        if params.get('target_node_id') == node_id:
+            return True
+        return not any(
+            _job_compatible_model_for_node(cand.job, st, allow_fallback=True, throughput=throughput,
+                                           policy=policy, now_ts=ts)[0] is not None
+            for st in others
+        )
+
+    scarce = {c.job.id for c in candidates if only_here(c)}
+    if not scarce or len(scarce) == len(candidates):
+        return candidates
+    top_band = max(effective_band(c.job, ts, policy) for c in candidates if c.job.id in scarce)
+    return [
+        c for c in candidates
+        if c.job.id in scarce or (c.job.parameters or {}).get('model_action') or effective_band(c.job, ts, policy) > top_band
+    ]
 
 
 def select_job_for_claim(
@@ -425,7 +919,11 @@ def select_job_for_claim(
         node_states[claiming_node.id] = claiming_state
         _normalize_cluster_compute_scores(node_states)
 
-    if not (claiming_state.ready_slot or claiming_state.ready_gpu_slot or claiming_state.ready_batch_slot) or not queued_jobs:
+    if not queued_jobs:
+        return None
+    if not (claiming_state.ready_slot or claiming_state.ready_gpu_slot or claiming_state.ready_batch_slot):
+        _record_blocked(db, policy=policy, node_state=claiming_state, ts=ts, reason_code='no_ready_slot',
+                        queued_count=len(queued_jobs))
         return None
 
     # Completion is not proof that RAM/VRAM was reclaimed. Require a subsequent
@@ -439,6 +937,8 @@ def select_job_for_claim(
             sampled_at = None
         if (sampled_at is None or sampled_at <= _ensure_utc(last_recovery.finished_at)
                 or (_ensure_utc(claiming_node.last_seen) or ts) <= _ensure_utc(last_recovery.finished_at)):
+            _record_blocked(db, policy=policy, node_state=claiming_state, ts=ts,
+                            reason_code='awaiting_recovery_heartbeat', queued_count=len(queued_jobs))
             return None
 
     other_ready_states = [
@@ -447,14 +947,20 @@ def select_job_for_claim(
     ]
 
     runnable_candidates: list[CandidateEval] = []
+    evals_here: dict[str, CandidateEval] = {}
+    blocked_jobs: list[tuple[Job, list[str]]] = []
+    deferred_or_yielded = 0
     untargeted_llm_demand = Counter(
         job.model for job in queued_jobs if job.model.startswith('lmstudio:')
         and not any((job.parameters or {}).get(k) for k in ('target_node_id', 'model_action', 'storage_delete', 'resource_recovery'))
     )
 
+    draining = draining_models(queued_jobs, claiming_node.id)
     for job in queued_jobs:
         params = job.parameters or {}
         is_control = bool(params.get('model_action'))
+        if is_manual_unload(job):
+            continue  # Manual unloads have their own lane (manual_unload.pick_manual_unload), not a slot.
 
         # Primary availability check across ALL ready nodes (determines whether fallback is permitted now).
         primary_ready_elsewhere = any(
@@ -518,11 +1024,19 @@ def select_job_for_claim(
             )
             if fb_cand.runnable:
                 cand = fb_cand
+        evals_here[job.id] = cand
+
+        if not is_control and is_draining(draining, cand.effective_model):
+            # A manual unload of this model is waiting for its in-flight jobs on this host.
+            blocked_jobs.append((job, ['model_unloading']))
+            continue
 
         if cand.blockers:
+            blocked_jobs.append((job, list(cand.blockers)))
             continue
 
         if cand.guard_blockers:
+            deferred_or_yielded += 1
             _record_decision(
                 db,
                 action='defer',
@@ -597,21 +1111,42 @@ def select_job_for_claim(
                             'yield_factors': why,
                             'claiming_breakdown': cand.breakdown,
                             'preferred_breakdown': best_other.breakdown,
+                            'request': request_features(params, cand.cache_hit),
+                            'candidates': [_candidate_snapshot(cand, ts), _candidate_snapshot(best_other, ts)],
                         },
                         throttle_s=10,
                         now_ts=ts,
                     )
+                    deferred_or_yielded += 1
                     continue
 
         runnable_candidates.append(cand)
 
+    drained = _drain_for_higher_priority(
+        db, claiming_state, queued_jobs, runnable_candidates, evals_here, node_states,
+        service_usage, policy, tariff_tier, throughput, ts,
+    )
+    if drained:
+        drained_ids = {c.job.id for c in drained}
+        runnable_candidates = [c for c in runnable_candidates if c.job.id not in drained_ids]
+        blocked_jobs.extend((c.job, ['drain_for_higher_priority']) for c in drained)
+
+    runnable_candidates = _prefer_work_only_this_host_can_run(
+        runnable_candidates, claiming_node.id, node_states, throughput, policy, ts)
+
     if not runnable_candidates:
+        if blocked_jobs:
+            # Guard defers and yields keep their own per-job records; this covers the silent skips.
+            _record_blocked(db, policy=policy, node_state=claiming_state, ts=ts,
+                            reason_code='all_blocked' if not deferred_or_yielded else 'blocked_or_deferred',
+                            queued_count=len(queued_jobs), blocked=blocked_jobs)
         return _schedule_resource_recovery(db, claiming_state, queued_jobs,
             node_states, service_usage, policy, tariff_tier, ts)
 
     runnable_candidates.sort(
         key=lambda c: (
             0 if (c.job.parameters or {}).get('model_action') else 1,
+            -effective_band(c.job, ts, policy),
             -c.score,
             _ensure_utc(c.job.created_at) or ts,
             c.job.id,
@@ -670,6 +1205,16 @@ def select_job_for_claim(
                 queued_same_model_short_count += 1
 
         reason = _summarize_dispatch_reason(cand, policy, service_usage)
+        # Decision snapshot: the chosen host and every other host's evaluation of the same job.
+        candidate_rows = [_candidate_snapshot(cand, ts)]
+        if not (locked.parameters or {}).get('model_action'):
+            for nid, other_st in node_states.items():
+                if nid == claiming_node.id:
+                    continue
+                candidate_rows.append(_candidate_snapshot(evaluate_job_on_node(
+                    locked, other_st, service_usage, policy, tariff_tier, ts,
+                    allow_fallback=False, throughput=throughput, all_node_states=node_states,
+                ), ts))
         meta = {
             'score': cand.score,
             'node_fit_score': cand.node_fit_score,
@@ -696,9 +1241,13 @@ def select_job_for_claim(
             'needs_ctx_expand': cand.needs_ctx_expand,
             'lookahead_needed_tokens': lookahead_needed_tokens,
             'queued_same_model_short_count': queued_same_model_short_count,
+            'request': request_features(locked.parameters, cand.cache_hit),
+            'candidates': candidate_rows,
         }
         if cand.replica_load_config is not None:
             meta['replica_load_config'] = cand.replica_load_config
+        if cand.shares_host:
+            meta['shares_host'] = True
         _record_decision(
             db,
             action='dispatch',

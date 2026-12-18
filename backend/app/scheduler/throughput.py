@@ -134,6 +134,27 @@ def model_family_key(model_id: str | None) -> str:
     return normalize_model_key(model_id).rsplit('/', 1)[-1]
 
 
+LLM_RUNTIMES = ('ollama', 'lmstudio', 'vllm', 'llamacpp')
+_PINNED_PREFIXES = (*LLM_RUNTIMES, 'comfyui', 'dkol', 'dkol.asr')
+
+
+def is_runtime_pinned(model_id: str | None) -> bool:
+    """True when a request names its runtime ('lmstudio:x'). Ollama tags such as 'qwen3:8b' are not prefixes."""
+    return isinstance(model_id, str) and ':' in model_id and model_id.split(':', 1)[0].strip().lower() in _PINNED_PREFIXES
+
+
+def bare_request_matches(requested: str, spec: dict[str, Any]) -> bool:
+    """Whether a catalog entry serves an unprefixed model request (same rules at submission and at dispatch)."""
+    req = (requested or '').strip()
+    mid = spec.get('id')
+    if not req or not isinstance(mid, str):
+        return False
+    if req in {spec.get('name'), spec.get('display_name'), spec.get('runtime_model')}:
+        return True
+    req_norm = normalize_model_key(req)
+    return bool(req_norm) and (normalize_model_key(mid) == req_norm or model_family_key(mid) == model_family_key(req))
+
+
 def model_equivalence_enabled() -> bool:
     import os
 
@@ -333,6 +354,9 @@ def compute_cluster_throughput(
             model_streak_done.add(mkey)
         elif j.status in ('failed', 'unknown'):
             if j.status == 'failed' and is_client_input_error_job(j):
+                continue
+            if j.status == 'failed' and (j.runtime_state or {}).get('error_code') == 'endpoint_unreachable':
+                # The request never reached the engine (firewall, stopped process): not evidence the host is failing.
                 continue
             age_s = max(0.0, (now_ts - (fin or now_ts)).total_seconds())
             if age_s <= failure_window_s:

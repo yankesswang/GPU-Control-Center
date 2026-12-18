@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 from .. import db as database
 from ..artifacts import load_artifact_bytes
 from ..context_guard import is_context_overflow_job_snapshot
-from ..job_records import public_job_dict, record
+from ..job_records import public_job_dict, record, strip_nul
 from ..models import Job, JobArtifact
 from ..scheduler import check_admission
 from ..webhooks import validate_webhook_url
@@ -83,7 +83,7 @@ def _enqueue_external_job(
                 model=model,
                 priority=priority,
                 steps=20,
-                parameters=params,
+                parameters=strip_nul(params),
             )
             db.add(job)
             db.flush()

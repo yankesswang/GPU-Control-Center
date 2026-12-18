@@ -256,6 +256,24 @@ def normalize_lmstudio_load_config(load_config: dict[str, Any] | None) -> dict[s
     return out or None
 
 
+def rest_lmstudio_load_config(config: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Normalize a loaded instance's `config` from LM Studio's REST `/api/v1/models` (snake_case already).
+
+    Only descriptive fields: the context one request may use, batch size and attention/offload flags.
+    """
+    if not isinstance(config, dict):
+        return None
+    out: dict[str, Any] = {}
+    for key in ('context_length', 'eval_batch_size'):
+        value = config.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            out[key] = value
+    for key in ('flash_attention', 'offload_kv_cache_to_gpu'):
+        if isinstance(config.get(key), bool):
+            out[key] = config[key]
+    return out or None
+
+
 def build_lmstudio_gpu_config(
     target_gpus: list[int] | None,
     available_gpu_indices: list[int],
@@ -319,6 +337,15 @@ def _proc_tokens_and_hints(proc: dict[str, Any]) -> tuple[str | None, str | None
     except ValueError:
         tokens = cmdline.split() if cmdline else []
     return _parse_safe_hints(tokens)
+
+
+def comfyui_gpu_indices(processes: dict[int, dict[str, Any]]) -> list[int]:
+    """Sorted GPU indices of the sampled ComfyUI processes."""
+    found: set[int] = set()
+    for proc in processes.values():
+        if isinstance(proc, dict) and _is_comfyui_process(proc):
+            found.update(r['index'] for r in proc.get('gpus') or [] if isinstance(r, dict) and isinstance(r.get('index'), int))
+    return sorted(found)
 
 
 def _is_comfyui_process(proc: dict[str, Any]) -> bool:
@@ -832,12 +859,15 @@ def attach_gpu_other_processes(
     by_gpu: dict[int, list[dict[str, Any]]] = {}
     comfy_port = _url_port(comfyui_url)
     comfy_snap_models = list((comfyui or {}).get('active_models') or [])
-    comfy_torch_vram: dict[int, int] = {}
-    for dev in (comfyui or {}).get('devices') or []:
-        dev_idx = dev.get('index')
+    comfy_devices = [d for d in (comfyui or {}).get('devices') or [] if isinstance(d.get('index'), int)]
+    # ComfyUI numbers its CUDA devices from 0 among the GPUs it can see. When it sees fewer GPUs than
+    # the host has (CUDA_VISIBLE_DEVICES), its device k is the k-th physical GPU its process uses.
+    comfy_restricted = bool(comfy_devices) and len(comfy_devices) < len([g for g in gpus if isinstance(g.get('index'), int)])
+    comfy_torch_vram_local: dict[int, int] = {}
+    for dev in comfy_devices:
         tv = dev.get('torch_vram_total')
-        if isinstance(dev_idx, int) and isinstance(tv, (int, float)):
-            comfy_torch_vram[dev_idx] = int(tv)
+        if isinstance(tv, (int, float)):
+            comfy_torch_vram_local[dev['index']] = int(tv)
     comfy_pids = {
         pid for pid, proc in (processes or {}).items()
         if pid not in excluded and _is_comfyui_process(proc)
@@ -849,6 +879,16 @@ def attach_gpu_other_processes(
             label, category = summarize_process_entry(proc)
             proc_models: list[dict[str, Any]] = []
             has_gpu_tagged_models = False
+            gpu_rows = [r for r in (proc.get('gpus') or []) if isinstance(r.get('index'), int)]
+            physical_of_local = (
+                dict(enumerate(sorted(r['index'] for r in gpu_rows)))
+                if category == 'comfyui' and comfy_restricted else {}
+            )
+
+            def _physical(local: Any) -> Any:
+                return physical_of_local.get(local, local) if isinstance(local, int) and physical_of_local else local
+
+            comfy_torch_vram = {_physical(k): v for k, v in comfy_torch_vram_local.items()}
             if category == 'comfyui':
                 proc_models = extract_comfyui_models_from_paths(proc.get('paths') or set())
                 _, _, proc_port = _proc_tokens_and_hints(proc)
@@ -866,9 +906,12 @@ def attach_gpu_other_processes(
                 if comfy_telemetry_empty:
                     proc_models = []
                 elif comfy_snap_models and is_configured_proc:
-                    proc_models = sort_comfyui_models(comfy_snap_models + proc_models)
+                    snap = [
+                        {**m, 'gpu_index': _physical(m.get('gpu_index'))} if physical_of_local else m
+                        for m in comfy_snap_models
+                    ]
+                    proc_models = sort_comfyui_models(snap + proc_models)
                 has_gpu_tagged_models = any(isinstance(m.get('gpu_index'), int) for m in proc_models)
-            gpu_rows = [r for r in (proc.get('gpus') or []) if isinstance(r.get('index'), int)]
             active_model_gpus: set[int] = set()
             if proc_models and gpu_rows:
                 if len(gpu_rows) == 1:

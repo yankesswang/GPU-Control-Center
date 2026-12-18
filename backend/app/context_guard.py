@@ -38,8 +38,12 @@ _CONTEXT_OVERFLOW_PATTERNS = (
 
 _CTX_BUCKETS = (2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144)
 
-# Rough CJK Unicode blocks (Han, Hiragana, Katakana, Hangul, CJK symbols).
-_CJK_RE = re.compile(r'[\u3000-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]')
+# Rough CJK Unicode blocks (Han, Hiragana, Katakana, Hangul, CJK symbols, full-width forms).
+_CJK_RE = re.compile(r'[\u3000-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff\uff00-\uffef]')
+_ASCII_DIGIT_RE = re.compile(r'[0-9]')
+_ASCII_SPACE_RE = re.compile(r'[ \t\n\r\f\v]')
+_ASCII_PUNCT_RE = re.compile(r'[!-/:-@\[-`{-~]')
+_ASTRAL_RE = re.compile(r'[\U00010000-\U0010ffff]')
 
 
 class ContextLengthExceededError(RuntimeError):
@@ -114,7 +118,11 @@ def is_context_overflow_job_snapshot(job_dict: dict[str, Any] | None) -> bool:
 def estimate_text_tokens(text: str) -> tuple[int, int]:
     """Return (estimated_tokens, conservative_min_tokens) for a text string.
 
-    Accounts for CJK characters (~1 token/char vs ~0.25 token/char for ASCII).
+    Weights per character class, fitted against a BPE tokenizer (Qwen3.8) on 110 real prompts: ASCII letters
+    ~0.14, digits ~1.15 (split one per token), ASCII punctuation ~0.85, whitespace ~0.5, other non-CJK Unicode
+    (math symbols, Greek, zero-width spaces) ~2.2, astral (math alphanumerics) ~1.0. CJK stays at 1.05, above the
+    measured ~0.71, so Chinese prompts keep their margin. A flat 3.8 chars/token for every non-CJK character
+    underestimated math-heavy paper text up to 2.2x, so replicas got a per-slot context the request overflowed.
     `conservative_min_tokens` is intentionally lower so strict pre-flight rejection
     never falsely rejects a prompt that would actually fit the tokenizer.
     """
@@ -122,7 +130,15 @@ def estimate_text_tokens(text: str) -> tuple[int, int]:
         return 0, 0
     cjk_count = len(_CJK_RE.findall(text))
     other_count = max(0, len(text) - cjk_count)
-    est = int(round(cjk_count * 1.05 + other_count / 3.8))
+    non_ascii = len(text) - len(text.encode('ascii', 'ignore'))
+    digits = len(_ASCII_DIGIT_RE.findall(text))
+    spaces = len(_ASCII_SPACE_RE.findall(text))
+    punct = len(_ASCII_PUNCT_RE.findall(text))
+    astral = len(_ASTRAL_RE.findall(text)) if non_ascii else 0
+    letters = max(0, len(text) - non_ascii - digits - spaces - punct)
+    other_unicode = max(0, non_ascii - cjk_count - astral)
+    est = int(round(cjk_count * 1.05 + letters * 0.14 + digits * 1.15 + punct * 0.85 + spaces * 0.5
+                    + other_unicode * 2.2 + astral * 1.0))
     # Conservative lower bound: BPE can merge common CJK bigrams (~0.6 tok/char) and English words (~5.5 chars/tok).
     min_bound = int(cjk_count * 0.55 + other_count / 5.5)
     return max(1, est), max(1, min_bound) if len(text) >= 6 else 0
@@ -1026,7 +1042,7 @@ def preflight_validate_context(
     """
     if not candidate_models or params.get('model_action') or params.get('storage_delete'):
         return params, {}
-    if any(m == 'demo.progress' or m.startswith(('comfyui:', 'dkol:')) for m in candidate_models):
+    if any(m == 'demo.progress' or m.startswith(('comfyui:', 'dkol:', 'dkol.asr:')) for m in candidate_models):
         return params, {}
 
     est_tokens, min_tokens = estimate_prompt_tokens(params)

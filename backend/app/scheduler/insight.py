@@ -1,7 +1,7 @@
 """Read-only views: queue ranking, wait explanations, dispatch simulation and scheduler state."""
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy import desc, select
@@ -10,8 +10,18 @@ from ..energy import rate_at_timestamp
 from ..models import Job, SchedulerDecision, SchedulerPolicy, now
 from .dispatch import _cluster_snapshot, _summarize_dispatch_reason
 from .evaluation import evaluate_job_on_node
-from .node_state import CandidateEval, NodeState, ServiceUsage
-from .policy import SLA_BASE_BOOST, _encode, _ensure_utc, get_job_sla_class, serialize_policy
+from .instances import LiveInstance, live_instances
+from .node_state import CandidateEval, NodeState, ServiceUsage, is_confined_comfyui_holder, replica_model_id
+from .policy import (
+    BAND_NAMES,
+    SLA_BASE_BOOST,
+    _encode,
+    _ensure_utc,
+    effective_band,
+    get_job_sla_class,
+    priority_band,
+    serialize_policy,
+)
 from .throughput import ThroughputStats, normalize_model_key
 
 
@@ -88,12 +98,28 @@ def _rank_queued_jobs(
     entries.sort(
         key=lambda item: (
             0 if item['is_control'] else 1,
+            -effective_band(item['job'], now_ts, policy),
             -item['score'],
             _ensure_utc(item['job'].created_at) or now_ts,
             item['job'].id,
         )
     )
     return entries
+
+
+def _recent_drain(db, job_id: str, ts: datetime, window_s: int = 60) -> SchedulerDecision | None:
+    """Latest drain decision that holds a host for this job or keeps this job off a host."""
+    rows = db.scalars(
+        select(SchedulerDecision)
+        .where(SchedulerDecision.action == 'drain', SchedulerDecision.recorded_at >= ts - timedelta(seconds=window_s))
+        .order_by(desc(SchedulerDecision.recorded_at))
+        .limit(20)
+    ).all()
+    for row in rows:
+        meta = row.breakdown if isinstance(row.breakdown, dict) else {}
+        if row.job_id == job_id or job_id in (meta.get('drained_job_ids') or []):
+            return row
+    return None
 
 
 def explain_job_scheduling(db, job_id: str, *, now_ts: datetime | None = None) -> dict[str, Any] | None:
@@ -190,12 +216,37 @@ def explain_job_scheduling(db, job_id: str, *, now_ts: datetime | None = None) -
     else:
         reason, summary, decision_action = 'terminal', '任務已結束，沒有等待排程。', 'terminal'
 
+    band = effective_band(job, ts, policy)
+    priority_note = None
+    if job.status == 'queued':
+        ahead = 0
+        for item in ranked:
+            if item['job'].id == job.id:
+                break
+            if not item['is_control'] and effective_band(item['job'], ts, policy) > band:
+                ahead += 1
+        drain = _recent_drain(db, job.id, ts)
+        if drain is not None:
+            node_name = node_states[drain.selected_node_id].node.name if drain.selected_node_id in node_states else drain.selected_node_id
+            if drain.job_id == job.id:
+                priority_note = f'{node_name} 已暫停開始較低優先任務，執行中的任務完成後改派此任務。'
+            else:
+                priority_note = f'{node_name} 正在為較高優先任務排空（執行中任務完成後換手），此任務暫不在該主機開始。'
+        elif ahead:
+            priority_note = f'前方有 {ahead} 筆較高優先任務，會先派送。'
+        if priority_note:
+            summary = f'{summary} {priority_note}'
+
     usage = service_usage.get(job.source)
     return {
         'job_id': job.id,
         'status': job.status,
         'source': job.source,
         'sla_class': get_job_sla_class(job.parameters),
+        'priority': job.priority,
+        'priority_band': BAND_NAMES.get(priority_band(job.priority)),
+        'effective_band': BAND_NAMES.get(band),
+        'priority_note': priority_note,
         'reason': reason,
         'decision_action': decision_action,
         'summary': summary,
@@ -401,6 +452,47 @@ def simulate_dispatch(
     }
 
 
+def _gpu_activity(st: NodeState, instances: list[LiveInstance]) -> dict[str, Any]:
+    """Keep process placement, resident models and scheduler work separate."""
+    metrics = st.node.metrics or {}
+    comfy = metrics.get('comfyui')
+    cards = {g.index for g in st.gpu_slots}
+    comfy_cards = st.comfy_gpus or frozenset()
+    # A partial process map cannot identify the card used by a particular prompt.
+    return {
+        'comfyui_gpu_indices': sorted(comfy_cards) if comfy_cards and comfy_cards <= cards else None,
+        'comfyui_queue_known': isinstance(comfy, dict) and comfy.get('status') == 'online'
+        and comfy.get('queue_status') == 'online',
+        'gpu_activity': [
+            {
+                'index': g.index,
+                'utilization': g.util_pct,
+                'loaded_models': sorted({inst.model for inst in instances if g.index in inst.gpu_indices}),
+            }
+            for g in sorted(st.gpu_slots, key=lambda slot: slot.index)
+        ],
+    }
+
+
+def _holder_cards(st: NodeState, holder: Job, instances: list[LiveInstance]) -> list[int]:
+    """Report known scheduler/instance scope without changing assigned_gpu_index."""
+    index = holder.assigned_gpu_index
+    if is_confined_comfyui_holder(holder, st.comfy_gpus):
+        return sorted(st.comfy_gpus or ())
+    model = replica_model_id(holder.model)
+    if model:
+        matches = [inst for inst in instances if inst.model == model and
+                   (inst.gpu == index if index is not None else not inst.replica)]
+        if len(matches) == 1:
+            return list(matches[0].gpu_indices)
+        config = (holder.runtime_state or {}).get('instance_config')
+        if index is not None and isinstance(config, dict):
+            indices = config.get('gpu_indices')
+            if isinstance(indices, list) and index in indices and all(type(i) is int for i in indices):
+                return indices
+    return [index] if index is not None else []
+
+
 def build_scheduler_state(db, *, decision_limit: int = 30, now_ts: datetime | None = None) -> dict[str, Any]:
     """Return full live cluster state, fairness table, ranked queue plan, and recent decisions."""
     ts = now_ts or now()
@@ -410,13 +502,16 @@ def build_scheduler_state(db, *, decision_limit: int = 30, now_ts: datetime | No
 
     recent_decisions = db.scalars(
         select(SchedulerDecision)
+        .where(SchedulerDecision.action != 'blocked')
         .order_by(desc(SchedulerDecision.recorded_at), desc(SchedulerDecision.id))
         .limit(max(1, min(decision_limit, 200)))
     ).all()
 
     nodes_out = []
     for st in node_states.values():
+        instances = live_instances(st)
         nodes_out.append({
+            **_gpu_activity(st, instances),
             'node_id': st.node.id,
             'name': st.node.name,
             'mode': st.node.mode,
@@ -430,6 +525,11 @@ def build_scheduler_state(db, *, decision_limit: int = 30, now_ts: datetime | No
             'gpu_slots_total': len(st.gpu_slots),
             'occupied_gpu_indices': sorted(st.occupied_gpu_indices),
             'free_gpu_indices': list(st.free_gpu_indices),
+            'reserved_gpu_indices': sorted(st.reserved_gpu_indices),
+            'display_guard_gpu_indices': (
+                sorted(g.index for g in st.gpu_slots if g.display_busy)
+                if 'display_gpu_guard' in st.resource_guard_blockers else []
+            ),
             'default_runtime': st.node.default_runtime,
             'gpu_count': st.gpu_count,
             'primary_gpu_name': st.primary_gpu_name,
@@ -477,6 +577,7 @@ def build_scheduler_state(db, *, decision_limit: int = 30, now_ts: datetime | No
                     'model': h.model,
                     'status': h.status,
                     'assigned_gpu_index': h.assigned_gpu_index,
+                    'gpu_indices': _holder_cards(st, h, instances),
                 }
                 for h in st.holders
             ],

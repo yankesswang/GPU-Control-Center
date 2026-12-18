@@ -7,16 +7,15 @@ from .. import cluster_service, job_service
 from .. import db as database
 from ..context_guard import ContextLengthExceededError, preflight_validate_context
 from ..errors import ApiError
-from ..job_records import job_queue_order, public_job_dict, record
+from ..job_records import job_queue_order, public_job_dict, record, strip_nul, summary_job_dict
 from ..models import (
     Job,
 )
 from ..scheduler import (
     check_admission,
     compute_cache_routing_keys,
+    bare_request_matches,
     equivalent_llm_candidates,
-    model_family_key,
-    normalize_model_key,
     pick_best_candidate_model,
 )
 from ..schemas import JobInput
@@ -25,7 +24,7 @@ router = APIRouter()
 
 
 @router.get('/api/jobs')
-def jobs(limit: int = 100, status: str | None = None, source: str | None = None):
+def jobs(limit: int = 100, status: str | None = None, source: str | None = None, view: str = 'full'):
     with database.Session() as db:
         stmt = select(Job)
         if status:
@@ -33,7 +32,8 @@ def jobs(limit: int = 100, status: str | None = None, source: str | None = None)
         if source:
             stmt = stmt.where(Job.source == source)
         stmt = stmt.order_by(*job_queue_order()).limit(max(1, min(limit, 500)))
-        return [public_job_dict(j) for j in db.scalars(stmt)]
+        encode_job = summary_job_dict if view == 'summary' else public_job_dict
+        return [encode_job(j) for j in db.scalars(stmt)]
 
 
 @router.post('/api/jobs', status_code=201)
@@ -41,6 +41,7 @@ def create_job(body: JobInput):
     catalog = {m['id']: m for m in cluster_service.list_models()}
     is_comfy = body.model.startswith('comfyui:') or body.task_type in ('image_generate', 'comfy_workflow')
     candidate_models: list[str] = []
+    dynamic_request: str | None = None
     resolved_model = body.model
     if is_comfy:
         is_workflow = body.model == 'comfyui:workflow' or body.task_type == 'comfy_workflow' or bool(body.workflow)
@@ -79,19 +80,16 @@ def create_job(body: JobInput):
                     and m.get('model_type', 'llm') == 'llm'
                 ]
             else:
-                req_norm = normalize_model_key(req)
                 matched_specs = [
                     m for m in catalog.values()
                     if m.get('runtime') in ('ollama', 'lmstudio', 'vllm', 'llamacpp')
                     and m.get('model_type', 'llm') == 'llm'
-                    and (
-                        req in {m.get('name'), m.get('display_name'), m.get('runtime_model')}
-                        or (req_norm and normalize_model_key(m.get('id')) == req_norm)
-                        or (req_norm and model_family_key(m.get('id')) == model_family_key(req))
-                    )
+                    and bare_request_matches(req, m)
                 ]
             if not matched_specs:
                 raise HTTPException(422, 'Unknown model; select one from /api/models')
+            # The request named no runtime: keep it so dispatch can re-match it against hosts that come back later.
+            dynamic_request = req
             candidate_models = [m['id'] for m in matched_specs]
             with database.Session() as db:
                 resolved_model = pick_best_candidate_model(
@@ -237,12 +235,16 @@ def create_job(body: JobInput):
             if len(candidate_models) > 1:
                 params['candidate_models'] = candidate_models
                 params['requested_model'] = body.model.strip()
+            if dynamic_request:
+                params['requested_model'] = dynamic_request
             if cleaned_fallbacks:
                 params['fallback_models'] = cleaned_fallbacks
             if body.allow_defer is not None:
                 params['allow_defer'] = body.allow_defer
             if body.session_id and body.session_id.strip():
                 params['session_id'] = body.session_id.strip()
+            if body.experiment is not None:
+                params['experiment'] = body.experiment.model_dump(exclude_none=True)
             if not is_comfy:
                 try:
                     params, ctx_meta = preflight_validate_context(
@@ -257,7 +259,7 @@ def create_job(body: JobInput):
                 cache_keys = compute_cache_routing_keys(params)
                 if cache_keys.get('session_hash') or cache_keys.get('prefix_hashes'):
                     params['cache_routing'] = cache_keys
-            job = Job(**fields, parameters=params)
+            job = Job(**fields, parameters=strip_nul(params))
             db.add(job)
             db.flush()
             sla_note = f'（SLA={body.sla_class}）' if body.sla_class else ''

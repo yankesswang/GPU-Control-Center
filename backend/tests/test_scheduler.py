@@ -66,7 +66,7 @@ def register_gpu_host(
             'id': mid,
             'name': name,
             'runtime': rt,
-            'model_type': 'llm',
+            'model_type': 'diffusion' if rt == 'comfyui' else 'llm',
             'runtime_model': name,
             'capability': mid,
         }
@@ -390,9 +390,12 @@ def test_display_gpu_guard_not_diluted_by_idle_second_gpu(client):
     assert claim_job(client, 'host') is None
     explain = client.get(f"/api/jobs/{job['id']}/explain").json()
     assert 'display_gpu_guard' in explain['candidates'][0]['blockers']
+    node = client.get('/api/scheduler/state').json()['nodes'][0]
+    assert node['display_guard_gpu_indices'] == [0]
     policy = client.get('/api/scheduler/policy').json()
     policy['protect_display_gpu'] = False
     assert client.put('/api/scheduler/policy', json=policy).status_code == 200
+    assert client.get('/api/scheduler/state').json()['nodes'][0]['display_guard_gpu_indices'] == []
     assert claim_job(client, 'host')['id'] == job['id']
 
 
@@ -583,6 +586,178 @@ def test_delayed_pre_recovery_measurement_cannot_resume_inference(client):
     assert claim_job(client, 'recover-host')['id'] == waiting['id']
 
 
+def _dual_gpu_asr_host(client, node_id='trx50-asr', *, gpus, comfyui=None, lmstudio=None, managed_models=(), comfyui_cache=True):
+    asr = 'dkol.asr:qwen3-asr-1.7b'
+    r = client.put(f'/api/agent/nodes/{node_id}', headers=AUTH, json={
+        'name': node_id,
+        'mode': 'host',
+        'capabilities': [asr, 'resource.recovery', 'comfyui.model_control', 'lmstudio.model_control'],
+        'model_catalog': [{
+            'id': asr, 'name': 'Qwen3-ASR 1.7B', 'runtime': 'dkol',
+            'runtime_model': 'qwen3-asr-1.7b', 'model_type': 'asr', 'capability': asr,
+        }],
+        'metrics': {
+            'simulated': False,
+            'cpu_percent': 10.0,
+            'ram_percent': 35.0,
+            'ram_available_gb': 64.0,
+            'resource_metrics_sampled_at': now().isoformat(),
+            'gpus': gpus,
+            'comfyui': comfyui if comfyui is not None else {
+                'status': 'online', 'queue_status': 'online', 'running': [], 'pending': [],
+                'devices': [{'torch_vram_total': 18000 * 1024 * 1024}],
+            },
+            **({'lmstudio': lmstudio} if lmstudio is not None else {}),
+            'resource_recovery': {
+                'supported': True,
+                'managed_models': list(managed_models),
+                'comfyui_cache': comfyui_cache,
+            },
+        },
+    })
+    assert r.status_code == 200, r.text
+    return asr
+
+
+def _submit_waiting_asr(client, *, key='asr-rec-1', age_s=45):
+    r = client.post('/api/v1/dkol/asr/transcribe', headers={'Idempotency-Key': key}, json={
+        'model': 'dkol.asr:qwen3-asr-1.7b',
+        'source_url': 'https://example.com/audio.mp3',
+        'language': 'auto',
+    })
+    assert r.status_code == 202, r.text
+    job = r.json()['job']
+    with app_db.Session.begin() as db:
+        db.get(Job, job['id']).created_at = now() - timedelta(seconds=age_s)
+    return job
+
+
+def test_per_gpu_recovery_reclaims_idle_comfyui_on_gpu1_despite_busy_display_gpu0(client):
+    gpus = [
+        {'index': 0, 'uuid': 'GPU-0', 'name': 'RTX 4090', 'memory_used_mb': 20000, 'memory_total_mb': 24576,
+         'utilization': 47, 'temperature_c': 55, 'display_active': True},
+        {'index': 1, 'uuid': 'GPU-1', 'name': 'RTX 4090', 'memory_used_mb': 20500, 'memory_total_mb': 24576,
+         'utilization': 2, 'temperature_c': 40, 'display_active': False,
+         'other_processes': [{'category': 'comfyui', 'memory_used_mb': 18500}]},
+    ]
+    _dual_gpu_asr_host(client, gpus=gpus)
+    waiting = _submit_waiting_asr(client, key='asr-comfy-gpu1')
+
+    recovered = claim_job(client, 'trx50-asr')
+    assert recovered is not None
+    assert recovered['source'] == 'scheduler-recovery'
+    assert recovered['model'] == 'comfyui:*'
+    assert recovered['parameters']['gpu_index'] == 1
+    assert recovered['assigned_gpu_index'] == 1
+    assert recovered['parameters']['recovery_for_job_id'] == waiting['id']
+
+    complete_job(client, recovered, duration_s=1)
+    # After fresh heartbeat shows GPU 1 freed, ASR lands on GPU 1.
+    gpus[1]['memory_used_mb'] = 1000
+    gpus[1]['other_processes'] = []
+    _dual_gpu_asr_host(client, gpus=gpus, comfyui_cache=False,
+                       comfyui={'status': 'online', 'queue_status': 'online', 'running': [], 'pending': [], 'devices': []})
+    dispatched = claim_job(client, 'trx50-asr')
+    assert dispatched is not None
+    assert dispatched['id'] == waiting['id']
+    assert dispatched['assigned_gpu_index'] == 1
+
+
+def test_per_gpu_recovery_picks_lru_on_target_card_across_comfyui_and_llama(client):
+    gpus = [
+        {'index': 0, 'uuid': 'GPU-0', 'name': 'RTX 4090', 'memory_used_mb': 22000, 'memory_total_mb': 24576,
+         'utilization': 47, 'temperature_c': 55, 'display_active': True},
+        {'index': 1, 'uuid': 'GPU-1', 'name': 'RTX 4090', 'memory_used_mb': 21000, 'memory_total_mb': 24576,
+         'utilization': 0, 'temperature_c': 38, 'display_active': False,
+         'other_processes': [{'category': 'comfyui', 'memory_used_mb': 10000}]},
+    ]
+    lmstudio = {
+        'status': 'online',
+        'backend': 'direct_llama',
+        'loaded_models': [
+            {'name': 'gpu0-ancient', 'observed_gpus': [{'index': 0, 'memory_used_mb': 18000}]},
+            {'name': 'gpu1-older', 'observed_gpus': [{'index': 1, 'memory_used_mb': 10000}]},
+        ],
+    }
+    _dual_gpu_asr_host(
+        client,
+        gpus=gpus,
+        lmstudio=lmstudio,
+        managed_models=('lmstudio:gpu0-ancient', 'lmstudio:gpu1-older'),
+        comfyui={'status': 'online', 'queue_status': 'online', 'running': [], 'pending': [],
+                 'devices': [{'torch_vram_total': 10000 * 1024 * 1024}]},
+    )
+    # ComfyUI finished 2 min ago; gpu1-older finished 20 min ago; gpu0-ancient has never run (oldest on host, wrong card).
+    with app_db.Session.begin() as db:
+        db.add(Job(name='Recent comfy', model='comfyui:workflow', source='api', status='completed',
+                   node_id='trx50-asr', priority=0, assigned_gpu_index=1,
+                   finished_at=now() - timedelta(minutes=2), parameters={}))
+        db.add(Job(name='Older llama', model='lmstudio:gpu1-older', source='api', status='completed',
+                   node_id='trx50-asr', priority=0, assigned_gpu_index=1,
+                   finished_at=now() - timedelta(minutes=20), parameters={}))
+    _submit_waiting_asr(client, key='asr-lru-gpu1')
+
+    recovered = claim_job(client, 'trx50-asr')
+    assert recovered is not None
+    assert recovered['model'] == 'lmstudio:gpu1-older'
+    assert recovered['parameters']['gpu_index'] == 1
+    assert recovered['assigned_gpu_index'] == 1
+
+
+def test_per_gpu_recovery_runs_on_idle_gpu1_while_gpu0_has_active_gcc_job(client):
+    gpus = [
+        {'index': 0, 'uuid': 'GPU-0', 'name': 'RTX 4090', 'memory_used_mb': 10000, 'memory_total_mb': 24576,
+         'utilization': 80, 'temperature_c': 65, 'display_active': False},
+        {'index': 1, 'uuid': 'GPU-1', 'name': 'RTX 4090', 'memory_used_mb': 21000, 'memory_total_mb': 24576,
+         'utilization': 0, 'temperature_c': 40, 'display_active': False,
+         'other_processes': [{'category': 'comfyui', 'memory_used_mb': 18500}]},
+    ]
+    _dual_gpu_asr_host(client, gpus=gpus)
+    # Active GCC pinned job on GPU 0, plus a job that just finished on GPU 0 5 seconds ago.
+    with app_db.Session.begin() as db:
+        db.add(Job(name='Active on GPU 0', model='dkol.asr:qwen3-asr-1.7b', source='api', status='running',
+                   node_id='trx50-asr', priority=0, assigned_gpu_index=0,
+                   started_at=now() - timedelta(seconds=10), parameters={'task_type': 'dkol_asr'}))
+        db.add(Job(name='Recent on GPU 0', model='dkol.asr:qwen3-asr-1.7b', source='api', status='completed',
+                   node_id='trx50-asr', priority=0, assigned_gpu_index=0,
+                   finished_at=now() - timedelta(seconds=5), parameters={'task_type': 'dkol_asr'}))
+    _submit_waiting_asr(client, key='asr-while-gpu0-busy')
+
+    recovered = claim_job(client, 'trx50-asr')
+    assert recovered is not None
+    assert recovered['model'] == 'comfyui:*'
+    assert recovered['parameters']['gpu_index'] == 1
+    assert recovered['assigned_gpu_index'] == 1
+
+
+def test_per_gpu_recovery_skips_insufficient_reclaim_or_busy_target_gpu(client):
+    # Case 1: GPU 1 free (3000 MB) + ComfyUI reclaimable (2000 MB) = 5000 MB < 8000 MB needed for ASR.
+    gpus = [
+        {'index': 0, 'uuid': 'GPU-0', 'name': 'RTX 4090', 'memory_used_mb': 22000, 'memory_total_mb': 24576,
+         'utilization': 47, 'temperature_c': 55, 'display_active': True},
+        {'index': 1, 'uuid': 'GPU-1', 'name': 'RTX 4090', 'memory_used_mb': 21576, 'memory_total_mb': 24576,
+         'utilization': 0, 'temperature_c': 40, 'display_active': False,
+         'other_processes': [{'category': 'comfyui', 'memory_used_mb': 2000}]},
+    ]
+    _dual_gpu_asr_host(
+        client, gpus=gpus,
+        comfyui={'status': 'online', 'queue_status': 'online', 'running': [], 'pending': [],
+                 'devices': [{'torch_vram_total': 2000 * 1024 * 1024}]},
+    )
+    _submit_waiting_asr(client, key='asr-insufficient')
+    assert claim_job(client, 'trx50-asr') is None
+
+    # Case 2: Enough reclaimable VRAM on GPU 1, but GPU 1 itself is busy (35% util > 20%).
+    gpus[1]['utilization'] = 35
+    gpus[1]['other_processes'] = [{'category': 'comfyui', 'memory_used_mb': 18500}]
+    _dual_gpu_asr_host(
+        client, gpus=gpus,
+        comfyui={'status': 'online', 'queue_status': 'online', 'running': [], 'pending': [],
+                 'devices': [{'torch_vram_total': 18500 * 1024 * 1024}]},
+    )
+    assert claim_job(client, 'trx50-asr') is None
+
+
 def test_compute_power_hardware_and_observed_tps_routing(client):
     register_gpu_host(
         client,
@@ -746,6 +921,32 @@ def test_cross_runtime_dynamic_model_routing_and_auto(client):
     assert leased2 is not None and leased2['id'] == job2['id']
     assert leased2['model'] == 'lmstudio:qwen2.5:7b'
     assert leased2['scheduler_decision']['used_fallback'] is False
+
+
+def test_queued_bare_request_reexpands_to_runtime_that_returns(client):
+    # At submission only the lmstudio copy exists, so the job resolves to a single candidate.
+    register_gpu_host(client, 'node-lm', models=['lmstudio:qwen3.8-27b'], gpu_util=90.0, vram_used_mb=22000.0)
+    job = submit_llm(client, name='bare-single', source='paper-atlas-notes', model='qwen3.8-27b')
+    assert job['model'] == 'lmstudio:qwen3.8-27b'
+    assert job['parameters']['requested_model'] == 'qwen3.8-27b'
+
+    # A host whose llama.cpp copy reappears afterwards picks up the job that was already waiting.
+    register_gpu_host(client, 'node-llama', models=['llamacpp:qwen3.8-27b'])
+    leased = claim_job(client, 'node-llama')
+    assert leased is not None and leased['id'] == job['id']
+    assert leased['model'] == 'llamacpp:qwen3.8-27b'
+    assert leased['parameters']['routed_from_model'] == 'lmstudio:qwen3.8-27b'
+
+
+def test_queued_runtime_pinned_request_is_not_reexpanded(client):
+    register_gpu_host(client, 'node-lm', models=['lmstudio:qwen3.8-27b'], gpu_util=90.0, vram_used_mb=22000.0)
+    job = submit_llm(client, name='pinned', source='api', model='lmstudio:qwen3.8-27b')
+    assert 'requested_model' not in job['parameters']
+
+    register_gpu_host(client, 'node-llama', models=['llamacpp:qwen3.8-27b'])
+    assert claim_job(client, 'node-llama') is None
+    leased = claim_job(client, 'node-lm')
+    assert leased is not None and leased['id'] == job['id']
 
 
 def test_true_idle_scoring_and_idle_first_preset(client):
@@ -1380,8 +1581,16 @@ def test_qwen_backlog_uses_two_cuda_replicas_and_a_third_gpu_host(client):
     assert {c['assigned_gpu_uuid'] for c in local} == {'GPU-test-0', 'GPU-test-1'}
     assert all(c['scheduler_decision']['replica_load_config']['context_length'] == 32768 for c in local)
     assert len({third['id'], *(c['id'] for c in local)}) == 3
-    assert claim_job(client, 'local-cuda') is None
+    # The rest join the free slots of the two copies still loading instead of waiting for them to report.
+    joined = _claim_all(client, 'local-cuda')
+    slots = local[0]['scheduler_decision']['replica_load_config']['parallel_slots']
+    assert len(joined) == min(2, 2 * (slots - 1))
+    assert all(c['assigned_gpu_index'] in (0, 1) and c['scheduler_decision']['warm_hit'] is False for c in joined)
     assert claim_job(client, 'other-host') is None
+    for c in joined:
+        complete_job(client, c, duration_s=1)
+    jobs.append(submit_llm(client, name='qwen-late', model=model, max_tokens=7000, num_ctx=32768,
+                           preferred_node_id='local-cuda'))
     warm_index = local[0]['assigned_gpu_index']
     direct_metrics['lmstudio']['loaded_models'] = [{
         'name': 'qwen3.8-27b',
@@ -1623,10 +1832,11 @@ def test_host_preference_validation(client):
     assert client.put('/api/scheduler/policy', json={'weight_host_preference': 11}).status_code == 422
 
 
-# ------------------------------------- remote router host: one copy per card when the model fits one GPU
+# ------------------------------------- remote instance host: one placement algorithm for every model
 
 QWEN27 = 'lmstudio:qwen3.8-27b'
-QWEN4_ROUTER = 'llamacpp:qwen3.5-4b'
+QWEN4 = 'lmstudio:qwen3.5-4b'
+BIG = 'lmstudio:big-70b'
 
 
 @pytest.fixture
@@ -1636,24 +1846,35 @@ def ssh_gpus(monkeypatch):
     monkeypatch.setattr(ssh_mod.ssh_telemetry, 'overlay', lambda node_id, metrics, **kw: metrics)
 
 
-def _register_remote_router_host(client, node_id='z890', *, used_mb=200, router_loaded=(), replicas=()):
-    gpus = [dict(name='RTX 4090', index=i, uuid=f'GPU-z-{i}', memory_total_mb=24564, memory_used_mb=used_mb,
+def _gpus(used_mb):
+    used = used_mb if isinstance(used_mb, (list, tuple)) else [used_mb] * 4
+    return [dict(name='RTX 4090', index=i, uuid=f'GPU-z-{i}', memory_total_mb=24564, memory_used_mb=used[i],
                  temperature_c=40, utilization=0) for i in range(4)]
+
+
+def _register_instance_host(client, node_id='z890', *, used_mb=200, instances=(), extra_models=()):
+    """z890 as it runs now: no LM Studio app, its SSD models served only by GCC's llama-server instances."""
     metrics = {
         'remote': True,
         'ram_available_gb': 170,
         'lmstudio': {'status': 'online', 'backend': 'direct_llama', 'cuda_replicas': True,
-                     'loaded_models_status': 'online', 'loaded_models': [dict(r) for r in replicas]},
-        'llamacpp': {'status': 'online', 'router': True, 'max_resident_models': 3, 'loaded_models_status': 'online',
-                     'loaded_models': [{'name': n, 'model_id': f'llamacpp:{n}', 'runtime': 'llamacpp'}
-                                       for n in router_loaded]},
+                     'loaded_models_status': 'online', 'loaded_models': [dict(i) for i in instances]},
     }
-    # As on a real host, the router lists the 27b too, without a file size (only the SSD scan has one).
-    register_gpu_host(client, node_id, models=[QWEN27, QWEN4_ROUTER, 'llamacpp:qwen3.8-27b'],
-                      model_sizes={QWEN27: 15_358_213_024, QWEN4_ROUTER: 2_707_513_696},
-                      gpus_override=gpus, extra_metrics=metrics)
+    register_gpu_host(client, node_id, models=[QWEN27, QWEN4, *extra_models],
+                      model_sizes={QWEN27: 15_358_213_024, QWEN4: 2_707_513_696, BIG: 40_000_000_000},
+                      gpus_override=_gpus(used_mb), extra_metrics=metrics)
     with app_db.Session.begin() as db:
         db.get(Node, node_id).connection_host = '10.0.0.55'
+
+
+def _instance(name, gpu, ctx=8192, slots=4, observed_mb=None, gpus=None):
+    cards = gpus or [gpu]
+    inst = {'name': name, 'replica_gpu_uuid': f'GPU-z-{cards[0]}', 'parallel_slots': slots,
+            'configured_placement': {'mode': 'pinned', 'gpu_indices': cards},
+            'load_config': {'context_length': ctx, 'parallel_slots': slots, 'kv_cache_quantization': 'q8_0'}}
+    if observed_mb is not None:
+        inst['observed_gpus'] = [{'index': c, 'memory_used_mb': observed_mb} for c in cards]
+    return inst
 
 
 def _claim_all(client, node_id):
@@ -1663,44 +1884,465 @@ def _claim_all(client, node_id):
     return claimed
 
 
-def test_remote_four_gpu_host_runs_one_replica_per_card_beside_router_jobs(client, ssh_gpus):
-    _register_remote_router_host(client)
+def test_hot_model_scales_out_one_instance_per_card(client, ssh_gpus):
+    _register_instance_host(client)
     big = [submit_llm(client, name=f'summary-{i}', model=QWEN27, max_tokens=7000, num_ctx=32768) for i in range(4)]
-    small = submit_llm(client, name='figure', model=QWEN4_ROUTER, max_tokens=400)
+    claimed = {c['id']: c for c in _claim_all(client, 'z890')}
+    assert set(claimed) == {j['id'] for j in big}
+    # Each load still starting holds its VRAM, so the next copy goes to another card instead of splitting.
+    assert {c['assigned_gpu_index'] for c in claimed.values()} == {0, 1, 2, 3}
+    assert all(c['scheduler_decision']['replica_load_config']['context_length'] == 32768 for c in claimed.values())
+    with app_db.Session() as db:
+        state = db.get(Job, big[0]['id']).runtime_state
+    assert state['instance_config']['context_length'] == 32768
+
+
+def test_requests_batch_onto_instances_that_are_still_loading(client, ssh_gpus):
+    _register_instance_host(client)
+    jobs = [submit_llm(client, name=f'summary-{i}', model=QWEN27, max_tokens=2000) for i in range(8)]
     claimed = _claim_all(client, 'z890')
-    by_id = {c['id']: c for c in claimed}
-    assert set(by_id) == {j['id'] for j in big} | {small['id']}
-    replicas = [by_id[j['id']] for j in big]
-    # Not split over four cards: each request holds a whole copy on its own GPU.
-    assert {c['assigned_gpu_index'] for c in replicas} == {0, 1, 2, 3}
-    assert all(c['scheduler_decision']['replica_load_config']['context_length'] == 32768 for c in replicas)
-    # The small router model runs at the same time instead of waiting for the replicas.
-    assert by_id[small['id']]['assigned_gpu_index'] is None
+    # No load has finished, yet all eight run: four start a copy per card, four join those copies' free slots.
+    assert {c['id'] for c in claimed} == {j['id'] for j in jobs}
+    starters, joiners = claimed[:4], claimed[4:]
+    assert {c['assigned_gpu_index'] for c in starters} == {0, 1, 2, 3}
+    assert sorted(c['assigned_gpu_index'] for c in joiners) == [0, 1, 2, 3]
+    by_gpu = {c['assigned_gpu_index']: c['scheduler_decision']['replica_load_config'] for c in starters}
+    for c in joiners:
+        config = c['scheduler_decision']['replica_load_config']
+        assert c['scheduler_decision']['warm_hit'] is False  # It waits for the load.
+        assert {k: config[k] for k in ('context_length', 'parallel_slots', 'kv_cache_quantization')} == {
+            k: by_gpu[c['assigned_gpu_index']][k] for k in ('context_length', 'parallel_slots', 'kv_cache_quantization')}
 
 
-def test_idle_router_copy_is_reclaimed_for_a_replica(client, ssh_gpus):
-    # The router holds the 27b split over all cards (~10 GB each): too little free for a replica without unloading.
-    _register_remote_router_host(client, used_mb=10000, router_loaded=['qwen3.8-27b'])
-    job = submit_llm(client, name='summary', model=QWEN27, max_tokens=7000, num_ctx=32768)
+def test_second_model_takes_one_card_beside_the_first_not_all_of_them(client, ssh_gpus):
+    # The 27b holds a copy on every card; the 4b used to be split over all four by a separate router.
+    _register_instance_host(client, used_mb=17400, instances=[_instance('qwen3.8-27b', g, observed_mb=17350) for g in range(4)])
+    small = submit_llm(client, name='figure', model='llamacpp:qwen3.5-4b', max_tokens=400)
     claimed = claim_job(client, 'z890')
-    assert claimed['id'] == job['id'] and claimed['assigned_gpu_index'] is not None
-    assert claimed['scheduler_decision']['replica_load_config']['reclaim_router'] is True
+    assert claimed['id'] == small['id']
+    assert claimed['assigned_gpu_index'] in (0, 1, 2, 3)
+    config = claimed['scheduler_decision']['replica_load_config']
+    assert 'evict' not in config and 'gpu_indices' not in config
+    # `llamacpp:X` and `lmstudio:X` are one file: the request runs in an instance of it, nowhere else.
+    assert claimed['scheduler_decision'].get('shares_host') is not True
 
 
-def test_replicated_model_waits_for_a_replica_instead_of_loading_into_the_router(client, ssh_gpus):
-    replicas = [{'name': 'qwen3.8-27b', 'replica_gpu_uuid': f'GPU-z-{i}', 'parallel_slots': 1,
-                 'load_config': {'context_length': 32768, 'parallel_slots': 1}} for i in range(4)]
-    _register_remote_router_host(client, used_mb=22000, replicas=replicas)
-    for i in range(4):
-        submit_llm(client, name=f'summary-{i}', model=QWEN27, max_tokens=7000, num_ctx=32768)
-    first = _claim_all(client, 'z890')
-    assert sorted(c['assigned_gpu_index'] for c in first) == [0, 1, 2, 3]
-    assert all(c['scheduler_decision']['warm_hit'] for c in first)
+def test_busy_model_waits_for_its_own_instances_and_never_evicts(client, ssh_gpus):
+    _register_instance_host(client, used_mb=22000,
+                            instances=[_instance('qwen3.8-27b', g, ctx=32768, slots=1, observed_mb=21000) for g in range(4)])
+    first = [submit_llm(client, name=f'summary-{i}', model=QWEN27, max_tokens=7000, num_ctx=32768) for i in range(4)]
+    claimed = _claim_all(client, 'z890')
+    assert sorted(c['assigned_gpu_index'] for c in claimed) == [0, 1, 2, 3]
+    assert all(c['scheduler_decision']['warm_hit'] for c in claimed)
     extra = submit_llm(client, name='summary-extra', model=QWEN27, max_tokens=7000, num_ctx=32768)
-    small = submit_llm(client, name='figure', model=QWEN4_ROUTER, max_tokens=400)
-    # All four replicas busy: the extra 27b request waits, the router's small model still runs.
-    second = _claim_all(client, 'z890')
-    assert [c['id'] for c in second] == [small['id']]
-    complete_job(client, first[0], duration_s=30)
-    third = claim_job(client, 'z890')
-    assert third['id'] == extra['id'] and third['assigned_gpu_index'] == first[0]['assigned_gpu_index']
+    small = submit_llm(client, name='figure', model=QWEN4, max_tokens=400)
+    # Every card is busy: nothing idle to evict, no room for another copy.
+    assert claim_job(client, 'z890') is None
+    done = next(c for c in claimed if c['id'] == first[0]['id'])
+    complete_job(client, done, duration_s=30)
+    again = claim_job(client, 'z890')
+    assert again['id'] == extra['id'] and again['assigned_gpu_index'] == done['assigned_gpu_index']
+    assert small['id'] not in {again['id']}
+
+
+def test_cold_model_evicts_an_idle_instance_of_another_model(client, ssh_gpus):
+    _register_instance_host(client, used_mb=22000,
+                            instances=[_instance('qwen3.8-27b', g, observed_mb=21000) for g in range(4)])
+    submit_llm(client, name='figure', model=QWEN4, max_tokens=400)
+    claimed = claim_job(client, 'z890')
+    config = claimed['scheduler_decision']['replica_load_config']
+    assert config['evict'] == [{'model': 'qwen3.8-27b', 'gpu_index': claimed['assigned_gpu_index']}]
+
+
+def test_instance_chosen_for_eviction_is_not_taken_as_warm_while_the_evictor_loads(client, ssh_gpus):
+    # trx50 GPU 1, 2026-12-16: 0.4 s after a request chose to unload an idle qwen3.5-35b-a3b, a request for that
+    # model took the doomed instance as idle warm, reloaded it, and the first request's load ran out of VRAM.
+    _register_instance_host(client, used_mb=22000, instances=[_instance('qwen3.8-27b', 0, observed_mb=21000)])
+    submit_llm(client, name='figure', model=QWEN4, max_tokens=400)
+    evictor = claim_job(client, 'z890')
+    assert evictor['scheduler_decision']['replica_load_config']['evict'] == [{'model': 'qwen3.8-27b', 'gpu_index': 0}]
+    submit_llm(client, name='summary', model=QWEN27, max_tokens=400)
+    assert claim_job(client, 'z890') is None
+
+
+def test_model_with_an_instance_waits_for_it_instead_of_evicting_others(client, ssh_gpus):
+    instances = [_instance('qwen3.5-4b', 0, slots=1, observed_mb=4000)] + [
+        _instance('qwen3.8-27b', g, observed_mb=21000) for g in (1, 2, 3)]
+    _register_instance_host(client, used_mb=22000, instances=instances)
+    first = submit_llm(client, name='figure-1', model=QWEN4, max_tokens=400)
+    claimed = claim_job(client, 'z890')
+    assert claimed['id'] == first['id'] and claimed['assigned_gpu_index'] == 0
+    assert claimed['scheduler_decision']['warm_hit'] is True
+    submit_llm(client, name='figure-2', model=QWEN4, max_tokens=400)
+    assert claim_job(client, 'z890') is None
+
+
+def test_model_larger_than_any_card_spans_the_fewest_cards(client, ssh_gpus):
+    _register_instance_host(client, extra_models=[BIG])
+    job = submit_llm(client, name='long', model=BIG, max_tokens=400)
+    claimed = claim_job(client, 'z890')
+    assert claimed['id'] == job['id']
+    cards = claimed['scheduler_decision']['replica_load_config']['gpu_indices']
+    assert len(cards) == 2 and cards[0] == claimed['assigned_gpu_index']
+    # A second model still fits on the cards the big one left alone.
+    submit_llm(client, name='figure', model=QWEN4, max_tokens=400)
+    assert claim_job(client, 'z890')['assigned_gpu_index'] not in cards
+
+
+def test_instance_request_loads_only_on_its_card_and_evicts_only_idle_instances(client, ssh_gpus, monkeypatch):
+    from app import runtime_autostart
+    from app.ssh_telemetry import ssh_telemetry
+    calls = []
+    monkeypatch.setattr(runtime_autostart, 'remote_instance_action',
+                        lambda node_id, host, action, **kw: calls.append((action, kw['model'])) or {'ok': True})
+    monkeypatch.setattr(ssh_telemetry, 'trigger_poll', lambda node_id: None)
+    _register_instance_host(client, used_mb=8000, instances=[_instance('qwen3.5-4b', 0)])
+    submit_llm(client, name='notes', model='llamacpp:qwen3.5-4b', max_tokens=400)
+    job = claim_job(client, 'z890')
+    assert job['assigned_gpu_index'] == 0
+
+    def post(model='qwen3.5-4b', **body):
+        return client.post('/api/agent/nodes/z890/llama-instances', headers=AUTH,
+                           json={'job_id': job['id'], 'attempt_id': job['attempt_id'], 'model': model, **body})
+
+    assert post(action='instance_load', replica=True, gpu_indices=[0], context_length=8192).status_code == 200
+    assert post(action='instance_load', replica=True, gpu_indices=[1], context_length=8192).status_code == 409
+    # Only operator model actions may load a shared instance.
+    assert post(action='instance_load', gpu_indices=[1], context_length=8192).status_code == 409
+    # Another model's instance on its own card may be unloaded (evicted) while idle, never loaded.
+    assert post('qwen3.8-27b', action='instance_unload', replica=True, gpu_indices=[0]).status_code == 200
+    assert post('qwen3.8-27b', action='instance_load', replica=True, gpu_indices=[0], context_length=8192).status_code == 409
+    assert post('qwen3.8-27b', action='instance_unload', replica=True, gpu_indices=[1]).status_code == 409
+    busy = submit_llm(client, name='summary', model=QWEN27, max_tokens=400)
+    with app_db.Session.begin() as db:
+        row = db.get(Job, busy['id'])
+        row.node_id, row.assigned_gpu_index, row.status = 'z890', 0, 'running'
+    assert post('qwen3.8-27b', action='instance_unload', replica=True, gpu_indices=[0]).status_code == 409
+    assert calls == [('instance_load', 'qwen3.5-4b'), ('instance_unload', 'qwen3.8-27b')]
+
+
+def test_idle_instances_are_unloaded_per_model_but_busy_and_recent_ones_stay(client, ssh_gpus, monkeypatch):
+    from app import remote_replica_reclaim as reclaim
+    from app.ssh_telemetry import ssh_telemetry
+    monkeypatch.setattr(ssh_telemetry, 'trigger_poll', lambda node_id: None)
+    monkeypatch.setenv('GCC_REMOTE_REPLICA_IDLE_S', '300')
+    _register_instance_host(client, used_mb=8000, instances=[_instance('qwen3.5-4b', g) for g in (0, 1, 2, 3)])
+    jobs = [submit_llm(client, name=f'resume-{i}', model=QWEN4, max_tokens=400) for i in range(3)]
+    claimed = {c['id']: c for c in _claim_all(client, 'z890')}
+    old, recent, running = (claimed[j['id']] for j in jobs)
+    for job in (old, recent):
+        complete_job(client, job, duration_s=5)
+    ts = now()
+    with app_db.Session.begin() as db:
+        db.get(Job, old['id']).finished_at = ts - timedelta(minutes=10)
+        db.get(Job, recent['id']).finished_at = ts - timedelta(minutes=1)
+    # A busy request for another model on the old card does not keep the 4b there.
+    other = submit_llm(client, name='summary', model=QWEN27, max_tokens=400)
+    with app_db.Session.begin() as db:
+        row = db.get(Job, other['id'])
+        row.node_id, row.assigned_gpu_index, row.status = 'z890', old['assigned_gpu_index'], 'running'
+
+    calls = []
+    def fake_unload(node_id, host, model, gpu):
+        calls.append((node_id, model, gpu))
+        return {'ok': True, 'unloaded': True}
+
+    done = reclaim.reclaim_idle_remote_replicas(now=ts, unload=fake_unload)
+    used = {old['assigned_gpu_index'], recent['assigned_gpu_index'], running['assigned_gpu_index']}
+    never_used = ({0, 1, 2, 3} - used).pop()
+    assert sorted(gpu for _, _, gpu in done) == sorted([old['assigned_gpu_index'], never_used])
+    assert all(model == 'qwen3.5-4b' and node == 'z890' for node, model, _ in calls)
+
+    monkeypatch.setenv('GCC_REMOTE_REPLICA_IDLE_S', '0')
+    assert reclaim.reclaim_idle_remote_replicas(now=ts, unload=fake_unload) == []
+
+
+def test_operator_loaded_shared_instance_is_never_reclaimed():
+    from app.remote_replica_reclaim import remote_replicas
+    metrics = {'lmstudio': {'backend': 'direct_llama', 'loaded_models': [
+        {'name': 'qwen3.8-27b', 'configured_placement': {'gpu_indices': [3]}},
+        _instance('qwen3.5-4b', 0),
+        _instance('big-70b', 1, gpus=[1, 2]),
+    ]}}
+    assert remote_replicas(metrics) == [('qwen3.5-4b', 0), ('big-70b', 1)]
+
+
+def test_operator_loaded_instance_serves_its_model_then_scales_out(client, ssh_gpus):
+    shared = {'name': 'qwen3.8-27b', 'parallel_slots': 1,
+              'configured_placement': {'mode': 'pinned', 'gpu_indices': [3]},
+              'load_config': {'context_length': 32768}}
+    _register_instance_host(client, used_mb=[2000, 2000, 2000, 21000], instances=[shared])
+    big = submit_llm(client, name='summary', model=QWEN27, max_tokens=2000)
+    first = claim_job(client, 'z890')
+    assert first['id'] == big['id'] and first['assigned_gpu_index'] is None
+    assert first['scheduler_decision']['shares_host'] is True
+    # Its one slot is busy: the next request gets an instance of its own on another card.
+    again = submit_llm(client, name='summary-2', model=QWEN27, max_tokens=2000)
+    second = claim_job(client, 'z890')
+    assert second['id'] == again['id'] and second['assigned_gpu_index'] in (0, 1, 2)
+    small = submit_llm(client, name='figure', model=QWEN4, max_tokens=400)
+    assert claim_job(client, 'z890')['id'] == small['id']
+
+
+# ------------------------------------- ComfyUI: a process pinned to its own cards; scarce work first
+
+IMG = 'comfyui:minimax_h3_image_pruned_int8_convrot.safetensors'
+
+
+def submit_image(client, name='hero', **extra):
+    res = client.post('/api/jobs', json={'name': name, 'source': 'paper_pipeline', 'model': IMG, 'prompt': 'figure', **extra})
+    assert res.status_code == 201, res.text
+    return res.json()
+
+
+def _comfy_gpus(used_mb, comfy_card):
+    gpus = _gpus(used_mb)
+    gpus[comfy_card]['other_processes'] = [{'pid': 4242, 'label': 'ComfyUI (:8188)', 'category': 'comfyui',
+                                            'memory_used_mb': 400}]
+    return gpus
+
+
+def test_comfyui_placement_comes_from_its_process_or_the_only_card():
+    from app.scheduler.node_state import comfyui_gpu_placement
+    online = {'status': 'online'}
+    assert comfyui_gpu_placement({'comfyui': online, 'gpus': _comfy_gpus(200, 3)}) == frozenset({3})
+    assert comfyui_gpu_placement({'comfyui': online, 'gpus': _gpus(200)}) is None  # Four cards, process unseen.
+    assert comfyui_gpu_placement({'comfyui': online, 'gpus': [{'index': 0}]}) == frozenset({0})
+    assert comfyui_gpu_placement({'comfyui': {'status': 'offline'}, 'gpus': _comfy_gpus(200, 3)}) is None
+    # SSH-monitored hosts store only the cards, since stored metrics carry no process list.
+    assert comfyui_gpu_placement({'comfyui': {**online, 'gpu_indices': [3]}, 'gpus': _gpus(200)}) == frozenset({3})
+
+
+@pytest.mark.parametrize('placement', [[3], [2, 3], None])
+def test_scheduler_distinguishes_comfy_queue_from_loaded_models(client, ssh_gpus, placement):
+    _register_instance_host(client, instances=[_instance('qwen3.8-27b', 0)])
+    update_host_metrics('z890', {'comfyui': {
+        'status': 'online', 'queue_status': 'online', 'gpu_indices': placement,
+        'running': [{'id': 'external'}], 'pending': [],
+    }})
+    node = client.get('/api/scheduler/state').json()['nodes'][0]
+    assert node['comfyui_gpu_indices'] == placement
+    assert node['comfyui_queue_known'] and node['comfyui_running'] == 1
+    assert node['active_holders'] == []
+    assert [g['index'] for g in node['gpu_activity']] == [0, 1, 2, 3]
+    assert node['gpu_activity'][0]['loaded_models'] == ['lmstudio:qwen3.8-27b']
+    assert node['gpu_activity'][3]['loaded_models'] == []
+
+
+def test_image_runs_on_comfyui_card_beside_llm_instances_and_they_keep_coming(client, ssh_gpus):
+    _register_instance_host(client, used_mb=200, extra_models=[IMG])
+    update_host_metrics('z890', {'gpus': _comfy_gpus(200, 3)})
+    chats = [submit_llm(client, name=f'summary-{i}', model=QWEN27, max_tokens=2000) for i in range(3)]
+    assert len(_claim_all(client, 'z890')) == 3
+    image = submit_image(client)
+    claimed = claim_job(client, 'z890')
+    # Busy LLM instances no longer hold the whole host: the image takes the ComfyUI card.
+    assert claimed['id'] == image['id'] and claimed['assigned_gpu_index'] is None
+    assert claimed['scheduler_decision']['shares_host'] is True
+    node = client.get('/api/scheduler/state').json()['nodes'][0]
+    assert next(h for h in node['active_holders'] if h['id'] == image['id'])['gpu_indices'] == [3]
+    # And chats keep getting instances while the image renders.
+    late = submit_llm(client, name='late', model=QWEN4, max_tokens=400)
+    assert claim_job(client, 'z890')['id'] == late['id']
+    # ComfyUI renders one prompt at a time.
+    submit_image(client, name='hero-2')
+    assert claim_job(client, 'z890') is None
+    assert {c['id'] for c in chats}
+
+
+def test_image_waits_for_work_with_unknown_placement(client, ssh_gpus):
+    _register_instance_host(client, used_mb=200, extra_models=[IMG])
+    update_host_metrics('z890', {'gpus': _gpus(200)})  # ComfyUI's card unknown: it is a whole-host job again.
+    submit_llm(client, name='summary', model=QWEN27, max_tokens=2000)
+    assert claim_job(client, 'z890') is not None
+    submit_image(client)
+    assert claim_job(client, 'z890') is None
+
+
+def test_llm_instances_keep_off_the_comfyui_card_while_images_wait(client, ssh_gpus):
+    _register_instance_host(client, used_mb=200, extra_models=[IMG])
+    update_host_metrics('z890', {'gpus': _comfy_gpus(200, 3)})
+    first, waiting = submit_image(client, name='hero-1'), submit_image(client, name='hero-2')
+    assert claim_job(client, 'z890')['id'] == first['id']
+    chats = [submit_llm(client, name=f'summary-{i}', model=QWEN27, max_tokens=2000) for i in range(4)]
+    claimed = _claim_all(client, 'z890')
+    assert {c['id'] for c in claimed} == {c['id'] for c in chats}
+    # hero-2 can only run on GPU 3, so new LLM work goes to the other cards.
+    assert 3 not in {c['assigned_gpu_index'] for c in claimed}
+    assert waiting['id']
+
+
+def test_image_waits_until_the_comfyui_card_has_room(client, ssh_gpus):
+    _register_instance_host(client, used_mb=200, extra_models=[IMG])
+    # An LLM instance fills GPU 3: ComfyUI would run out of memory there.
+    update_host_metrics('z890', {'gpus': _comfy_gpus([200, 200, 200, 22500], 3)})
+    image = submit_image(client)
+    assert claim_job(client, 'z890') is None
+    explain = client.get(f"/api/jobs/{image['id']}/explain").json()
+    z890 = next(c for c in explain['candidates'] if c['node_id'] == 'z890')
+    assert 'vram_cold_load_guard' in z890['blockers'] + z890.get('guard_blockers', [])
+    # ComfyUI's own cached models on the card count as room: it reuses them for the next image.
+    with app_db.Session() as db:
+        comfy = dict(db.get(Node, 'z890').metrics.get('comfyui') or {})
+    update_host_metrics('z890', {'comfyui': {**comfy, 'status': 'online',
+                                             'loaded_models': [{'name': 'x', 'vram_bytes': 4 * 1024 ** 3}]}})
+    assert claim_job(client, 'z890')['id'] == image['id']
+
+
+def test_idle_instances_on_a_comfyui_card_are_reclaimed_at_once_for_waiting_images(client, ssh_gpus, monkeypatch):
+    from app import remote_replica_reclaim as reclaim
+    from app.ssh_telemetry import ssh_telemetry
+    monkeypatch.setattr(ssh_telemetry, 'trigger_poll', lambda node_id: None)
+    monkeypatch.setenv('GCC_REMOTE_REPLICA_IDLE_S', '300')
+    _register_instance_host(client, used_mb=8000, extra_models=[IMG],
+                            instances=[_instance('qwen3.5-4b', g) for g in (0, 1, 2, 3)])
+    update_host_metrics('z890', {'gpus': _comfy_gpus(8000, 3)})
+    ts = now()
+    with app_db.Session.begin() as db:
+        for gpu in (0, 1, 2, 3):  # Every instance served a request a minute ago.
+            db.add(Job(name=f'done-{gpu}', source='api', model=QWEN4, status='completed', node_id='z890',
+                       assigned_gpu_index=gpu, parameters={}, started_at=ts - timedelta(minutes=2),
+                       finished_at=ts - timedelta(minutes=1)))
+    calls = []
+    def fake_unload(node_id, host, model, gpu):
+        calls.append(gpu)
+        return {'ok': True, 'unloaded': True}
+
+    assert reclaim.reclaim_idle_remote_replicas(now=ts, unload=fake_unload) == []
+    submit_image(client)
+    assert reclaim.reclaim_idle_remote_replicas(now=ts, unload=fake_unload) == [('z890', 'qwen3.5-4b', 3)]
+    assert calls == [3]
+
+
+def test_host_runs_work_only_it_can_do_before_work_others_can_take(client):
+    # emily-pc is the only image host; busy-host can also serve the chat model but is full right now.
+    register_gpu_host(client, 'emily-pc', models=['lmstudio:qwen3.8-27b', IMG])
+    register_gpu_host(client, 'busy-host', models=['lmstudio:qwen3.8-27b'])
+    hold = submit_llm(client, name='hold', model='lmstudio:qwen3.8-27b', priority=0)
+    assert claim_job(client, 'busy-host')['id'] == hold['id']
+    chat = submit_llm(client, name='chat', model='lmstudio:qwen3.8-27b', priority=0)
+    image = submit_image(client, priority=0)
+    with app_db.Session.begin() as db:
+        # Both waited long enough to share a band; the chat is older, so on its own it would go first.
+        db.get(Job, chat['id']).created_at = now() - timedelta(minutes=60)
+        db.get(Job, image['id']).created_at = now() - timedelta(minutes=50)
+    assert claim_job(client, 'emily-pc')['id'] == image['id']
+
+
+def test_higher_priority_work_others_can_take_is_not_held_back(client):
+    register_gpu_host(client, 'emily-pc', models=['lmstudio:qwen3.8-27b', IMG])
+    register_gpu_host(client, 'busy-host', models=['lmstudio:qwen3.8-27b'])
+    assert claim_job(client, 'busy-host') is None
+    hold = submit_llm(client, name='hold', model='lmstudio:qwen3.8-27b')
+    assert claim_job(client, 'busy-host')['id'] == hold['id']
+    image = submit_image(client, priority=0)
+    urgent = submit_llm(client, name='urgent', model='lmstudio:qwen3.8-27b', priority=10)
+    assert claim_job(client, 'emily-pc')['id'] == urgent['id']
+    assert image['id']
+
+
+def test_dispatch_snapshot_and_timeline_record_candidates_without_prompt(client):
+    register_gpu_host(client, 'gpu-warm', warm_models=['ollama:qwen2.5:7b'])
+    register_gpu_host(client, 'gpu-cold', gpu_util=95.0)
+    secret_prompt = 'confidential-prompt-text ' * 40
+    job = submit_llm(client, name='timeline', prompt=secret_prompt, max_tokens=128,
+                     experiment={'id': 'exp-1', 'request_id': 'req-7', 'scenario': 'unit', 'arm': 'balanced'})
+
+    leased = claim_job(client, 'gpu-warm')
+    assert leased['id'] == job['id']
+    snap = leased['scheduler_decision']
+    assert {c['node_id'] for c in snap['candidates']} == {'gpu-warm', 'gpu-cold'}
+    chosen = snap['candidates'][0]
+    assert chosen['node_id'] == 'gpu-warm' and chosen['warm_hit'] is True and chosen['runnable'] is True
+    assert chosen['telemetry_age_s'] is not None and 'slots' in chosen and 'load' in chosen
+    assert snap['request']['request_id'] == 'req-7' and snap['request']['input_tokens_est'] > 0
+    assert snap['request']['cache_affinity'] == 'none'
+
+    res = client.post(
+        f"/api/agent/jobs/{leased['id']}/report", headers=AUTH,
+        json={'node_id': leased['node_id'], 'attempt_id': leased['attempt_id'], 'progress': 100, 'status': 'completed',
+              'result': {'text': 'answer', 'ttft_ms': 250.0, 'engine_load_ms': 0.0}},
+    )
+    assert res.status_code == 200, res.text
+
+    body = client.get('/api/scheduler/timeline', params={'experiment_id': 'exp-1', 'slo_ttft_ms': 60000}).json()
+    assert body['truncated'] is False
+    assert body['summary']['n_completed'] == 1 and body['summary']['labels'] == {'live': 1}
+    item = body['items'][0]
+    assert item['experiment']['request_id'] == 'req-7'
+    assert [e['event'] for e in item['events']][:1] == ['submitted']
+    assert {'dispatch', 'claimed', 'first_token', 'completed'} <= {e['event'] for e in item['events']}
+    d = item['durations_ms']
+    assert d['engine_ttft_ms'] == 250.0 and d['e2e_ttft_ms'] == round(d['queue_wait_ms'] + 250.0, 1)
+    assert item['cold_start'] is False and item['missing'] == ['prefill_ms']
+    assert body['summary']['slo']['met'] == 1
+    dump = str(body) + str(client.get('/api/scheduler/decisions').json())
+    assert 'confidential-prompt-text' not in dump and 'answer' not in dump
+    assert client.get('/api/scheduler/timeline', params={'experiment_id': 'other'}).json()['summary']['n_total'] == 0
+
+
+def test_silent_hard_blockers_are_summarized_once_per_host_interval(client):
+    register_gpu_host(client, 'gpu-other', models=['ollama:llama3:8b'])
+    register_gpu_host(client, 'gpu-right')
+    job = submit_llm(client, name='needs-qwen')
+
+    assert client.post('/api/agent/nodes/gpu-other/claim', headers=AUTH).json()['job'] is None
+    assert client.post('/api/agent/nodes/gpu-other/claim', headers=AUTH).json()['job'] is None
+
+    blocked = client.get('/api/scheduler/decisions', params={'action': 'blocked'}).json()
+    assert len(blocked) == 1
+    rec = blocked[0]
+    assert rec['selected_node_id'] == 'gpu-other' and rec['job_id'] is None
+    bd = rec['breakdown']
+    assert bd['reason_code'] == 'all_blocked' and bd['blocker_counts'] == {'unsupported_capability': 1}
+    assert bd['jobs'] == [{'job_id': job['id'], 'model': 'ollama:qwen2.5:7b', 'source': 'svc-a', 'blockers': ['unsupported_capability']}]
+    assert bd['slots']['ready'] is True and bd['telemetry_age_s'] is not None
+    # Diagnostics stay out of the default audit views.
+    assert all(d['action'] != 'blocked' for d in client.get('/api/scheduler/decisions').json())
+    assert all(d['action'] != 'blocked' for d in client.get('/api/scheduler/state').json()['recent_decisions'])
+
+    assert claim_job(client, 'gpu-right')['id'] == job['id']
+
+
+def _report(client, leased, **body):
+    res = client.post(f"/api/agent/jobs/{leased['id']}/report", headers=AUTH,
+                      json={'node_id': leased['node_id'], 'attempt_id': leased['attempt_id'], 'progress': 0, **body})
+    assert res.status_code == 200, res.text
+    return res.json()
+
+
+def test_lease_pulses_without_progress_do_not_hold_a_slot_forever(client):
+    register_gpu_host(client, 'gpu-1', warm_models=['ollama:qwen2.5:7b'])
+    job = submit_llm(client, name='hung')
+    hung = claim_job(client, 'gpu-1')
+    assert hung['id'] == job['id']
+    _report(client, hung, status='running', runtime_state={'phase': 'generating', 'text': 'x'})
+    with app_db.Session.begin() as db:
+        row = db.get(Job, job['id'])
+        row.started_at = now() - timedelta(minutes=30)
+        row.runtime_state = {**row.runtime_state, 'last_progress_at': (now() - timedelta(minutes=20)).isoformat()}
+    assert _report(client, hung, status='running')['status'] == 'running'  # bare pulse: lease only
+
+    main.reconcile()
+    with app_db.Session() as db:
+        row = db.get(Job, job['id'])
+        assert row.status == 'unknown' and row.runtime_state.get('stalled_at')
+        assert row.runtime_state['phase'] == 'generating'  # idle_release can still judge it
+    # A pulse does not revive it; real progress does.
+    assert _report(client, hung, status='running') == {'status': 'unknown', 'terminal': False}
+    assert _report(client, hung, status='running', runtime_state={'phase': 'generating', 'text': 'xy'})['status'] == 'running'
+    with app_db.Session() as db:
+        state = db.get(Job, job['id']).runtime_state
+        assert 'stalled_at' not in state and state.get('last_progress_at')
+
+
+def test_long_job_with_recent_progress_keeps_running(client):
+    register_gpu_host(client, 'gpu-1', warm_models=['ollama:qwen2.5:7b'])
+    job = submit_llm(client, name='long')
+    leased = claim_job(client, 'gpu-1')
+    _report(client, leased, status='running', runtime_state={'phase': 'generating', 'text': 'x'})
+    with app_db.Session.begin() as db:
+        db.get(Job, job['id']).started_at = now() - timedelta(hours=2)
+    main.reconcile()
+    with app_db.Session() as db:
+        assert db.get(Job, job['id']).status == 'running'

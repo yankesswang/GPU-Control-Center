@@ -15,6 +15,7 @@ from sqlalchemy import or_, select
 
 from .errors import ApiError
 from .job_records import ACTIVE, public_job_dict, record
+from .manual_unload import pending_manual_unload
 from .models import Job, Node, now
 
 
@@ -64,7 +65,9 @@ def create_model_action_job(db, node_id: str, body: ModelAction, *, host_unlocke
         raise ApiError(422, 'unsupported_runtime', 'Unsupported runtime')
     if node.mode != 'host' or provider + '.model_control' not in node.capabilities:
         raise ApiError(409, 'agent_update_required', 'Update the host agent to enable model load/unload controls.')
-    if node.maintenance or node.last_seen < now() - timedelta(seconds=20):
+    manual_unload = body.action == 'unload'
+    if node.last_seen < now() - timedelta(seconds=20) or (node.maintenance and not manual_unload):
+        # Unloading stays available in maintenance: that is when an operator clears a host.
         raise ApiError(409, 'host_unavailable', 'Host is offline or in maintenance; model operations are disabled.')
     if provider == 'comfyui':
         if node.metrics.get('comfyui', {}).get('status') != 'online':
@@ -108,9 +111,16 @@ def create_model_action_job(db, node_id: str, body: ModelAction, *, host_unlocke
         raise ApiError(422, 'load_config_lmstudio_only', 'Load parameters are only supported when loading an LM Studio model.')
     if (body.weight_dtype or body.clip_device) and (body.action != 'load' or provider != 'comfyui'):
         raise ApiError(422, 'comfyui_load_options_only', 'weight_dtype and clip_device are only supported when loading a ComfyUI model.')
-    pending = db.scalars(select(Job).where(or_(Job.node_id == node_id, Job.parameters['target_node_id'].as_string() == node_id), Job.status.in_(('queued', *ACTIVE)))).all()
-    if any(j.status in ACTIVE or j.parameters.get('model_action') for j in pending):
-        raise ApiError(409, 'host_busy', 'The host has running or pending jobs; wait for them to finish before managing models.')
+    if manual_unload:
+        # A busy host still accepts an unload: it runs in its own lane once the model's jobs finish
+        # (manual_unload). Asking twice returns the request already waiting.
+        existing = pending_manual_unload(db, node_id, body.model)
+        if existing is not None:
+            return public_job_dict(existing)
+    else:
+        pending = db.scalars(select(Job).where(or_(Job.node_id == node_id, Job.parameters['target_node_id'].as_string() == node_id), Job.status.in_(('queued', *ACTIVE)))).all()
+        if any(j.status in ACTIVE or j.parameters.get('model_action') for j in pending):
+            raise ApiError(409, 'host_busy', 'The host has running or pending jobs; wait for them to finish before managing models.')
     raw_short = 'ComfyUI 快取' if body.model == 'comfyui:*' else body.model.split(':', 1)[1]
     short_model = (node.model_aliases or {}).get(body.model) or raw_short
     gpu_suffix = f"（{'、'.join(f'GPU {i:02d}' for i in normalized_gpus)}）" if normalized_gpus is not None else ('（自動分配）' if body.replace and provider == 'lmstudio' else '')

@@ -204,6 +204,34 @@ def get_job_sla_class(params: dict[str, Any] | None) -> str:
     return 'standard'
 
 
+BAND_LOW, BAND_NORMAL, BAND_HIGH = 0, 1, 2
+BAND_NAMES = {BAND_LOW: 'low', BAND_NORMAL: 'normal', BAND_HIGH: 'high'}
+
+
+def priority_band(priority: int | None) -> int:
+    """Strict ordering tier taken from the job's priority alone: 8-10 high, 4-7 normal, 0-3 low."""
+    p = int(priority or 0)
+    if p >= 8:
+        return BAND_HIGH
+    if p >= 4:
+        return BAND_NORMAL
+    return BAND_LOW
+
+
+def effective_band(job, now_ts: datetime, policy: SchedulerPolicy) -> int:
+    """Band used for queue ordering. A low job that has waited long enough is promoted once,
+    never above normal, so high-priority work always stays ahead."""
+    if not getattr(policy, 'strict_priority_bands', True):
+        return BAND_LOW
+    band = priority_band(job.priority)
+    promote_after = getattr(policy, 'band_promote_after_s', 0) or 0
+    if band == BAND_LOW and promote_after > 0:
+        created = _ensure_utc(job.created_at)
+        if created is not None and (now_ts - created).total_seconds() >= promote_after:
+            return BAND_NORMAL
+    return band
+
+
 def get_job_allow_defer(params: dict[str, Any] | None) -> bool:
     p = params or {}
     if isinstance(p.get('allow_defer'), bool):

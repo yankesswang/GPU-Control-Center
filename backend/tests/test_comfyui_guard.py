@@ -214,6 +214,26 @@ def test_plan_comfyui_candidates_across_diverse_hardware():
     assert plans_8g[0].height < 2048 and plans_8g[0].height % 64 == 0
 
 
+def test_staged_clip_before_cpu_when_cached_weights_fill_vram():
+    args = dict(
+        width=768, height=768, batch_size=1, loader_kind='diffusion',
+        model_name='minimax_h3_image_pruned_int8_convrot.safetensors',
+        clip_name='qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors',
+        host_metrics={'ram_available_gb': 30, 'gpus': [
+            {'index': 1, 'memory_total_mb': 24564, 'memory_used_mb': 21455},
+        ]},
+        supports_tiled_vae=True,
+    )
+    staged, fallback, *_ = plan_comfyui_candidates(**args)
+    assert (staged.tier, staged.clip_device, fallback.clip_device) == ('staged_clip', 'default', 'cpu')
+    assert staged.estimated_vram_mb > fallback.estimated_vram_mb
+    for key in ('width', 'height', 'weight_dtype', 'gpu_index', 'sub_batch_size', 'use_tiled_vae'):
+        assert getattr(staged, key) == getattr(fallback, key)
+    for device in ('cpu', 'default'):
+        pinned = plan_comfyui_candidates(**args, requested_clip_device=device, explicit_clip_device=True)
+        assert all(p.clip_device == device for p in pinned)
+
+
 def test_generate_comfyui_auto_gpu_tiled_vae_and_sub_batch_splitting():
     submitted_prompts: list[dict] = []
 
@@ -279,6 +299,8 @@ def test_generate_comfyui_auto_gpu_tiled_vae_and_sub_batch_splitting():
         assert wf['11']['class_type'] == 'SelectModelDevice'
         assert wf['11']['inputs']['device'] == 'gpu:1'
         assert wf['7']['class_type'] == 'VAEDecodeTiled'
+        # Current ComfyUI rejects VAEDecodeTiled without the temporal inputs (HTTP 400 required_input_missing).
+        assert wf['7']['inputs']['temporal_size'] == 64 and wf['7']['inputs']['temporal_overlap'] == 8
         assert wf['4']['inputs']['width'] == 1536
         assert wf['4']['inputs']['height'] == 1536
         assert wf['4']['inputs']['batch_size'] < 4

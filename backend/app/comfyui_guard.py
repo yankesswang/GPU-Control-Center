@@ -657,4 +657,22 @@ def plan_comfyui_candidates(
         else:
             chosen_idx = len(all_tiers) - 1
 
-    return all_tiers[chosen_idx:]
+    candidates = all_tiers[chosen_idx:]
+    first = candidates[0]
+    # Free VRAM includes neither cached weights nor the memory released between
+    # encoding and diffusion. Let ComfyUI stage the two models before forcing
+    # CPU encoding, but retain the exact CPU plan for a real OOM.
+    if can_offload_clip_cpu and first.clip_device == 'cpu':
+        gpu = gpu_by_idx.get(first.gpu_index) if first.gpu_index is not None else primary_gpu
+        if gpu and not gpu.unified_memory:
+            staged = _make_plan(
+                gpu=gpu, dev=first.target_device, w=first.width, h=first.height,
+                sub_b=first.sub_batch_size, w_dtype=first.weight_dtype,
+                c_dev='default', tiled=first.use_tiled_vae, evict_llm=first.evict_idle_llm,
+                tier='staged_clip', reason='優先由 ComfyUI 動態載入文字編碼器，顯存不足再改用 CPU',
+                auto_gpu=first.auto_selected_gpu,
+            )
+            reserve = _gpu_safety_margin_mb({'display_active': gpu.display_active}, gpu.total_vram_mb)
+            if staged.estimated_vram_mb <= gpu.total_vram_mb - reserve:
+                candidates.insert(0, staged)
+    return candidates

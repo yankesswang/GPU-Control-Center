@@ -12,6 +12,7 @@ from sqlalchemy import select
 
 from . import db as database
 from . import external_api, web_auth
+from . import idle_release, remote_replica_reclaim, stall_watch
 from . import ssh_telemetry as ssh_mod
 from .errors import install_error_handlers
 from .job_records import record
@@ -47,6 +48,12 @@ def reconcile():
             job.error = '執行租約逾時，等待 Agent 確認；不會自動重新派送。'
             record(db, job, job.error)
 
+        # Lease renewals without progress do not keep an attempt `running` forever.
+        stall_watch.mark_stalled(db, ts)
+
+        # Release unknown LLM inferences early when host telemetry proves their GPUs went idle.
+        idle_release.release_idle_unknowns(db, ts)
+
         # Auto-resolve long-stale unknown jobs so a dead attempt never deadlocks a node forever.
         stale_cutoff = ts - timedelta(seconds=stale_s)
         hard_cutoff = ts - timedelta(seconds=stale_s * 2)
@@ -76,6 +83,17 @@ async def sweep():
         except Exception:
             import logging
             logging.getLogger(__name__).exception('Lease reconciliation failed')
+
+
+async def reclaim_remote_replicas():
+    # Per-GPU replicas on SSH hosts are started by this API; stop the ones no request has used lately.
+    while True:
+        await asyncio.sleep(30)
+        try:
+            await asyncio.to_thread(remote_replica_reclaim.reclaim_idle_remote_replicas)
+        except Exception:
+            import logging
+            logging.getLogger(__name__).exception('Remote replica reclaim failed')
 
 
 def fetch_ssh_autoconnect_targets() -> list[tuple[str, str, str, int]]:
@@ -111,7 +129,11 @@ async def lifespan(app):
     )
     retention_task = asyncio.create_task(run_retention(lambda: database.Session))
     autostart_task = asyncio.create_task(run_remote_autostart())
+    reclaim_task = asyncio.create_task(reclaim_remote_replicas())
     yield
+    reclaim_task.cancel()
+    with suppress(asyncio.CancelledError):
+        await reclaim_task
     autostart_task.cancel()
     with suppress(asyncio.CancelledError):
         await autostart_task

@@ -1,17 +1,17 @@
 """Scoring one job on one node: model fit, cache affinity, compute and blockers."""
 from __future__ import annotations
 
+import os
 from datetime import datetime
 from typing import Any
 
 from ..context_guard import (
-    direct_llama_replica_context,
     estimate_hardware_max_context,
-    estimate_model_runtime_vram_mb,
     estimate_needed_context_tokens,
     is_adaptive_context_node_model,
     resolve_overflow_policy,
 )
+from .. import load_failover
 from ..models import Job, Node, SchedulerPolicy
 from .cache import PREFIX_CACHE_TTL_S, compute_cache_routing_keys
 from .node_state import (
@@ -20,12 +20,21 @@ from .node_state import (
     NodeState,
     ServiceUsage,
     _ratio_power_score,
+    is_comfyui_job,
     is_confined_shared_holder,
     is_direct_replica_holder,
-    is_router_holder,
 )
+from .instances import pending_load_mb, place_instance
 from .policy import SLA_BASE_BOOST, _ensure_utc, _finite, get_job_allow_defer, get_job_sla_class
-from .throughput import ThroughputStats, _evaluate_circuit_state, _ttft_latency_score, normalize_model_key
+from .throughput import (
+    LLM_RUNTIMES,
+    ThroughputStats,
+    _evaluate_circuit_state,
+    _ttft_latency_score,
+    bare_request_matches,
+    is_runtime_pinned,
+    normalize_model_key,
+)
 
 
 def _catalog_model_size_bytes(node: Node, model_id: str) -> int | None:
@@ -43,7 +52,7 @@ def _router_swap_needed(node_state: NodeState, model_id: str) -> bool:
     if cap is None or ':' not in model_id:
         return False
     runtime, name = model_id.split(':', 1)
-    if runtime != 'llamacpp' and not (runtime == 'lmstudio' and getattr(node_state, 'router_serves_lmstudio', False)):
+    if runtime != 'llamacpp':
         return False
     loaded = getattr(node_state, 'router_loaded_models', frozenset())
     return name not in loaded and len(loaded) >= cap
@@ -147,6 +156,26 @@ _MODEL_FIT_RANK: dict[str, int] = {
 }
 
 
+def _live_bare_candidates(requested: Any, node_state: NodeState, caps: set[str]) -> list[str]:
+    """LLM ids this host serves now for an unprefixed request ('qwen3.8-27b' or 'auto'); [] for pinned requests."""
+    if not isinstance(requested, str) or not requested.strip() or is_runtime_pinned(requested):
+        return []
+    want_all = requested.strip().lower() == 'auto'
+    hidden = set(node_state.node.hidden_models or [])
+    out: list[str] = []
+    for entry in node_state.node.model_catalog or []:
+        if not isinstance(entry, dict):
+            continue
+        mid = entry.get('id')
+        if (
+            isinstance(mid, str) and mid in caps and mid not in hidden and mid not in out
+            and entry.get('model_type', 'llm') == 'llm' and entry.get('runtime') in LLM_RUNTIMES
+            and (want_all or bare_request_matches(requested, entry))
+        ):
+            out.append(mid)
+    return out
+
+
 def _job_compatible_model_for_node(
     job: Job,
     node_state: NodeState,
@@ -185,7 +214,10 @@ def _job_compatible_model_for_node(
         return False
 
     def _supported(model_id: str) -> bool:
-        if model_id.startswith('dkol:'):
+        if load_failover.target_excluded(params, node_state.node.id, model_id):
+            # This host/runtime already failed to load the model; failover routes the job elsewhere.
+            return False
+        if model_id.startswith(('dkol:', 'dkol.asr:')):
             return model_id in caps and set(params.get('required_capabilities') or []).issubset(caps)
         if model_id.startswith('comfyui:'):
             return _comfy_model_supported(model_id) and set(params.get('required_capabilities') or []).issubset(caps)
@@ -197,7 +229,18 @@ def _job_compatible_model_for_node(
     raw_candidates = params.get('candidate_models')
     candidate_seq = [job.model] + (list(raw_candidates) if isinstance(raw_candidates, list) else [])
     for m in candidate_seq:
-        if isinstance(m, str) and m and m not in seen_primary:
+        # An instance host serves each GGUF file once; `llamacpp:X` and `lmstudio:X` both name it.
+        names = [m, 'lmstudio:' + m.split(':', 1)[1]] if (
+            node_state.instance_host and isinstance(m, str) and m.startswith('llamacpp:')
+        ) else [m]
+        for name in names:
+            if isinstance(name, str) and name and name not in seen_primary:
+                seen_primary.add(name)
+                primary_list.append(name)
+    # A request that named no runtime is matched again against this host's live catalog, so a runtime or host
+    # that (re)appeared after submission still serves jobs already waiting in the queue.
+    for m in _live_bare_candidates(params.get('requested_model'), node_state, caps):
+        if m not in seen_primary:
             seen_primary.add(m)
             primary_list.append(m)
 
@@ -388,7 +431,63 @@ def is_gpu_pinned_job(job: Job, effective_model: str | None) -> bool:
     params = job.parameters or {}
     if params.get('model_action') or params.get('storage_delete') or params.get('resource_recovery'):
         return False
-    return effective_model == 'dkol:minimax'
+    return effective_model == 'dkol:minimax' or params.get('task_type') == 'dkol_asr'
+
+
+def pinned_job_min_vram_mb(job: Job, effective_model: str | None) -> int:
+    """Minimum free VRAM (MiB) required on one GPU for a GPU-pinned job."""
+    params = job.parameters or {}
+    # MiniMax's resident text encoder needs 15 GiB. Its CPU-streaming fallback
+    # can exceed the image runner's cgroup memory limit.
+    resident_vram_mib = 15 * 1024 if effective_model == 'dkol:minimax' else 0
+    if params.get('task_type') == 'dkol_asr':
+        # An ASR job declares its VRAM need so it never lands on a card ComfyUI or an LLM already filled.
+        estimate = params.get('vram_estimate_mb')
+        if isinstance(estimate, (int, float)) and not isinstance(estimate, bool) and estimate > 0:
+            resident_vram_mib = max(resident_vram_mib, int(estimate))
+    return resident_vram_mib
+
+
+def vram_recovery_candidate_gpus(
+    job: Job,
+    effective_model: str | None,
+    node_state: NodeState,
+    policy: SchedulerPolicy,
+) -> list[GpuSlotInfo]:
+    """Unoccupied, otherwise-healthy GPUs blocked only by VRAM for a GPU-pinned job."""
+    if not (is_gpu_pinned_job(job, effective_model) and not node_state.is_remote and node_state.gpu_slots):
+        return []
+    if node_state.has_exclusive_holder:
+        return []
+    params = job.parameters or {}
+    raw_pref_gpu = params.get('gpu_index')
+    preferred_gpu_index = raw_pref_gpu if isinstance(raw_pref_gpu, int) and not isinstance(raw_pref_gpu, bool) else None
+    min_vram_mb = pinned_job_min_vram_mb(job, effective_model)
+
+    pool = (
+        [g for g in node_state.gpu_slots if g.index == preferred_gpu_index]
+        if preferred_gpu_index is not None
+        else list(node_state.gpu_slots)
+    )
+    candidates: list[GpuSlotInfo] = []
+    for g in pool:
+        if g.index in node_state.reserved_gpu_indices or g.occupied_by_job_id is not None:
+            continue
+        if g.thermal_hard_blocked or (policy.protect_display_gpu and g.display_busy):
+            continue
+        if g.free_vram_mb is None:
+            continue
+        if g.vram_pressure_high or (min_vram_mb > 0 and g.free_vram_mb < min_vram_mb):
+            candidates.append(g)
+    candidates.sort(
+        key=lambda g: (
+            1 if (policy.protect_display_gpu and g.display_active) else 0,
+            -(g.free_vram_mb if g.free_vram_mb is not None else 0.0),
+            g.temp_c if g.temp_c is not None else 50.0,
+            g.index,
+        )
+    )
+    return candidates
 
 
 def parallel_llm_slot_cap(job: Job, effective_model: str | None, node_state: NodeState) -> int:
@@ -447,13 +546,18 @@ def _pick_free_gpu_slot(
         target = next((g for g in node_state.gpu_slots if g.index == preferred_gpu_index), None)
         if target is None:
             return None, ['gpu_index_unknown'], []
+        if target.index in node_state.reserved_gpu_indices:
+            return None, ['gpu_reserved'], []
         if target.occupied_by_job_id is not None:
             holder = next((h for h in node_state.holders if h.id == target.occupied_by_job_id), None)
             blocker = 'unconfirmed_execution' if (holder and holder.status == 'unknown') else 'slot_occupied'
             return None, [blocker], []
         return target, [], _gpu_guards(target)
 
-    unoccupied = [g for g in node_state.gpu_slots if g.occupied_by_job_id is None]
+    open_slots = [g for g in node_state.gpu_slots if g.index not in node_state.reserved_gpu_indices]
+    if not open_slots:
+        return None, ['gpu_reserved'], []
+    unoccupied = [g for g in open_slots if g.occupied_by_job_id is None]
     if not unoccupied:
         blocker = 'unconfirmed_execution' if any(h.status == 'unknown' for h in node_state.holders) else 'slot_occupied'
         return None, [blocker], []
@@ -477,106 +581,6 @@ def _pick_free_gpu_slot(
             if reason not in guards:
                 guards.append(reason)
     return None, [], guards
-
-
-def _replica_parallel_slots() -> int:
-    import os
-
-    try:
-        return max(1, min(8, int(os.getenv('GCC_REPLICA_PARALLEL_SLOTS', '4'))))
-    except ValueError:
-        return 4
-
-
-def _direct_llama_replica_slot(
-    node_state: NodeState, model: str | None, params: dict, policy: SchedulerPolicy,
-) -> tuple[GpuSlotInfo | None, bool, dict | None]:
-    """Pick a GPU for a single-card llama-server replica of `model` (continuous-batching, several slots).
-
-    Replicas may run beside an agent-managed shared process as long as that process is pinned to other GPUs,
-    so a multi-GPU host scales a hot model out across idle cards instead of queueing on one of them.
-    """
-    if (
-        not model or not model.startswith('lmstudio:')
-        or (node_state.is_remote and not node_state.router_replica_host)
-        or len(node_state.gpu_slots) < 2
-        or any(params.get(k) for k in ('model_action', 'resource_recovery', 'storage_delete'))
-        or params.get('task_type') == 'embedding'
-    ):
-        return None, False, None
-    runtime = (node_state.node.metrics or {}).get('lmstudio')
-    if not isinstance(runtime, dict) or runtime.get('backend') != 'direct_llama' or runtime.get('cuda_replicas') is not True:
-        return None, False, None
-    entries = [item for item in runtime.get('loaded_models') or [] if isinstance(item, dict)]
-    replica_entries = [item for item in entries if item.get('replica_gpu_uuid')]
-    if any(f"lmstudio:{item.get('name')}" != model for item in replica_entries):
-        return None, False, None
-    shared_gpus = node_state.shared_llm_gpus
-    if shared_gpus is None:
-        return None, False, None
-    shared_holders = [h for h in node_state.holders if getattr(h, 'assigned_gpu_index', None) is None]
-    if node_state.router_replica_host:
-        # Router requests share the cards by VRAM only; they do not keep replicas off any GPU.
-        shared_holders = [h for h in shared_holders if not is_router_holder(h, node_state.shared_llm_models)]
-    if any(not is_confined_shared_holder(h, shared_gpus, node_state.shared_llm_models) for h in shared_holders):
-        return None, False, None
-    if any(h.model != model for h in node_state.holders if getattr(h, 'assigned_gpu_index', None) is not None):
-        return None, False, None
-    has_shared_process = len(replica_entries) < len(entries)
-    # Next to a warm shared process, only scale out under concurrent demand for the same model;
-    # a lone request is served faster by the process that is already loaded.
-    allow_cold = not has_shared_process or (model in node_state.shared_llm_models and len(shared_holders) >= 1)
-
-    size = _catalog_model_size_bytes(node_state.node, model)
-    ctx = direct_llama_replica_context(params, node_state.catalog_model_ctx.get(model))
-    if not size or ctx is None:
-        return None, False, None
-
-    catalog = next(item for item in node_state.node.model_catalog if isinstance(item, dict) and item.get('id') == model)
-    mib = 1024 * 1024
-    mmproj_mib = (_finite(catalog.get('mmproj_size_bytes')) or 0) / mib
-    max_slots = _replica_parallel_slots()
-    slot_options = sorted({max_slots, max(1, max_slots // 2), 1}, reverse=True)
-    # Prefer more batching slots, but never below q8_0 KV for them; q4_0 only as a single-slot last resort.
-    profiles = [
-        (slots, quant, estimate_model_runtime_vram_mb(size / mib, ctx, slots, kv_quant=quant, mmproj_size_mb=mmproj_mib))
-        for slots, quant in [(s, q) for s in slot_options for q in ('f16', 'q8_0')] + [(1, 'q4_0')]
-    ]
-    resident = {item['replica_gpu_uuid']: item.get('load_config') for item in replica_entries}
-    candidates = []
-    for gpu in node_state.gpu_slots:
-        if not gpu.uuid or not gpu.uuid.startswith('GPU-') or gpu.index in shared_gpus:
-            continue
-        if gpu.thermal_hard_blocked or (policy.protect_display_gpu and gpu.display_busy):
-            continue
-        in_flight = node_state.replica_holder_counts.get(gpu.index, 0)
-        if gpu.uuid in resident:
-            config = resident.get(gpu.uuid)
-            cap = node_state.replica_slot_caps.get(gpu.index, 1)
-            if isinstance(config, dict) and (_finite(config.get('context_length')) or 0) >= ctx and in_flight < cap:
-                candidates.append((gpu, True, config, in_flight))
-            continue
-        reclaim = node_state.router_reclaim_mb_per_gpu
-        if gpu.occupied_by_job_id is not None or not allow_cold or (gpu.vram_pressure_high and not reclaim):
-            continue
-        reserve = 2560 if gpu.display_active else 1024
-        if node_state.router_replica_host:
-            reserve += 512  # Headroom for the router's small models, which spread thinly over every card.
-        free = gpu.free_vram_mb or 0
-        for rank, (slots, quant, required) in enumerate(profiles):
-            config = {'context_length': ctx, 'kv_cache_quantization': quant, 'parallel_slots': slots}
-            if free >= required + reserve:
-                candidates.append((gpu, False, config, rank))
-                break
-            if reclaim and free + reclaim >= required + reserve:
-                # Fits once the idle router unloads; the agent does that right before this cold load.
-                candidates.append((gpu, False, {**config, 'reclaim_router': True}, rank + len(profiles)))
-                break
-    gpu, warm, config, _ = min(candidates, key=lambda choice: (
-        not choice[1], policy.protect_display_gpu and choice[0].display_active, choice[3],
-        -(choice[0].free_vram_mb or 0), choice[0].index,
-    ), default=(None, False, None, 0))
-    return gpu, warm, config
 
 
 HOST_PREFERENCE_MODES = ('auto', 'local_first', 'remote_first', 'compute_first', 'custom')
@@ -618,6 +622,29 @@ def host_preference_factor(
     return 0.0
 
 
+def comfyui_min_free_mb() -> float:
+    """VRAM a ComfyUI card needs free before an image is sent (ComfyUI offloads the rest to RAM)."""
+    try:
+        return max(0.0, float(os.getenv('GCC_COMFYUI_MIN_FREE_MB', '5120')))
+    except ValueError:
+        return 5120.0
+
+
+def comfy_vram_fits(node_state: NodeState) -> bool:
+    """Whether the ComfyUI cards have room for an image: free VRAM plus what ComfyUI already holds and reuses."""
+    comfy = (node_state.node.metrics or {}).get('comfyui') if isinstance(node_state.node.metrics, dict) else None
+    comfy = comfy if isinstance(comfy, dict) else {}
+    torch_reserved = sum(float(d.get('torch_vram_total') or 0) for d in comfy.get('devices') or [] if isinstance(d, dict))
+    cached_models = sum(float(m.get('vram_bytes') or 0) for m in comfy.get('loaded_models') or [] if isinstance(m, dict))
+    reusable = max(torch_reserved, cached_models) / (1024 * 1024)
+    cards = [g for g in node_state.gpu_slots if g.index in (node_state.comfy_gpus or ())]
+    if not cards or any(g.free_vram_mb is None for g in cards):
+        return True  # No telemetry: the executor's own guard decides.
+    pending = pending_load_mb(node_state)
+    best = max(g.free_vram_mb - pending.get(g.index, 0.0) for g in cards)
+    return best + reusable >= comfyui_min_free_mb()
+
+
 def evaluate_job_on_node(
     job: Job,
     node_state: NodeState,
@@ -646,10 +673,14 @@ def evaluate_job_on_node(
         policy=policy,
         now_ts=now_ts,
     )
-    replica_gpu, warm_replica, replica_load_config = _direct_llama_replica_slot(node_state, effective_model, params, policy)
+    placement = place_instance(node_state, effective_model, params, policy)
+    replica_gpu, warm_replica, replica_load_config = placement.gpu, placement.warm, placement.config
     needs_ctx_expand = False
     if effective_model is None:
         blockers.append('unsupported_capability')
+    elif placement.blocker:
+        # The host serves this model only through instances and none can take it now.
+        (guard_blockers if placement.blocker.endswith('_guard') else blockers).append(placement.blocker)
     elif (
         replica_gpu is None
         and not params.get('model_action')
@@ -683,6 +714,15 @@ def evaluate_job_on_node(
         blockers.append('offline')
     if node_state.maintenance:
         blockers.append('maintenance')
+    # A whole-host job (shared runtime, ComfyUI, recovery) may touch every card, so it skips a host
+    # with a reserved GPU. Unload/delete stay allowed: they only free resources.
+    if (
+        node_state.reserved_gpu_indices and replica_gpu is None
+        and not (is_gpu_pinned_job(job, effective_model) and not node_state.is_remote)
+        and params.get('model_action') not in ('unload', 'delete')
+        and not params.get('storage_delete')
+    ):
+        blockers.append('gpu_reserved')
 
     gpu_pinned = (
         is_gpu_pinned_job(job, effective_model)
@@ -695,25 +735,29 @@ def evaluate_job_on_node(
         slot['gpu_index'] for slot in (job.runtime_state or {}).get('resource_wait_slots', [])
         if slot['node_id'] == node_state.node.id and slot['retry_at'] > now_ts.timestamp()
     ) if params.get('task_type') == 'dkol_image' else frozenset()
-    # MiniMax's resident text encoder needs 15 GiB. Its CPU-streaming fallback
-    # can exceed the image runner's cgroup memory limit.
-    resident_vram_mib = 15 * 1024 if effective_model == 'dkol:minimax' else 0
+    resident_vram_mib = pinned_job_min_vram_mb(job, effective_model)
 
     # An adaptive context expansion reloads the model instance, so it must run exclusively
     # (never concurrently alongside in-flight requests on the smaller context instance).
     concurrent_llm_slots = 1 if needs_ctx_expand else parallel_llm_slot_cap(job, effective_model, node_state)
-    router_job = bool(
-        node_state.router_replica_host and replica_gpu is None and effective_model
-        and effective_model.split(':', 1)[0] in ('lmstudio', 'llamacpp')
-        and effective_model not in node_state.shared_llm_models
-        and not params.get('model_action')
-    )
+    # A ComfyUI generation on a host whose ComfyUI process is pinned to known GPUs holds only those cards.
+    comfy_confined = bool(effective_model and node_state.comfy_gpus is not None and is_comfyui_job(job))
     if replica_gpu is not None:
         assigned_gpu = replica_gpu
-    elif router_job and effective_model in node_state.replica_models:
-        # Replicas already serve this model: wait for one of their slots rather than load a second,
-        # all-card copy into the router that would take the VRAM the replicas need.
-        blockers.append('slot_occupied')
+    elif placement.blocker:
+        pass
+    elif comfy_confined:
+        comfy_gpus = node_state.comfy_gpus
+        for h in node_state.holders:
+            # ComfyUI runs one prompt at a time; anything with unknown placement may be on its cards.
+            pinned_here = getattr(h, 'assigned_gpu_index', None) in comfy_gpus and not is_direct_replica_holder(h)
+            unconfined = (
+                getattr(h, 'assigned_gpu_index', None) is None
+                and not is_confined_shared_holder(h, node_state.shared_llm_gpus, node_state.shared_llm_models)
+            )
+            if is_comfyui_job(h) or pinned_here or unconfined:
+                blockers.append('unconfirmed_execution' if h.status == 'unknown' else 'slot_occupied')
+                break
     elif gpu_pinned and any(h.model.startswith('lmstudio:') for h in node_state.holders):
         blockers.append('slot_occupied')
     elif gpu_pinned:
@@ -725,18 +769,19 @@ def evaluate_job_on_node(
     elif node_state.holders:
         shared_holders = [h for h in node_state.holders if not is_direct_replica_holder(h)]
         has_replica_holders = len(shared_holders) < len(node_state.holders)
-        # Replica requests run in their own processes on other GPUs; they only coexist with a warm shared
-        # process that is pinned away from them (a cold shared load could be planned onto their GPUs).
+        # Replica requests run in their own processes; they coexist with a warm shared process pinned to known
+        # GPUs. A local agent cannot put both on one card; on an instance host VRAM accounting decides instead.
         shared_isolated = bool(
             effective_model
             and effective_model in node_state.shared_llm_models
             and effective_model in node_state.warm_models
             and node_state.shared_llm_gpus
-            and not (node_state.shared_llm_gpus & set(node_state.replica_holder_counts))
+            and (node_state.instance_host
+                 or not (node_state.shared_llm_gpus & set(node_state.replica_holder_counts)))
         )
-        if node_state.router_replica_host and router_job:
-            # The router runs beside the replicas; only other router requests contend with this one.
-            shared_holders = [h for h in shared_holders if is_router_holder(h, node_state.shared_llm_models)]
+        if node_state.instance_host and shared_isolated:
+            # An operator-loaded instance pinned to its own GPUs: only requests on that instance contend.
+            shared_holders = [h for h in shared_holders if h.model == effective_model]
             has_replica_holders = False
         if any(h.status == 'unknown' for h in shared_holders):
             blockers.append('unconfirmed_execution')
@@ -788,10 +833,29 @@ def evaluate_job_on_node(
     # Unloading can relieve pressure. Loading models consumes resources just like
     # inference, and realtime/allow_defer=False must never bypass safety guards.
     if params.get('model_action') not in ('unload', 'delete'):
-        if gpu_pinned or replica_gpu is not None:
+        if gpu_pinned or replica_gpu is not None or comfy_confined:
+            # Guards about one card apply to the cards this job uses, not the whole host.
+            skipped = {'display_gpu_guard'}
+            if node_state.comfy_gpus is not None and not comfy_confined:
+                skipped.add('external_inference_busy')  # ComfyUI runs on its own cards.
             for gb in node_state.resource_guard_blockers:
-                if gb != 'display_gpu_guard' and gb not in guard_blockers:
+                if gb not in skipped and gb not in guard_blockers:
                     guard_blockers.append(gb)
+            if comfy_confined:
+                for g in node_state.gpu_slots:
+                    if g.index not in node_state.comfy_gpus:
+                        continue
+                    if g.thermal_hard_blocked:
+                        gpu_guard_blockers.append('thermal_guard')
+                    if policy.protect_display_gpu and g.display_busy:
+                        gpu_guard_blockers.append('display_gpu_guard')
+                    if (g.vram_pressure_high and not warm_hit and not node_state.comfyui_owns_vram_pressure
+                            and not _can_cooperative_vram_handoff(node_state, effective_model)):
+                        gpu_guard_blockers.append('vram_cold_load_guard')
+                if (not comfy_vram_fits(node_state) and not node_state.comfyui_owns_vram_pressure
+                        and not _can_cooperative_vram_handoff(node_state, effective_model)):
+                    # Idle LLM instances on the card are reclaimed for it; until then the image waits.
+                    gpu_guard_blockers.append('vram_cold_load_guard')
             for gb in gpu_guard_blockers:
                 if gb not in guard_blockers:
                     guard_blockers.append(gb)
@@ -1041,4 +1105,8 @@ def evaluate_job_on_node(
         concurrent_llm_slots=1 if replica_gpu is not None else concurrent_llm_slots,
         needs_ctx_expand=needs_ctx_expand,
         replica_load_config=replica_load_config,
+        shares_host=bool(comfy_confined or (
+            node_state.instance_host and replica_gpu is None
+            and effective_model in node_state.shared_llm_models and bool(node_state.shared_llm_gpus)
+        )),
     )

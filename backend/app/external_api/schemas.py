@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from ..node_control import ModelAction
 from .resolution import SlaClass
@@ -15,6 +16,24 @@ class DkolImageRequest(BaseModel):
     reference_image: str | None = Field(default=None, max_length=28_000_000)
     name: str = Field(default='Digital KOL 生圖', min_length=1, max_length=120)
     source: str = Field(default='digital_KOL', min_length=1, max_length=80)
+    priority: int = Field(default=0, ge=0, le=10)
+
+
+class DkolAsrRequest(BaseModel):
+    model: Literal['dkol.asr:qwen3-asr-1.7b']
+    source_url: str = Field(min_length=1, max_length=2048)
+    language: str = Field(default='auto', pattern=r'^(auto|[a-z]{2,3}(-[A-Za-z]{2,4})?)$')
+    name: str = Field(default='Digital KOL 轉錄', min_length=1, max_length=120)
+    source: str = Field(default='digital_KOL', min_length=1, max_length=80)
+    priority: int = Field(default=0, ge=0, le=10)
+
+    @field_validator('source_url')
+    @classmethod
+    def _http_url(cls, value: str) -> str:
+        parsed = urlsplit(value)
+        if parsed.scheme not in ('http', 'https') or not parsed.hostname:
+            raise ValueError('source_url must be an http or https URL')
+        return value
 
 
 class ChatMessage(BaseModel):

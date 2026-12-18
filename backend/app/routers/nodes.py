@@ -4,7 +4,7 @@ from datetime import timedelta
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, HTTPException, Request, Response
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, update
 from sqlalchemy.exc import IntegrityError
 
 from .. import cluster_service
@@ -42,6 +42,7 @@ from ..schemas import (
     ModelAliasUpdate,
     ModelNoteUpdate,
     NodeNameUpdate,
+    ReservedGpus,
     RuntimePreference,
     RuntimeSettings,
     StorageDelete,
@@ -114,7 +115,10 @@ def update_remote_address(node_id: str, body: RemoteAddressUpdate, request: Requ
                 if body.operation_password is None:
                     raise ApiError(403, 'host_locked', 'Unlock this host before changing its address.',
                                    headers={'X-Host-Auth-Required': 'true'})
-                verify_host_unlock_password(request, node, body.operation_password.get_secret_value())
+                password = body.operation_password.get_secret_value()
+                if not 1 <= len(password) <= 128:
+                    raise ApiError(422, 'host_password_invalid', 'Invalid host operation password length.')
+                verify_host_unlock_password(request, node, password)
             if node.connection_host == body.address:
                 return node_dict(node, request)
             if db.scalar(select(Job.id).where(Job.node_id == node_id, Job.status.in_(ACTIVE)).limit(1)):
@@ -391,6 +395,32 @@ def rename_node(node_id: str, body: NodeNameUpdate, request: Request):
         return node_dict(node, request)
 
 
+@router.delete('/api/nodes/{node_id}')
+def delete_node(node_id: str, request: Request):
+    """Forget a host. Finished jobs stay in history without a host link; active or unconfirmed work blocks removal."""
+    with database.Session.begin() as db:
+        node = db.get(Node, node_id, with_for_update=True)
+        if not node:
+            raise ApiError(404, 'node_not_found', 'Node not found.')
+        if node.mode == 'demo':
+            raise ApiError(422, 'demo_host_removal_unsupported', 'Simulated hosts cannot be removed.')
+        if node.auth_password_hash and get_node_unlock_expiry(request, node) is None:
+            raise ApiError(403, 'host_locked', 'Unlock this host before removing it.',
+                           headers={'X-Host-Auth-Required': 'true'})
+        if db.scalar(select(Job.id).where(Job.node_id == node_id, Job.status.in_(ACTIVE)).limit(1)):
+            raise ApiError(409, 'host_busy', 'Wait for this host’s active or unconfirmed work to finish before removing it.')
+        db.execute(update(Job).where(Job.node_id == node_id).values(node_id=None))
+        db.add(HardwareEvent(
+            recorded_at=now(), node_id=node.id, node_name=node.name, gpu_index=None, severity='info',
+            event_type='host_removed', message=f'主機 {node.name} 已移除。', acknowledged=True, simulated=False,
+        ))
+        db.delete(node)
+    # The remote supervisor stops this host's worker once the row is gone.
+    ssh_mod.ssh_telemetry.disconnect(node_id)
+    remote_throttle.reset(node_id)
+    return {'removed': True, 'id': node_id}
+
+
 @router.patch('/api/nodes/{node_id}/maintenance')
 def maintenance(node_id: str, body: Maintenance, request: Request):
     with database.Session.begin() as db:
@@ -410,6 +440,34 @@ def maintenance(node_id: str, body: Maintenance, request: Request):
                 severity='info',
                 event_type='maintenance_on' if body.enabled else 'maintenance_off',
                 message=f"主機 {node.name} 已{'進入維護模式（暫停接單）' if body.enabled else '解除維護模式（恢復接單）'}。",
+                acknowledged=True,
+                simulated=node.mode == 'demo',
+            ))
+        return node_dict(node, request)
+
+
+@router.patch('/api/nodes/{node_id}/reserved-gpus')
+def reserved_gpus(node_id: str, body: ReservedGpus, request: Request):
+    """Keep GPUs for personal use: no job is placed on them, and whole-host jobs skip the host while any is kept."""
+    with database.Session.begin() as db:
+        node = db.get(Node, node_id, with_for_update=True)
+        if not node:
+            raise HTTPException(404, 'Node not found')
+        if node.auth_password_hash and get_node_unlock_expiry(request, node) is None:
+            raise ApiError(403, 'host_locked', 'Unlock this host before reserving GPUs.', headers={'X-Host-Auth-Required': 'true'})
+        wanted = sorted(set(body.gpu_indices))
+        before = sorted(node.reserved_gpus or [])
+        node.reserved_gpus = wanted
+        if before != wanted:
+            label = ', '.join(f'GPU {i}' for i in wanted) or '無'
+            db.add(HardwareEvent(
+                recorded_at=now(),
+                node_id=node.id,
+                node_name=node.name,
+                gpu_index=None,
+                severity='info',
+                event_type='gpu_reservation_changed',
+                message=f"主機 {node.name} 保留自用的 GPU：{label}。",
                 acknowledged=True,
                 simulated=node.mode == 'demo',
             ))

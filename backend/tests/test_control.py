@@ -313,12 +313,65 @@ def test_manual_ollama_residency_survives_inference_claims(client):
     new_job(client, model='ollama:test', prompt='Hi')
     inference = claim(client, 'host')
     assert inference['keep_model_loaded'] is True
-    assert control(client, action='unload', runtime='ollama').status_code == 409
+    # A manual unload is accepted while the model serves a job, and waits for that job.
+    unload = control(client, action='unload', runtime='ollama')
+    assert unload.status_code == 201
+    assert claim(client, 'host') is None
     report(client, inference, status='completed')
-    assert control(client, action='unload', runtime='ollama').status_code == 201
-    report(client, claim(client, 'host'), status='completed')
+    leased = claim(client, 'host')
+    assert leased['id'] == unload.json()['id']
+    report(client, leased, status='completed')
     new_job(client, model='ollama:test', prompt='Hi')
     assert claim(client, 'host')['keep_model_loaded'] is False
+
+
+def _register_two_model_host(client, node='busy-host'):
+    specs = [dict(id=f'lmstudio:{m}', name=m, runtime='lmstudio', runtime_model=m, capability=f'lmstudio:{m}') for m in ('a', 'b')]
+    payload = {'name': node, 'mode': 'host', 'capabilities': [s['id'] for s in specs] + ['lmstudio.model_control'],
+               'model_catalog': specs,
+               'metrics': {'lmstudio': {'loaded_models_status': 'online', 'loaded_models': [{'name': 'a'}, {'name': 'b'}]}}}
+    assert client.put(f'/api/agent/nodes/{node}', headers=AUTH, json=payload).status_code == 200
+
+
+def test_manual_unload_runs_on_a_busy_host_without_a_slot(client):
+    _register_two_model_host(client)
+    new_job(client, model='lmstudio:a', prompt='Hi', target_node_id='busy-host')
+    running = claim(client, 'busy-host')
+    assert running['model'] == 'lmstudio:a'
+    # The host's slot is taken by model a; model b is idle and can be cleared right away.
+    unload = client.post('/api/nodes/busy-host/model-actions', json={'model': 'lmstudio:b', 'action': 'unload'})
+    assert unload.status_code == 201, unload.text
+    again = client.post('/api/nodes/busy-host/model-actions', json={'model': 'lmstudio:b', 'action': 'unload'})
+    assert again.json()['id'] == unload.json()['id']  # asking twice keeps one request
+    leased = client.post('/api/agent/nodes/busy-host/claim', headers={**AUTH, 'X-GCC-Claim': 'manual-unload'}).json()['job']
+    assert leased['id'] == unload.json()['id']
+    assert leased['scheduler_decision']['manual_unload'] is True
+    report(client, leased, status='completed', result={'loaded': False})
+    assert client.get(f"/api/jobs/{running['id']}").json()['status'] == 'running'
+
+
+def test_manual_unload_of_a_model_in_use_drains_it_first(client):
+    _register_two_model_host(client)
+    new_job(client, model='lmstudio:a', prompt='first', target_node_id='busy-host')
+    first = claim(client, 'busy-host')
+    unload = client.post('/api/nodes/busy-host/model-actions', json={'model': 'lmstudio:a', 'action': 'unload'})
+    assert unload.status_code == 201
+    queued = new_job(client, model='lmstudio:a', prompt='second', target_node_id='busy-host')
+    assert claim(client, 'busy-host') is None  # still in use: neither the unload nor new work for it
+    report(client, first, status='completed')
+    leased = claim(client, 'busy-host')
+    assert leased['id'] == unload.json()['id']
+    report(client, leased, status='completed', result={'loaded': False})
+    assert claim(client, 'busy-host')['id'] == queued['id']  # the model takes work again afterwards
+
+
+def test_manual_unload_is_allowed_in_maintenance(client):
+    _register_two_model_host(client)
+    assert client.patch('/api/nodes/busy-host/maintenance', json={'enabled': True}).status_code == 200
+    assert client.post('/api/nodes/busy-host/model-actions', json={'model': 'lmstudio:a', 'action': 'load'}).status_code == 409
+    unload = client.post('/api/nodes/busy-host/model-actions', json={'model': 'lmstudio:a', 'action': 'unload'})
+    assert unload.status_code == 201, unload.text
+    assert claim(client, 'busy-host')['id'] == unload.json()['id']
 
 
 def test_model_action_validation_and_cancel_before_claim(client):
@@ -665,6 +718,35 @@ def test_rediscover_requires_unlock_on_protected_host(client, remote_transport):
     assert res.status_code == 403 and res.headers.get('X-Host-Auth-Required') == 'true'
 
 
+def test_remove_host_keeps_history_and_blocks_stale_worker(client, remote_transport):
+    assert client.post('/api/connections', json={'name': 'gone', 'url': '10.8.57.79'}).status_code == 201
+    with app_db.Session.begin() as db:
+        done = Job(name='old', source='test', status='succeeded', node_id='gone')
+        db.add(done)
+        db.flush()
+        done_id = done.id
+    res = client.delete('/api/nodes/gone')
+    assert res.status_code == 200, res.text
+    assert 'gone' not in {n['id'] for n in client.get('/api/nodes').json()}
+    with app_db.Session() as db:
+        assert db.get(Job, done_id).node_id is None
+    heartbeat = {'name': 'gone', 'mode': 'host', 'capabilities': [], 'metrics': {'remote': True}}
+    late = client.put('/api/agent/nodes/gone', headers={**AUTH, 'X-Remote-Host': '10.8.57.79'}, json=heartbeat)
+    assert late.status_code == 410
+    assert 'gone' not in {n['id'] for n in client.get('/api/nodes').json()}
+    assert client.delete('/api/nodes/gone').status_code == 404
+
+
+def test_remove_host_refuses_active_work_and_locked_host(client, remote_transport):
+    assert client.post('/api/connections', json={'name': 'busy', 'url': '10.8.57.80'}).status_code == 201
+    with app_db.Session.begin() as db:
+        db.add(Job(name='live', source='test', status='running', node_id='busy'))
+    assert client.delete('/api/nodes/busy').status_code == 409
+    assert client.post('/api/connections', json={'name': 'locked-rm', 'url': '10.8.57.81', 'password': 'host-pass'}).status_code == 201
+    res = client.delete('/api/nodes/locked-rm')
+    assert res.status_code == 403 and res.headers.get('X-Host-Auth-Required') == 'true'
+
+
 @pytest.mark.parametrize('url', ['file:///etc/passwd', 'ftp://host', 'http://user:secret@host', 'http://host/path', 'http://host?token=secret', 'http://host/#fragment', 'http://host:99999'])
 def test_discovery_rejects_invalid_origin(client, url):
     assert client.post('/api/connections/test', json={'url': url}).status_code == 422
@@ -720,13 +802,13 @@ def test_remote_address_update_checks_password_duplicates_and_active_jobs(client
     assert client.patch(path, json={'address': '10.8.22.94'}).status_code == 403
     assert client.patch(path, json={'address': '10.8.22.94:1234', **valid_password}).status_code == 422
     assert client.patch(path, json={'address': '10.8.22.93', **valid_password}).status_code == 409
-    active = new_job(client, model='demo:progress', steps=5)
+    active = new_job(client, steps=5)
     with app_db.Session.begin() as db:
         job = db.get(Job, active['id'])
         job.node_id, job.status = 'protected', 'unknown'
     blocked = client.patch(path, json={'address': '10.8.22.94', **valid_password})
     assert blocked.status_code == 409
-    assert blocked.json()['detail']['code'] == 'host_address_busy'
+    assert blocked.json()['code'] == 'host_address_busy'
     with app_db.Session.begin() as db:
         assert db.get(Node, 'protected').connection_host == '10.8.22.92'
         db.get(Job, active['id']).status = 'completed'
@@ -1181,6 +1263,66 @@ def test_reconcile_auto_resolves_stale_unknown_job_and_frees_slot(client):
     next_job = new_job(client)
     claimed = claim(client)
     assert claimed is not None and claimed['id'] == next_job['id']
+
+
+def _gpu_sample(db, at, util, power, node='test-node'):
+    from app.models import HardwareSample
+    db.add(HardwareSample(node_id=node, node_name=node, recorded_at=at, gpu_count=1,
+                          avg_gpu_util=util, max_gpu_util=util, total_power_w=power,
+                          per_gpu=[{'index': 0, 'utilization': util, 'power_w': power}]))
+
+
+def _timed_out_inference(client, *, phase='generating', idle_power=20.0):
+    """A running LLM inference that timed out at t-20s on a GPU idling at 20W and working at 80W."""
+    register(client)
+    new_job(client)
+    job = claim(client)
+    ts = now()
+    with app_db.Session.begin() as db:
+        row = db.get(Job, job['id'])
+        row.model = 'lmstudio:qwen'
+        row.started_at = ts - timedelta(seconds=200)
+        for i in range(70):  # yesterday's idle baseline
+            _gpu_sample(db, ts - timedelta(hours=2, seconds=4 * i), 0.0, 20.0)
+        for i in range(10):  # generating
+            _gpu_sample(db, ts - timedelta(seconds=150 - 10 * i), 10.0, 82.0)
+    assert report(client, job, runtime_state={'phase': phase, 'text': 'partial'}).status_code == 200
+    with app_db.Session.begin() as db:
+        from app.models import Event
+        for event in db.query(Event).filter(Event.job_id == job['id']):
+            event.created_at = ts - timedelta(seconds=40)
+    assert report(client, job, status='unknown', message='LM Studio 超過執行時間，保留工作槽。').json()['status'] == 'unknown'
+    with app_db.Session.begin() as db:
+        from app.models import Event
+        latest = db.query(Event).filter(Event.job_id == job['id']).order_by(Event.id.desc()).first()
+        latest.created_at = ts - timedelta(seconds=20)
+        for seconds in (14, 9, 4):
+            _gpu_sample(db, ts - timedelta(seconds=seconds), 0.0, idle_power)
+    return job
+
+
+def test_reconcile_releases_unknown_inference_when_gpu_telemetry_is_idle(client):
+    job = _timed_out_inference(client)
+    main.reconcile()
+    resolved = client.get(f"/api/jobs/{job['id']}").json()
+    assert resolved['status'] == 'failed', resolved
+    assert '遙測確認推論停止' in resolved['error'] and '82W' in resolved['error']
+    assert resolved['finished_at'] is not None
+    next_job = new_job(client)
+    assert claim(client)['id'] == next_job['id']
+
+
+@pytest.mark.parametrize('case', ['still_drawing_power', 'loading_phase', 'disabled'])
+def test_reconcile_keeps_unknown_inference_without_idle_proof(client, monkeypatch, case):
+    if case == 'disabled':
+        monkeypatch.setenv('GCC_UNKNOWN_IDLE_RELEASE', 'false')
+    job = _timed_out_inference(
+        client,
+        phase='loading' if case == 'loading_phase' else 'generating',
+        idle_power=62.0 if case == 'still_drawing_power' else 20.0,
+    )
+    main.reconcile()
+    assert client.get(f"/api/jobs/{job['id']}").json()['status'] == 'unknown'
 
 
 def test_list_jobs_orders_running_before_queued_and_history(client):
