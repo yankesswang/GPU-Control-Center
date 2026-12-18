@@ -1,10 +1,11 @@
 """Request/response models for the console and agent APIs."""
 from datetime import date
-from typing import Literal, cast
+from typing import Annotated, Literal, cast
 
 from pydantic import BaseModel, Field, model_validator
 
 from .energy import (
+    CLOUD_REF_PRESETS,
     TARIFF_PRESETS,
 )
 from .mcp_auth import (
@@ -22,6 +23,14 @@ from .models import (
 class JobChatMessage(BaseModel):
     role: Literal['system', 'user', 'assistant'] = 'user'
     content: str = Field(default='', max_length=32000)
+
+
+class ExperimentTag(BaseModel):
+    """Controlled-experiment labels kept in the scheduling record (no prompt content)."""
+    id: str = Field(min_length=1, max_length=64, pattern=r'^[A-Za-z0-9_.:-]+$')
+    request_id: str | None = Field(default=None, max_length=64, pattern=r'^[A-Za-z0-9_.:-]+$')
+    scenario: str | None = Field(default=None, max_length=64, pattern=r'^[A-Za-z0-9_.:-]+$')
+    arm: str | None = Field(default=None, max_length=32, pattern=r'^[A-Za-z0-9_.:-]+$')
 
 
 class JobInput(BaseModel):
@@ -76,6 +85,7 @@ class JobInput(BaseModel):
     fallback_models: list[str] | None = Field(default=None, max_length=5)
     allow_defer: bool | None = None
     session_id: str | None = Field(default=None, max_length=128)
+    experiment: ExperimentTag | None = None
 
     @model_validator(mode='after')
     def normalize_stop(self):
@@ -130,6 +140,10 @@ class SchedulerPolicyUpdate(BaseModel):
     host_preference: Literal['auto', 'local_first', 'remote_first', 'compute_first', 'custom'] = 'auto'
     host_preference_order: list[str] = Field(default_factory=list, max_length=100)
     weight_host_preference: float = Field(default=3.0, ge=0.0, le=10.0, allow_inf_nan=False)
+    strict_priority_bands: bool = True
+    band_promote_after_s: int = Field(default=600, ge=0, le=86400)
+    drain_after_s: int = Field(default=10, ge=0, le=3600)
+    drain_max_s: int = Field(default=900, ge=0, le=86400)
 
     @model_validator(mode='after')
     def validate_policy(self):
@@ -205,6 +219,10 @@ class NodeNameUpdate(BaseModel):
 
 class Maintenance(BaseModel):
     enabled: bool
+
+
+class ReservedGpus(BaseModel):
+    gpu_indices: list[Annotated[int, Field(ge=0, le=63)]] = Field(default_factory=list, max_length=16)
 
 
 class RuntimePreference(BaseModel):
@@ -334,12 +352,21 @@ class TariffUpdate(BaseModel):
     base_host_watts: float = Field(default=85.0, ge=0.0, le=5000.0)
     co2_kg_per_kwh: float = Field(default=0.494, ge=0.0, le=5.0)
     monthly_budget: float | None = Field(default=3000.0, ge=0.0, le=10000000.0)
+    # Cloud API reference rates (USD). Naming a preset without rates fills them from it.
+    cloud_ref_preset: str = Field(default='openai_mid', max_length=40)
+    cloud_ref_input_usd_per_1m: float = Field(default=2.0, ge=0.0, le=10000.0)
+    cloud_ref_output_usd_per_1m: float = Field(default=10.0, ge=0.0, le=10000.0)
+    cloud_ref_embed_usd_per_1m: float = Field(default=0.02, ge=0.0, le=10000.0)
+    cloud_ref_image_usd_each: float = Field(default=0.053, ge=0.0, le=100.0)
+    cloud_ref_fx_rate: float | None = Field(default=None, gt=0.0, le=1000000.0)
 
     @model_validator(mode='after')
     def check_tariff(self):
         self.currency = _normalize_currency_code(self.currency)
         if self.apply_preset is not None and self.apply_preset not in TARIFF_PRESETS:
             raise ValueError(f'Unknown tariff preset: {self.apply_preset}')
+        if self.cloud_ref_preset != 'custom' and self.cloud_ref_preset not in CLOUD_REF_PRESETS:
+            raise ValueError(f'Unknown cloud reference preset: {self.cloud_ref_preset}')
         cleaned = sorted({int(m) for m in self.summer_months if 1 <= int(m) <= 12})
         if len(cleaned) != len(self.summer_months):
             raise ValueError('summer_months must contain unique integers between 1 and 12')

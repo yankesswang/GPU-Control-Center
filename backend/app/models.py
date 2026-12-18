@@ -28,6 +28,8 @@ class Node(Base):
     model_notes: Mapped[dict] = mapped_column(JSON, default=dict, server_default='{}')
     hidden_models: Mapped[list] = mapped_column(JSON, default=list, server_default='[]')
     maintenance: Mapped[bool] = mapped_column(Boolean, default=False)
+    # GPU indices the user keeps for personal use: the scheduler places no job on them while listed.
+    reserved_gpus: Mapped[list] = mapped_column(JSON, default=list, server_default='[]')
     capabilities: Mapped[list] = mapped_column(JSON, default=list)
     model_catalog: Mapped[list] = mapped_column(JSON, default=list)
     metrics: Mapped[dict] = mapped_column(JSON, default=dict)
@@ -157,6 +159,14 @@ class TariffSetting(Base):
     base_host_watts: Mapped[float] = mapped_column(Float, default=85.0)
     co2_kg_per_kwh: Mapped[float] = mapped_column(Float, default=0.494)
     monthly_budget: Mapped[float | None] = mapped_column(Float, nullable=True, default=3000.0)
+    # Cloud API reference rates (USD) for the savings estimate; defaults are the openai_mid preset.
+    cloud_ref_preset: Mapped[str] = mapped_column(String(40), default='openai_mid', server_default='openai_mid')
+    cloud_ref_input_usd_per_1m: Mapped[float] = mapped_column(Float, default=2.0, server_default='2.0')
+    cloud_ref_output_usd_per_1m: Mapped[float] = mapped_column(Float, default=10.0, server_default='10.0')
+    cloud_ref_embed_usd_per_1m: Mapped[float] = mapped_column(Float, default=0.02, server_default='0.02')
+    cloud_ref_image_usd_each: Mapped[float] = mapped_column(Float, default=0.053, server_default='0.053')
+    # Local currency per USD; null means the built-in rate for the tariff currency.
+    cloud_ref_fx_rate: Mapped[float | None] = mapped_column(Float, nullable=True, default=None)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 
@@ -287,6 +297,10 @@ class SchedulerPolicy(Base):
     host_preference: Mapped[str] = mapped_column(String(32), default='auto', server_default='auto')
     host_preference_order: Mapped[list] = mapped_column(JSON, default=list, server_default='[]')
     weight_host_preference: Mapped[float] = mapped_column(Float, default=3.0, server_default='3.0')
+    strict_priority_bands: Mapped[bool] = mapped_column(Boolean, default=True, server_default='true')
+    band_promote_after_s: Mapped[int] = mapped_column(Integer, default=600, server_default='600')
+    drain_after_s: Mapped[int] = mapped_column(Integer, default=10, server_default='10')
+    drain_max_s: Mapped[int] = mapped_column(Integer, default=900, server_default='900')
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 
