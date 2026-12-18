@@ -126,6 +126,7 @@
   background: var(--color-warning-soft);
 }
 .gcc-overview-ssh-copy { display: flex; align-items: flex-start; gap: 10px; min-width: 0; }
+.gcc-overview-ssh-copy > div { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 9px; }
 .gcc-overview-ssh-copy > svg { margin-block-start: 2px; flex-shrink: 0; color: var(--color-warning); }
 .gcc-overview-ssh-copy strong { color: var(--color-ink); font-size: var(--text-sm); font-weight: 600; }
 .gcc-overview-ssh-copy p { color: var(--color-ink-2); font-size: var(--text-xs); }
@@ -160,8 +161,8 @@
   position-area: block-end span-inline-start;
   position-try-fallbacks: flip-block, flip-inline;
   width: max-content;
-  max-width: calc(100vw - 24px);
-  max-height: min(26rem, calc(100dvh - 24px));
+  max-width: calc(var(--vw-full) - 24px);
+  max-height: min(26rem, calc(var(--dvh-full) - 24px));
   padding: 5px;
   margin: 4px 0;
   overflow-y: auto;
@@ -192,6 +193,9 @@
 .gcc-host-action-popover button > svg { flex-shrink: 0; }
 .gcc-host-action-popover button:hover:not(:disabled),
 .gcc-host-action-popover button:focus-visible { background: var(--color-paper-3); color: var(--color-ink); }
+.gcc-host-action-popover button.is-danger { color: var(--color-error); }
+.gcc-host-action-popover button.is-danger:hover:not(:disabled),
+.gcc-host-action-popover button.is-danger:focus-visible { background: var(--color-error-soft); color: var(--color-error); }
 .gcc-host-action-order { margin-block-start: 4px; padding-block-start: 4px; border-block-start: var(--rule-fine) solid var(--color-rule); }
 .gcc-host-address-dialog { max-width: 460px; }
 .gcc-host-address-dialog h2 { font-size: var(--text-base); color: var(--color-ink); }
@@ -205,6 +209,7 @@
 }
 @media (pointer: coarse) {
   .gcc-host-clean .gcc-host-manage :is(.gcc-btn-sm, .gcc-host-more) { min-height: 44px; }
+  .gcc-host-manage .gcc-host-more { min-width: 44px; }
   .gcc-host-action-popover button { min-height: 44px; }
 }
 @media (max-width: 480px) {

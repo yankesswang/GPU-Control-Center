@@ -1,4 +1,4 @@
-import { ArrowRight, Stack } from '@phosphor-icons/react';
+import { ArrowRight, LockKey, LockKeyOpen, Stack } from '@phosphor-icons/react';
 import { modelDisplayName, type GPU, type Job, type LlmRuntime, type Node } from '../api';
 import { useI18n } from '../i18n';
 import { GpuModelPicker } from './GpuModelPicker';
@@ -10,11 +10,12 @@ import { useGpuLoadOptions } from './useGpuLoadOptions';
 
 
 /** One GPU card: live telemetry, what is using its memory, and quick model loading. Also a drop target for model drags. */
-export function GpuDevice({node,gpu,index,simulated,offline,residents,jobs,busy,onModelAction,onManageModels}:{node:Node;gpu:GPU;index:number;simulated:boolean;offline:boolean;residents:GpuResidentItem[];jobs:Job[];busy:boolean;onModelAction:ModelActionHandler;onManageModels?:(tab?:'llm'|'comfyui')=>void}) {
+export function GpuDevice({node,gpu,index,simulated,offline,residents,jobs,busy,onModelAction,onManageModels,onToggleReserved}:{node:Node;gpu:GPU;index:number;simulated:boolean;offline:boolean;residents:GpuResidentItem[];jobs:Job[];busy:boolean;onModelAction:ModelActionHandler;onManageModels?:(tab?:'llm'|'comfyui')=>void;onToggleReserved?:(gpuIndex:number)=>void}) {
   const { locale, t } = useI18n();
   const { dragItem, dropTarget, setDropTarget, handleDropOnGpu } = useModelDrag();
   const gpuIndex = gpu.index ?? index;
   const hostGpuCount = (node.metrics.gpus || []).length;
+  const reserved = (node.reserved_gpus || []).includes(gpuIndex);
   const ratio = memoryRatio(gpu);
   const highMemory=ratio!==null && ratio>90;
   const otherProcesses = simulated ? [] : (gpu.other_processes || []);
@@ -25,6 +26,7 @@ export function GpuDevice({node,gpu,index,simulated,offline,residents,jobs,busy,
       && (j.assigned_gpu_index == null || j.assigned_gpu_index === gpuIndex),
   );
   const isProviderControlDisabled = (provider: LlmRuntime | 'comfyui') => providerControlState(node, jobs, busy, provider).disabled;
+  const isProviderUnloadDisabled = (provider: LlmRuntime | 'comfyui') => providerControlState(node, jobs, busy, provider).unloadDisabled;
   const { loadableModels, pickerOptions } = useGpuLoadOptions({ node, gpuIndex, jobs, busy, simulated });
 
   const dropEval = !simulated && dragItem ? evaluateGpuDrop(dragItem, node, gpu, gpuIndex, jobs, busy, locale) : null;
@@ -44,6 +46,7 @@ export function GpuDevice({node,gpu,index,simulated,offline,residents,jobs,busy,
     'gcc-device',
     'gcc-device-clean',
     highMemory ? 'is-memory-high' : '',
+    reserved ? 'is-reserved' : '',
     offline ? 'is-stale' : '',
     isDropReady ? 'is-drop-ready' : '',
     isDropOver && dropEval?.allowed ? (dropEval.insufficientVram ? 'is-drop-warning' : 'is-drop-over') : '',
@@ -77,7 +80,18 @@ export function GpuDevice({node,gpu,index,simulated,offline,residents,jobs,busy,
     }}
   >
     <div className="gcc-device-body">
-      <GpuTelemetry gpu={gpu} gpuIndex={gpuIndex} offline={offline}/>
+      <GpuTelemetry gpu={gpu} gpuIndex={gpuIndex} offline={offline} reserved={reserved}/>
+      {onToggleReserved && <div className="gcc-gpu-reserve">
+        <button type="button" className="gcc-button gcc-btn-sm gcc-button--quiet" disabled={busy}
+          aria-pressed={reserved}
+          title={reserved
+            ? t('釋出後 GCC 會恢復派發任務到這張卡。', 'GCC resumes placing jobs on this card once released.')
+            : t('保留後 GCC 不會把任務派到這張卡；會用到整台主機的任務（LM Studio、ComfyUI 等）也會暫停派到這台主機。', 'While reserved, GCC places no jobs on this card; whole-host jobs (LM Studio, ComfyUI, …) also skip this host.')}
+          onClick={() => onToggleReserved(gpuIndex)}>
+          {reserved ? <LockKeyOpen size={14} aria-hidden="true"/> : <LockKey size={14} aria-hidden="true"/>}
+          {reserved ? t('釋出給 GCC', 'Release to GCC') : t('保留自用', 'Reserve for me')}
+        </button>
+      </div>}
       {!simulated && <div className="gcc-device-workloads">
         {!hasAnyUsage ? loadableModels.length === 0 && (
           <div className="gcc-vram-idle-box">
@@ -87,8 +101,9 @@ export function GpuDevice({node,gpu,index,simulated,offline,residents,jobs,busy,
             </button>}
           </div>
         ) : (
-          <GpuWorkloadList node={node} gpuIndex={gpuIndex} residents={residents} otherProcesses={otherProcesses} jobs={jobs} activeJob={activeJob}
-            incomingLabel={isIncoming ? incomingLabel : null} isProviderControlDisabled={isProviderControlDisabled} onModelAction={onModelAction}/>
+          <GpuWorkloadList node={node} gpuIndex={gpuIndex} residents={residents} otherProcesses={otherProcesses} jobs={jobs}
+            incomingLabel={isIncoming ? incomingLabel : null} isProviderControlDisabled={isProviderControlDisabled}
+            isProviderUnloadDisabled={isProviderUnloadDisabled} onModelAction={onModelAction}/>
         )}
         {/* Unmapped models stay host-scoped: show once, without guessing GPU usage. */}
         {index === 0 && <UnmappedRemoteModels node={node} busy={busy} jobs={jobs} onModelAction={onModelAction}/>}

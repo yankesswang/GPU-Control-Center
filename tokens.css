@@ -54,6 +54,12 @@
   --space-lg: 1.75rem;
   --space-xl: 2.5rem;
   --space-2xl: 3.5rem;
+  /* Whole-UI scale: everything (text, spacing, widths) grows together. */
+  --ui-scale: 1.25;
+  /* Viewport units are multiplied by zoom; these undo that. */
+  --dvh-full: calc(100dvh / var(--ui-scale));
+  --vh-full: calc(100vh / var(--ui-scale));
+  --vw-full: calc(100vw / var(--ui-scale));
   --text-xs: 0.75rem;
   --text-sm: 0.875rem;
   --text-base: 0.9375rem;

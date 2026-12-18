@@ -3,7 +3,7 @@ import { formatBytes, modelDisplayName, type GPU, type GpuProcess, type Job, typ
 import { useI18n } from '../i18n';
 import { type ModelActionHandler } from './ModelControls';
 import { buildComfyDragPayload, buildLmStudioDragPayload, useModelDrag } from './modelDrag';
-import { formatMb, memory, providerControlState, runtimeProviderLabel, valid, type GpuResidentItem } from './gpuDeviceState';
+import { formatMb, memory, pendingManualUnloads, providerControlState, runtimeProviderLabel, valid, type GpuResidentItem } from './gpuDeviceState';
 
 export function UnmappedRemoteModels({node,busy,jobs,onModelAction}:{node:Node;busy:boolean;jobs:Job[];onModelAction?:ModelActionHandler}) {
   const {t} = useI18n();
@@ -23,15 +23,12 @@ export function UnmappedRemoteModels({node,busy,jobs,onModelAction}:{node:Node;b
         onModelAction &&
         (provider === 'lmstudio' || provider === 'ollama') &&
         node.status === 'online' &&
-        !node.maintenance &&
         node.capabilities.includes(`${provider}.model_control`),
       );
-      const {activeJob, syncing, disabled} = providerControlState(node, jobs, busy, provider);
-      const unloading = activeJob?.model === modelId && activeJob.parameters.model_action === 'unload';
-      const unloadLabel = unloading
-        ? activeJob.status === 'queued' ? t('等待中', 'Queued')
-          : activeJob.status === 'unknown' ? t('待確認', 'Unconfirmed')
-          : t('卸載中', 'Unloading')
+      const {syncing, unloadDisabled} = providerControlState(node, jobs, busy, provider);
+      const unloading = pendingManualUnloads(node, jobs).has(modelId);
+      const disabled = unloadDisabled || unloading;
+      const unloadLabel = unloading ? t('等待卸載', 'Unload queued')
         : syncing ? t('同步狀態中', 'Syncing') : t('卸載', 'Unload');
       return <div className="gcc-vram-item" key={provider + ':' + (model.instance_id || model.name)}>
         <div className="gcc-vram-item-head">
@@ -92,26 +89,17 @@ export function memoryRatio(gpu: GPU): number | null {
 }
 
 /** Card header, illustration, load ring, VRAM meter and temperature/power vitals. */
-export function GpuTelemetry({gpu,gpuIndex,offline}:{gpu:GPU;gpuIndex:number;offline:boolean}) {
+export function GpuTelemetry({gpu,gpuIndex,offline,reserved=false}:{gpu:GPU;gpuIndex:number;offline:boolean;reserved?:boolean}) {
   const { t } = useI18n();
   const ratio=memoryRatio(gpu);
   const isUnifiedMemory = gpu.unified_memory === true;
-  const deviceStateClass = offline || !valid(gpu.utilization)
-    ? 'is-idle'
-    : gpu.utilization >= 90
-      ? 'is-high'
-      : gpu.utilization > 5
-        ? 'is-active'
-        : 'is-idle';
+  // The load ring already shows the load level by value and colour; the corner tag only
+  // flags readings that are not live.
   const deviceStateText = offline
     ? t('最後數據', 'Last Snapshot')
     : !valid(gpu.utilization)
       ? t('無數據', 'No Telemetry')
-      : gpu.utilization >= 90
-        ? t('高負載', 'High Load')
-        : gpu.utilization > 5
-          ? t('使用中', 'Active')
-          : t('低負載', 'Idle');
+      : null;
   const tempClass = !valid(gpu.temperature_c)
     ? ''
     : gpu.temperature_c >= 75
@@ -124,6 +112,7 @@ export function GpuTelemetry({gpu,gpuIndex,offline}:{gpu:GPU;gpuIndex:number;off
       <div>
         <div style={{display:'inline-flex',flexWrap:'wrap',alignItems:'center',gap:6}}>
           <span className="gcc-device-label">GPU {String(gpuIndex).padStart(2,'0')}</span>
+          {reserved && <span className="gcc-gpu-section-tag gcc-gpu-reserved-tag">{t('保留自用・不派發', 'Reserved · no jobs')}</span>}
           {isUnifiedMemory && (
             <span className="gcc-gpu-section-tag">
               {t('統一記憶體', 'Unified Memory')}
@@ -133,13 +122,13 @@ export function GpuTelemetry({gpu,gpuIndex,offline}:{gpu:GPU;gpuIndex:number;off
         </div>
         <h4>{gpu.name.replace('NVIDIA GeForce ','')}</h4>
       </div>
-      <span className={`gcc-device-state ${deviceStateClass}`}>{deviceStateText}</span>
+      {deviceStateText && <span className="gcc-device-state is-idle">{deviceStateText}</span>}
     </div>
     <GraphicsCard/>
     <div className="gcc-device-readings">
       <LoadRing value={gpu.utilization} label={t('運算負載', 'GPU Load')}/>
       <div className="gcc-memory-readout">
-        <span><Database size={15}/>{isUnifiedMemory ? t('統一記憶體', 'Unified Memory') : t('顯存容量', 'VRAM Usage')}{ratio !== null && <b className="gcc-memory-pct">{Math.round(ratio)}%</b>}</span>
+        <span><Database size={15}/>{isUnifiedMemory ? t('統一記憶體', 'Unified Memory') : t('顯存容量', 'VRAM Usage')}</span>
         <strong>{memory(gpu.memory_used_mb)}<small> / {memory(gpu.memory_total_mb)} GB</small></strong>
         <div
           className="gcc-memory-cells"
@@ -157,12 +146,13 @@ export function GpuTelemetry({gpu,gpuIndex,offline}:{gpu:GPU;gpuIndex:number;off
 }
 
 /** One inference model resident on this GPU, with its unload control. LM Studio rows can be dragged onto another GPU card to move them. */
-function GpuResidentRow({node,gpuIndex,item,activeJob,disabled,onModelAction}:{node:Node;gpuIndex:number;item:GpuResidentItem;activeJob:Job|undefined;disabled:boolean;onModelAction:ModelActionHandler}) {
+function GpuResidentRow({node,gpuIndex,item,disabled,unloadDisabled,unloadPending,onModelAction}:{node:Node;gpuIndex:number;item:GpuResidentItem;disabled:boolean;unloadDisabled:boolean;unloadPending:boolean;onModelAction:ModelActionHandler}) {
   const { t } = useI18n();
   const { dragItem, startDrag, endDrag } = useModelDrag();
   const isServerManaged = item.provider === 'vllm' || item.provider === 'llamacpp';
-  const unloading = activeJob?.model === item.id && activeJob.parameters.model_action === 'unload';
-  const unloadDisabled = isServerManaged || disabled;
+  // Unloading works on a busy host; a request waits for this model's own jobs to finish.
+  const unloading = unloadPending;
+  const unloadBlocked = isServerManaged || unloadDisabled || unloading;
   const canDrag = item.provider === 'lmstudio' && !disabled
     && (node.metrics.gpus?.length || 0) > 1
     && node.metrics.lmstudio?.gpu_placement_supported !== false;
@@ -191,9 +181,9 @@ function GpuResidentRow({node,gpuIndex,item,activeJob,disabled,onModelAction}:{n
         {isServerManaged ? (
           <span className="gcc-gpu-section-tag">{t('伺服器常駐', 'Server-managed')}</span>
         ) : (
-          <button type="button" draggable={false} className="gcc-button gcc-button--unload gcc-gpu-action-btn" disabled={unloadDisabled} onMouseDown={e => e.stopPropagation()} onClick={e => { e.stopPropagation(); onModelAction(node, item.id, 'unload'); }}>
+          <button type="button" draggable={false} className="gcc-button gcc-button--unload gcc-gpu-action-btn" disabled={unloadBlocked} title={unloading ? t('等這個模型正在跑的 job 結束後卸載', 'Unloads once this model’s running jobs finish') : undefined} onMouseDown={e => e.stopPropagation()} onClick={e => { e.stopPropagation(); onModelAction(node, item.id, 'unload'); }}>
             {unloading ? <CircleNotch size={13} className="gcc-spin"/> : <Eject size={13}/>}
-            {unloading ? t('卸載中', 'Unloading') : t('卸載', 'Unload')}
+            {unloading ? t('等待卸載', 'Unload queued') : t('卸載', 'Unload')}
           </button>
         )}
       </div>
@@ -202,17 +192,20 @@ function GpuResidentRow({node,gpuIndex,item,activeJob,disabled,onModelAction}:{n
 }
 
 /** A process using this GPU that the platform does not manage; ComfyUI rows can free their VRAM cache. */
-function GpuProcessRow({node,proc,gpuIndex,jobs,activeJob,comfyControlDisabled,onModelAction}:{node:Node;proc:GpuProcess;gpuIndex:number;jobs:Job[];activeJob:Job|undefined;comfyControlDisabled:boolean;onModelAction:ModelActionHandler}) {
+function GpuProcessRow({node,proc,gpuIndex,jobs,comfyControlDisabled,comfyFreeDisabled,comfyFreePending,onModelAction}:{node:Node;proc:GpuProcess;gpuIndex:number;jobs:Job[];comfyControlDisabled:boolean;comfyFreeDisabled:boolean;comfyFreePending:boolean;onModelAction:ModelActionHandler}) {
   const { t, comfyRoleLabel, processCategoryLabel, translateApiText } = useI18n();
   const { dragItem, startDrag, endDrag } = useModelDrag();
   const isComfy = proc.category === 'comfyui';
-  const freeingComfy = isComfy && activeJob?.model === 'comfyui:*' && activeJob.parameters.model_action === 'unload';
-  const canFreeComfy = isComfy && !comfyControlDisabled;
+  const freeingComfy = isComfy && comfyFreePending;
+  const canFreeComfy = isComfy && !comfyFreeDisabled && !freeingComfy;
   const procModels = proc.models || [];
   const comfy = node.metrics.comfyui;
   const comfyRunning = isComfy && (comfy?.running?.length || 0) > 0;
   const comfyTelemetryOnline = comfy?.loaded_models_telemetry === 'online';
-  const comfyDev = comfy?.devices?.find(d => d.index === gpuIndex);
+  // ComfyUI numbers devices among the GPUs it can see; map this physical GPU to its device index.
+  const comfyRestricted = (comfy?.devices?.length || 0) < (node.metrics.gpus?.length || 0) && !!comfy?.gpu_indices?.length;
+  const comfyLocalIndex = comfyRestricted ? comfy!.gpu_indices!.indexOf(gpuIndex) : gpuIndex;
+  const comfyDev = comfy?.devices?.find(d => d.index === comfyLocalIndex);
   const comfyAllocBytes = comfyDev?.torch_vram_total != null && comfyDev?.torch_vram_free != null
     ? Math.max(0, comfyDev.torch_vram_total - comfyDev.torch_vram_free)
     : (comfyDev?.torch_vram_total ?? 0);
@@ -225,7 +218,8 @@ function GpuProcessRow({node,proc,gpuIndex,jobs,activeJob,comfyControlDisabled,o
   const canDragComfy = isComfy && !comfyControlDisabled && !comfyRunning
     && (node.metrics.gpus?.length || 0) > 1
     && comfy?.gpu_placement_supported !== false;
-  const showFreeComfyBtn = isComfy && node.capabilities.includes('comfyui.model_control') && (comfyRunning || comfyHasCacheOnGpu || freeingComfy);
+  // Always offer it: cache detection can miss memory ComfyUI still holds (allocator pools, device mapping).
+  const showFreeComfyBtn = isComfy && node.capabilities.includes('comfyui.model_control');
   return <div className="gcc-vram-item">
     <div className="gcc-vram-item-head">
       <div className="gcc-vram-item-title">
@@ -249,12 +243,12 @@ function GpuProcessRow({node,proc,gpuIndex,jobs,activeJob,comfyControlDisabled,o
           draggable={false}
           className="gcc-button gcc-button--unload gcc-gpu-action-btn"
           disabled={!canFreeComfy}
-          title={node.maintenance ? t('主機維護中，請先恢復接單', 'Host is in maintenance mode') : comfyRunning ? t('ComfyUI 運算中', 'ComfyUI is currently running') : t('釋放顯存快取', 'Free VRAM cache')}
+          title={freeingComfy || comfyRunning ? t('等 ComfyUI 正在跑的 job 結束後釋放', 'Frees once ComfyUI’s running jobs finish') : t('釋放顯存快取', 'Free VRAM cache')}
           onMouseDown={e => e.stopPropagation()}
           onClick={e => { e.stopPropagation(); onModelAction(node, 'comfyui:*', 'unload'); }}
         >
           {freeingComfy ? <CircleNotch size={13} className="gcc-spin"/> : <Eject size={13}/>}
-          {freeingComfy ? t('釋放中', 'Freeing') : t('釋放顯存', 'Free VRAM')}
+          {freeingComfy ? t('等待釋放', 'Free queued') : t('釋放顯存', 'Free VRAM')}
         </button>}
       </div>
     </div>
@@ -299,20 +293,21 @@ function GpuProcessRow({node,proc,gpuIndex,jobs,activeJob,comfyControlDisabled,o
 }
 
 /** Everything using this GPU: resident models, an in-flight load, and unmanaged processes. */
-export function GpuWorkloadList({node,gpuIndex,residents,otherProcesses,jobs,activeJob,incomingLabel,isProviderControlDisabled,onModelAction}:{
+export function GpuWorkloadList({node,gpuIndex,residents,otherProcesses,jobs,incomingLabel,isProviderControlDisabled,isProviderUnloadDisabled,onModelAction}:{
   node:Node;
   gpuIndex:number;
   jobs:Job[];
   residents:GpuResidentItem[];
   otherProcesses:GpuProcess[];
-  activeJob:Job|undefined;
   incomingLabel:string|null;
   isProviderControlDisabled:(provider: LlmRuntime | 'comfyui') => boolean;
+  isProviderUnloadDisabled:(provider: LlmRuntime | 'comfyui') => boolean;
   onModelAction:ModelActionHandler;
 }) {
   const { t } = useI18n();
+  const pendingUnloads = pendingManualUnloads(node, jobs);
   return <div className="gcc-vram-list">
-    {residents.map((item, i) => <GpuResidentRow key={`${item.id}-${i}`} node={node} gpuIndex={gpuIndex} item={item} activeJob={activeJob} disabled={isProviderControlDisabled(item.provider)} onModelAction={onModelAction}/>)}
+    {residents.map((item, i) => <GpuResidentRow key={`${item.id}-${i}`} node={node} gpuIndex={gpuIndex} item={item} disabled={isProviderControlDisabled(item.provider)} unloadDisabled={isProviderUnloadDisabled(item.provider)} unloadPending={pendingUnloads.has(item.id)} onModelAction={onModelAction}/>)}
     {incomingLabel && <div className="gcc-vram-item">
       <div className="gcc-vram-item-head">
         <div className="gcc-vram-item-title">
@@ -324,6 +319,6 @@ export function GpuWorkloadList({node,gpuIndex,residents,otherProcesses,jobs,act
         </div>
       </div>
     </div>}
-    {otherProcesses.map((proc, i) => <GpuProcessRow key={`${proc.pid ?? proc.label}-${i}`} node={node} proc={proc} gpuIndex={gpuIndex} jobs={jobs} activeJob={activeJob} comfyControlDisabled={isProviderControlDisabled('comfyui')} onModelAction={onModelAction}/>)}
+    {otherProcesses.map((proc, i) => <GpuProcessRow key={`${proc.pid ?? proc.label}-${i}`} node={node} proc={proc} gpuIndex={gpuIndex} jobs={jobs} comfyControlDisabled={isProviderControlDisabled('comfyui')} comfyFreeDisabled={isProviderUnloadDisabled('comfyui')} comfyFreePending={pendingUnloads.has('comfyui:*')} onModelAction={onModelAction}/>)}
   </div>;
 }

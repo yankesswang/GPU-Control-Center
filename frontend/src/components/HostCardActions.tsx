@@ -1,7 +1,7 @@
 import {useEffect, useId, useRef, useState, type FormEvent} from "react";
 import {
   ArrowClockwise, ArrowDown, ArrowUp, CircleNotch, DotsThree, GearSix, Key, Lightning,
-  LockSimple, LockSimpleOpen, Network, Pause, Play, Stack, X,
+  LockSimple, LockSimpleOpen, Network, Pause, Play, Stack, Trash, X,
 } from "@phosphor-icons/react";
 import {api, ApiError, type Node} from "../api";
 import {useI18n} from "../i18n";
@@ -13,6 +13,7 @@ interface HostCardActionsProps {
   node: Node;
   busy: boolean;
   onNodeChange?: (node: Node) => void;
+  onNodeRemoved?: (nodeId: string) => void;
   onManageModels?: () => void;
   onMaintenance: () => void;
   onUnlock?: () => void;
@@ -23,13 +24,13 @@ interface HostCardActionsProps {
 }
 
 export function HostCardActions({
-  node, busy, onNodeChange, onManageModels, onMaintenance, onUnlock, onLock, onManagePassword, onMoveUp, onMoveDown,
+  node, busy, onNodeChange, onNodeRemoved, onManageModels, onMaintenance, onUnlock, onLock, onManagePassword, onMoveUp, onMoveDown,
 }: HostCardActionsProps) {
   const {t} = useI18n();
   const id = useId();
   const trigger = useRef<HTMLButtonElement>(null);
   const popover = useRef<HTMLDivElement>(null);
-  const [dialog, setDialog] = useState<"address" | "ssh" | "runtime" | null>(null);
+  const [dialog, setDialog] = useState<"address" | "ssh" | "runtime" | "remove" | null>(null);
   const [savedAddress, setSavedAddress] = useState(false);
   const {pending, message, retest} = useRetestConnection(node, onNodeChange);
   const realHost = node.mode !== "demo";
@@ -75,7 +76,7 @@ export function HostCardActions({
     <div id={id} ref={popover} popover="auto" className="gcc-host-action-popover" role="group" aria-label={moreLabel}>
       {remote && <>
         <button type="button" disabled={busy || pending} onClick={() => selectAction(() => setDialog("address"))}>
-          <Network size={16} aria-hidden="true"/>{t("修改 IP／主機名稱", "Edit IP or hostname")}
+          <Network size={16} aria-hidden="true"/>{t("修改 IP 位址", "Edit IP address")}
         </button>
         <button type="button" disabled={busy} onClick={() => selectAction(() => setDialog("ssh"))}>
           <GearSix size={16} aria-hidden="true"/>{t("SSH 連線設定", "SSH settings")}
@@ -105,6 +106,9 @@ export function HostCardActions({
           <Key size={16} aria-hidden="true"/>{node.auth_required ? t("管理操作密碼", "Manage password") : t("設定操作密碼", "Set password")}
         </button>}
       </>}
+      {realHost && onNodeRemoved && <button type="button" className="is-danger" disabled={busy} onClick={() => selectAction(() => setDialog("remove"))}>
+        <Trash size={16} aria-hidden="true"/>{t("移除主機", "Remove host")}
+      </button>}
       {(onMoveUp || onMoveDown) && <div className="gcc-host-action-order" role="group" aria-label={t("主機排序", "Host order")}>
         {onMoveUp && <button type="button" onClick={() => selectAction(onMoveUp)}><ArrowUp size={16} aria-hidden="true"/>{t("上移主機", "Move host up")}</button>}
         {onMoveDown && <button type="button" onClick={() => selectAction(onMoveDown)}><ArrowDown size={16} aria-hidden="true"/>{t("下移主機", "Move host down")}</button>}
@@ -112,12 +116,14 @@ export function HostCardActions({
     </div>
     {dialog === "runtime" && <RuntimeSettingsDialog node={node} onClose={() => setDialog(null)} onNodeChange={onNodeChange}/>}
     {dialog === "ssh" && <SSHTelemetryDialog node={node} onClose={() => setDialog(null)} onNodeChange={onNodeChange}/>}
+    {dialog === "remove" && onNodeRemoved && <RemoveHostDialog node={node} onClose={() => setDialog(null)} onRemoved={() => onNodeRemoved(node.id)}/>}
     {dialog === "address" && <HostAddressDialog node={node} onClose={() => setDialog(null)} onSave={saveAddress}/>}
-    {(message || savedAddress || (pending && !retestPrimary)) && (
+    {(message || (pending && !retestPrimary)) && (
       <span className={`gcc-retest-result${message ? (message.ok ? " is-ok" : " is-error") : ""}`} role="status">
-        {message?.text ?? (pending ? retestLabel : t("已更新主機位址", "Host address updated"))}
+        {message?.text ?? retestLabel}
       </span>
     )}
+    <span className="sr-only" role="status">{savedAddress && t(`主機位址已更新為 ${node.connection_host}`, `Host address updated to ${node.connection_host}`)}</span>
   </div>;
 }
 
@@ -153,8 +159,8 @@ function HostAddressDialog({node, onClose, onSave}: {node: Node; onClose: () => 
     } catch (err) {
       if (err instanceof ApiError && err.authRequired) setNeedsPassword(true);
       if (err instanceof ApiError && (err.authRequired || err.code === "host_password_invalid")) setPassword("");
-      setError(err instanceof ApiError && err.status === 422 && !err.code
-        ? t("請輸入有效的 IP 或主機名稱。", "Enter a valid IP address or hostname.")
+      setError(err instanceof ApiError && err.status === 422 && (!err.code || err.code === "validation_error")
+        ? t("請輸入有效的 IP 位址。", "Enter a valid IP address.")
         : apiErrorText(err, t("無法儲存主機位址", "Could not save the host address")));
     } finally {
       setPending(false);
@@ -165,12 +171,12 @@ function HostAddressDialog({node, onClose, onSave}: {node: Node; onClose: () => 
     onCancel={event => { if (pending) event.preventDefault(); else onClose(); }}>
     <form onSubmit={save}>
       <div className="gcc-dialog-head">
-        <h2 id={titleId}>{t("修改主機位址", "Edit host address")}</h2>
+        <h2 id={titleId}>{t("修改 IP 位址", "Edit IP address")}</h2>
         <button type="button" className="gcc-icon-button" aria-label={t("關閉", "Close")} disabled={pending} onClick={onClose}><X size={18}/></button>
       </div>
       <div className="gcc-create-body">
         <label className="gcc-field">
-          <span>{t("IP 或主機名稱", "IP address or hostname")}</span>
+          <span>{t("IP 位址", "IP address")}</span>
           <input autoFocus required maxLength={255} autoComplete="off" spellCheck={false} value={address}
             disabled={pending} onChange={event => setAddress(event.target.value)}/>
           <span className="gcc-field-help">{t("模型服務與 SSH 會改用新位址，並沿用原有連接埠。", "Model services and SSH will use the new address with their current ports.")}</span>
@@ -186,6 +192,62 @@ function HostAddressDialog({node, onClose, onSave}: {node: Node; onClose: () => 
         <button type="button" className="gcc-button" disabled={pending} onClick={onClose}>{t("取消", "Cancel")}</button>
         <button type="submit" className="gcc-button gcc-button--primary" disabled={!canSave}>
           {pending && <CircleNotch size={16} className="gcc-spin" aria-hidden="true"/>}{t("儲存位址", "Save address")}
+        </button>
+      </div></div>
+    </form>
+  </dialog>;
+}
+
+function RemoveHostDialog({node, onClose, onRemoved}: {node: Node; onClose: () => void; onRemoved: () => void}) {
+  const {t, apiErrorText} = useI18n();
+  const titleId = useId();
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    const element = dialog.current;
+    element?.showModal();
+    return () => element?.close();
+  }, []);
+
+  async function remove(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (pending) return;
+    setPending(true);
+    setError("");
+    try {
+      await api(`/nodes/${encodeURIComponent(node.id)}`, "DELETE");
+      onRemoved();
+    } catch (err) {
+      setError(err instanceof ApiError && err.authRequired
+        ? t("請先解鎖主機再移除。", "Unlock this host before removing it.")
+        : err instanceof ApiError && err.code === "host_busy"
+          ? t("這台主機仍有執行中或狀態未確認的任務，請等任務結束後再移除。", "This host still has active or unconfirmed jobs. Wait for them to finish before removing it.")
+          : apiErrorText(err, t("無法移除主機", "Could not remove the host")));
+      setPending(false);
+    }
+  }
+
+  return <dialog ref={dialog} className="gcc-dialog gcc-create-dialog" aria-labelledby={titleId}
+    onCancel={event => { if (pending) event.preventDefault(); else onClose(); }}>
+    <form onSubmit={remove}>
+      <div className="gcc-dialog-head">
+        <h2 id={titleId}>{t("移除主機", "Remove host")}</h2>
+        <button type="button" className="gcc-icon-button" aria-label={t("關閉", "Close")} disabled={pending} onClick={onClose}><X size={18}/></button>
+      </div>
+      <div className="gcc-create-body">
+        <p>{t(`確定要移除「${node.name}」嗎？`, `Remove “${node.name}”?`)}</p>
+        <p className="gcc-field-help">{t(
+          "主機的連線、SSH 與模型設定會一併刪除；已完成的任務紀錄會保留，但不再顯示所屬主機。之後可以重新新增這台主機。",
+          "Its connection, SSH and model settings are deleted. Finished job history is kept without the host link. You can add the host again later.",
+        )}</p>
+        {error && <p role="alert" className="gcc-field-help is-error">{error}</p>}
+      </div>
+      <div className="gcc-create-actions"><div>
+        <button type="button" className="gcc-button" disabled={pending} onClick={onClose}>{t("取消", "Cancel")}</button>
+        <button type="submit" className="gcc-button gcc-button--danger" disabled={pending}>
+          {pending && <CircleNotch size={16} className="gcc-spin" aria-hidden="true"/>}{t("移除主機", "Remove host")}
         </button>
       </div></div>
     </form>

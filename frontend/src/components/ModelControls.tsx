@@ -13,6 +13,7 @@ import { buildLmStudioDragPayload, useModelDrag } from './modelDrag';
 import { formatLoadConfigSummary, LmStudioLoadDialog } from './LmStudioLoadDialog';
 import { MtpDownloadDialog } from './MtpDownloadDialog';
 import type { MtpPrerequisite } from './mtpDownload';
+import { pendingManualUnloads } from './gpuDeviceState';
 
 export type RuntimeHandler = (node:Node, runtime:LlmRuntime)=>void;
 export type ModelActionHandler = (node:Node, model:string, action:'load'|'unload', gpuIndices?:number[]|null, replace?:boolean, loadConfig?:LmStudioLoadConfig|null, comfyOpts?:ComfyLoadOptions|null)=>void;
@@ -144,11 +145,18 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
     return {models:map, allModels:list, availableTypes:MODEL_CATEGORIES.filter(category=>typeSet.has(category))};
   }, [getLastUsedAt, getRecordedVramMb, getUsageCount, isFavorite, node, provider, residents, sortKey]);
 
-  const residentMap = useMemo(() => {
-    const map = new Map<string, LoadedModel>();
-    residents.forEach(r => { if (!map.has(r.name)) map.set(r.name, r); });
+  // A model can run as several replicas (one per GPU); group them so a row and the counts
+  // describe models, not replicas.
+  const residentGroups = useMemo(() => {
+    const map = new Map<string, LoadedModel[]>();
+    residents.forEach(r => { map.set(r.name, [...(map.get(r.name) || []), r]); });
     return map;
   }, [residents]);
+  const residentMap = useMemo(() => {
+    const map = new Map<string, LoadedModel>();
+    residentGroups.forEach((group, name) => map.set(name, group[0]));
+    return map;
+  }, [residentGroups]);
 
   const isModelLoaded = (name: string) => residentMap.has(name) || (isServerManaged && known);
 
@@ -209,6 +217,9 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
   const active=jobs.find(j=>(j.node_id===node.id || j.parameters.target_node_id===node.id) && (['running','cancelling','unknown'].includes(j.status) || (j.status==='queued' && !!j.parameters.model_action)));
   const syncing=latest?.status==='completed' && !!latest.finished_at && latest.finished_at>node.last_seen;
   const disabled=busy || !!active || syncing || node.status!=='online' || !known || !node.capabilities.includes(`${provider}.model_control`);
+  // Unloading is not held back by a busy host: the request waits only for the model's own jobs.
+  const unloadDisabled=busy || node.status!=='online' || !known || !node.capabilities.includes(`${provider}.model_control`);
+  const pendingUnloads = pendingManualUnloads(node, jobs);
 
   const hasFilters = !compact && (normalizedSearch!=='' || effectiveStatusFilter!=='all' || effectiveTypeFilter!=='all' || onlyFavorites);
   const loadedCount = activeModelsList.filter(m => isModelLoaded(m.name)).length;
@@ -238,7 +249,7 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
       label: 'LM Studio',
       online: node.metrics.lmstudio?.loaded_models_status === 'online',
       loaded: node.metrics.lmstudio?.loaded_models_status === 'online' && Array.isArray(node.metrics.lmstudio.loaded_models)
-        ? node.metrics.lmstudio.loaded_models.length : null,
+        ? new Set(node.metrics.lmstudio.loaded_models.map(m => m.name)).size : null,
     },
     {
       id: 'ollama',
@@ -272,7 +283,7 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
           ? t('上次操作狀態待確認，已保留主機工作槽。', 'Previous operation state unconfirmed; host slot reserved.')
           : active.parameters.model_action
             ? t(`${active.name}：${active.status==='queued' ? '等待 Agent 派送' : '正在處理，請稍候'}。`, `${active.name}: ${active.status==='queued' ? 'waiting for agent dispatch' : 'in progress, please wait'}.`)
-            : t('主機正在執行推論，完成後即可操作模型。', 'Host is running inference; model controls unlock after completion.'),
+            : t('主機正在執行推論：載入要等完成後才能操作，卸載可以隨時按。', 'Host is running inference: loading waits for it to finish; unloading is available any time.'),
       }
     : syncing
       ? { id: 'syncing', dismissible: false, tone: 'info', text: t('正在同步模型最新狀態…', 'Syncing latest model residency…') }
@@ -282,6 +293,7 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
 
   const renderModelRow = (model: CatalogEntry) => {
     const resident=residentMap.get(model.name);
+    const replicas = residentGroups.get(model.name) || [];
     const isLoaded = isModelLoaded(model.name);
     const operation=active?.model===model.id ? active.parameters.model_action : undefined;
     const typeTag=modelCategoryLabel(model.category);
@@ -292,7 +304,11 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
     const primarySourceGpu = resident?.observed_gpus?.[0]?.index
       ?? (resident?.configured_placement?.mode === 'pinned' ? resident.configured_placement.gpu_indices[0] ?? null : null);
     const starred = isFavorite(node.id, model.id);
-    const observedMb = resident?.observed_gpus?.reduce((s, g) => s + (g.memory_used_mb ?? 0), 0) || null;
+    const observedMb = replicas.length > 1
+      ? replicas.reduce((sum, r) => sum + (r.observed_gpus?.reduce((s, g) => s + (g.memory_used_mb ?? 0), 0) || 0), 0) / replicas.length || null
+      : resident?.observed_gpus?.reduce((s, g) => s + (g.memory_used_mb ?? 0), 0) || null;
+    const observedText = replicas.map(formatObserved).join(' · ');
+    const configuredText = replicas.map(r => formatConfigured(r.configured_placement)).join(' · ');
     const recordedMb = getRecordedVramMb(node.id, model.id);
     const vramEst = estimateModelVram({
       name: model.name,
@@ -328,7 +344,6 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
           title={starred ? t('取消常用', 'Remove from favorites') : t('設為常用', 'Set as favorite')}
           onClick={e => { e.stopPropagation(); toggleFavorite(node.id, model.id); }}
         ><Star size={15} weight={starred ? 'fill' : 'regular'}/></button>}
-        <span className={`gcc-model-dot${isLoaded ? ' is-loaded' : ''}`} style={{marginBlockStart: 0}} aria-hidden="true"/>
         <div className="gcc-clean-row-copy">
           <div className="gcc-clean-row-head">
             <EditableModelName
@@ -348,9 +363,10 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
             </div>
           ) : resident ? (
             <div className="gcc-clean-row-sub">
-              <span className="is-live">{t('已載入', 'Loaded')}</span>
-              <span>{formatObserved(resident)}</span>
-              {provider==='lmstudio' && canPickGpu && <span>{formatConfigured(resident.configured_placement)}</span>}
+              {/* The row's loaded styling and section already say it is loaded: show where it runs. */}
+              <span className="is-live">{observedText}</span>
+              {replicas.length > 1 && <span>{t(`×${replicas.length} 副本`, `×${replicas.length} replicas`)}</span>}
+              {provider==='lmstudio' && canPickGpu && configuredText !== observedText && <span>{t(`設定 ${configuredText}`, `Set ${configuredText}`)}</span>}
               {provider==='lmstudio' && formatLoadConfigSummary(resident.load_config).map(tag => (
                 <code className="gcc-load-cfg-pill" key={tag}>{tag}</code>
               ))}
@@ -393,14 +409,16 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
           type="button"
           draggable={false}
           className={`gcc-button ${resident ? 'gcc-btn-unload-clean' : 'gcc-btn-load-clean'}`}
-          disabled={disabled}
+          disabled={resident ? (unloadDisabled || pendingUnloads.has(model.id)) : disabled}
           aria-label={`${resident ? t('卸載', 'Unload') : t('載入', 'Load')} ${model.displayName}`}
           title={!resident && canPickGpu ? t('自動分配 GPU 載入。要指定 GPU 或調整參數，請按「設定」或把模型拖到 GPU 卡片。', 'Load with automatic GPU placement. Use Settings or drag onto a GPU card to choose a GPU.') : undefined}
           onMouseDown={e=>e.stopPropagation()}
           onClick={e=>{e.stopPropagation();onAction(node, model.id, resident ? 'unload' : 'load');}}
         >
-          {operation ? <CircleNotch size={14} className="gcc-spin"/> : resident ? <Eject size={14}/> : <DownloadSimple size={14}/>}
-          {operation ? (active?.status==='queued' ? t('等待中', 'Queued') : operation==='load' ? t('載入中', 'Loading') : t('卸載中', 'Unloading')) : resident ? t('卸載', 'Unload') : t('載入', 'Load')}
+          {operation || (resident && pendingUnloads.has(model.id)) ? <CircleNotch size={14} className="gcc-spin"/> : resident ? <Eject size={14}/> : <DownloadSimple size={14}/>}
+          {resident && pendingUnloads.has(model.id)
+            ? t('等待卸載', 'Unload queued')
+            : operation ? (active?.status==='queued' ? t('等待中', 'Queued') : operation==='load' ? t('載入中', 'Loading') : t('卸載中', 'Unloading')) : resident ? t('卸載', 'Unload') : t('載入', 'Load')}
         </button>}
       </div>
     </li>;
@@ -410,11 +428,11 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
     <div className="gcc-model-card-bar">
       <div className="gcc-model-card-title">
         <h4>{providerName}</h4>
-        <span className={`gcc-model-card-count${known && (isServerManaged ? activeModelsList.length > 0 : residents.length > 0) ? ' is-active' : ''}`}>
+        <span className={`gcc-model-card-count${known && (isServerManaged ? activeModelsList.length > 0 : residentGroups.size > 0) ? ' is-active' : ''}`}>
           {known
             ? isServerManaged
               ? t(`${activeModelsList.length} 伺服器常駐`, `${activeModelsList.length} server-managed`)
-              : t(`${residents.length} / ${activeModelsList.length} 已載入`, `${residents.length} / ${activeModelsList.length} loaded`)
+              : t(`${residentGroups.size} / ${activeModelsList.length} 已載入`, `${residentGroups.size} / ${activeModelsList.length} loaded`)
             : t('離線', 'Offline')}
         </span>
       </div>

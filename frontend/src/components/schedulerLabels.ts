@@ -1,16 +1,30 @@
-import { type SchedulerPolicyMode, type SlaClass } from '../api';
+import type { SchedulerNodeState, SchedulerPolicyMode, SlaClass } from '../api';
 
-export function resourceGuardLabel(code: string): string {
-  const labels: Record<string, string> = {
-    ram_pressure_guard: 'RAM 使用率過高 / RAM pressure',
-    ram_headroom_guard: '可用 RAM 不足 / Low available RAM',
-    memory_stall_guard: '記憶體停滯 / Memory stalls',
-    disk_pressure_guard: '磁碟使用率過高 / Disk pressure',
-    disk_headroom_guard: '可用磁碟空間不足 / Low free disk space',
-    display_gpu_guard: '桌面 GPU 忙碌 / Display GPU busy',
-    external_inference_busy: 'ComfyUI 執行中 / ComfyUI active',
-  };
-  return labels[code] || code;
+type Translate = (zh: string, en: string) => string;
+
+export function comfyActivity(node: SchedulerNodeState, t: Translate, inline = false): string {
+  const cards = node.comfyui_gpu_indices;
+  const running = node.comfyui_running;
+  const pending = node.comfyui_pending;
+  const location = cards?.length ? cards.map(i => `GPU ${i}`).join(t('、', ', ')) : t('卡號未確認', 'GPU unknown');
+  const status = running ? t(`執行中 ${running} 筆`, `${running} running`)
+    : node.comfyui_queue_known ? t('目前沒有執行任務', 'No jobs running') : t('執行狀態未確認', 'Queue unknown');
+  const waiting = pending ? t(` · 排隊 ${pending} 筆`, ` · ${pending} pending`) : '';
+  return inline ? `ComfyUI · ${status}${waiting}` : `ComfyUI · ${location} · ${status}${waiting}`;
+}
+
+export function resourceGuardLabel(
+  node: SchedulerNodeState, code: string, t: (zh: string, en: string) => string,
+  blockerLabel: (code: string) => string,
+): string {
+  if (code === 'external_inference_busy') return comfyActivity(node, t);
+  const indices = node.display_guard_gpu_indices;
+  if (code !== 'display_gpu_guard' || !indices?.length) return blockerLabel(code);
+  const cards = indices.map(index => `GPU ${index}`).join(t('、', ', '));
+  return t(
+    `${cards}（螢幕顯示用）負載過高，可能用到${indices.length === 1 ? '這張卡' : '這些卡'}的任務暫緩`,
+    `${cards} (display) under heavy load. Jobs that may use ${indices.length === 1 ? 'this card' : 'these cards'} are delayed.`,
+  );
 }
 
 export const MODE_ORDER: SchedulerPolicyMode[] = [
@@ -142,6 +156,10 @@ export function actionLabel(action: string, t: (zh: string, en: string) => strin
       return t('等待工作槽', 'Wait Slot');
     case 'no_compatible_node':
       return t('無相容主機', 'No Node');
+    case 'drain':
+      return t('高優先換手', 'Drain for Priority');
+    case 'blocked':
+      return t('未派工原因', 'Not Dispatched');
     default:
       return action;
   }

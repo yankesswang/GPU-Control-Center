@@ -22,7 +22,7 @@ function hostOnlineRuntimes(node: Node): HostRuntimeChip[] {
   const chips: HostRuntimeChip[] = [];
   const lms = node.metrics.lmstudio;
   if (lms?.status === 'online' || lms?.loaded_models_status === 'online') {
-    chips.push({ id: 'lmstudio', label: 'LM Studio', count: Array.isArray(lms.loaded_models) ? lms.loaded_models.length : (lms.models ?? null) });
+    chips.push({ id: 'lmstudio', label: 'LM Studio', count: Array.isArray(lms.loaded_models) ? new Set(lms.loaded_models.map(m => m.name)).size : (lms.models ?? null) });
   }
   const ollama = node.metrics.ollama;
   if (ollama?.status === 'online' || ollama?.loaded_models_status === 'online') {
@@ -160,8 +160,8 @@ function HostModelBanner({node, jobs}:{node:Node; jobs:Job[]}) {
   </div>;
 }
 
-export function HardwarePanel({nodes,jobs,busy,onMaintenance,onModelAction,onRename,onHiddenChange,onManageModels,onUnlockHost,onLockHost,onManageHostPassword,onMoveHost,orderNotice,onNodeChange}:{nodes:Node[];jobs:Job[];busy:boolean;onMaintenance:(node:Node)=>void;onModelAction:ModelActionHandler;onRename:ModelRenameHandler;onHiddenChange:ModelHiddenHandler;onManageModels?:(tab?:'llm'|'comfyui',node?:Node)=>void;onUnlockHost?:(node:Node)=>void;onNodeChange?:(node:Node)=>void;onLockHost?:(node:Node)=>void;onManageHostPassword?:(node:Node)=>void;onMoveHost?:(node:Node,direction:-1|1)=>void;orderNotice?:string}) {
-  const { t, formatTime } = useI18n();
+export function HardwarePanel({nodes,jobs,busy,onMaintenance,onToggleGpuReserved,onModelAction,onRename,onHiddenChange,onManageModels,onUnlockHost,onLockHost,onManageHostPassword,onMoveHost,orderNotice,onNodeChange,onNodeRemoved}:{nodes:Node[];jobs:Job[];busy:boolean;onMaintenance:(node:Node)=>void;onToggleGpuReserved?:(node:Node,gpuIndex:number)=>void;onModelAction:ModelActionHandler;onRename:ModelRenameHandler;onHiddenChange:ModelHiddenHandler;onManageModels?:(tab?:'llm'|'comfyui',node?:Node)=>void;onUnlockHost?:(node:Node)=>void;onNodeChange?:(node:Node)=>void;onLockHost?:(node:Node)=>void;onManageHostPassword?:(node:Node)=>void;onMoveHost?:(node:Node,direction:-1|1)=>void;orderNotice?:string;onNodeRemoved?:(nodeId:string)=>void}) {
+  const { t, formatTime, statusLabel } = useI18n();
   return <section className="gcc-panel gcc-hardware-panel" aria-label={t('運算設備', 'Compute Hardware')}>
     <span className="gcc-host-order-notice" role="status">{orderNotice}</span>
     {!nodes.length ? <Empty icon={<DesktopTower size={32}/>} title={t('等待設備連線', 'Waiting for Hardware')}>{t('啟動主機 Agent 後，硬體狀態會自動出現在這裡。', 'Start a host agent and live GPU telemetry will appear here automatically.')}</Empty> : nodes.map((node,hostIndex)=>{
@@ -197,11 +197,12 @@ export function HardwarePanel({nodes,jobs,busy,onMaintenance,onModelAction,onRen
       return <article className="gcc-host-clean" key={node.id}>
         <div className="gcc-host-head">
           <div className="gcc-host-name">
-            <span className={hostSymbolClass}><DesktopTower size={19} aria-hidden="true"/></span>
+            {/* The icon colour is the host status; a badge appears only when it is not plainly online. */}
+            <span className={hostSymbolClass} role="img" aria-label={statusLabel(hostBadgeValue)} title={hostBadgeTitle || statusLabel(hostBadgeValue)}><DesktopTower size={19} aria-hidden="true"/></span>
             <div>
               <div className="gcc-host-identity">
                 <EditableHostName node={node} disabled={busy} onNodeChange={onNodeChange}/>
-                <Badge value={hostBadgeValue} title={hostBadgeTitle}/>
+                {hostBadgeValue !== 'online' && <Badge value={hostBadgeValue} title={hostBadgeTitle}/>}
                 {node.mode!=='demo' && <HostModelHeaderPill node={node} jobs={jobs}/>}
               </div>
               <p>{node.mode==='demo' ? t('模擬設備', 'Simulated') : remoteSubtitle || t('本機主機', 'Local Host')}</p>
@@ -222,7 +223,7 @@ export function HardwarePanel({nodes,jobs,busy,onMaintenance,onModelAction,onRen
         </div>}
         {gpus.length === 0 && <UnmappedRemoteModels node={node} busy={busy} jobs={jobs} onModelAction={onModelAction}/>}
         {(!sshDisconnected || gpus.length > 0) && <div className="gcc-device-grid">
-          {gpus.length ? gpus.map((gpu,i)=><GpuDevice node={node} gpu={gpu} index={i} simulated={node.mode==='demo'} offline={node.status==='offline'} residents={node.mode==='demo' ? [] : residentsOnGpu(node, gpu.index ?? i)} jobs={jobs} busy={busy} onModelAction={onModelAction} onManageModels={onManageModels ? tab=>onManageModels(tab,node) : undefined} key={gpu.uuid || i}/>) : <p className="gcc-muted gcc-no-gpu">{t('尚未偵測到顯示卡。', 'No GPUs detected on this host.')}</p>}
+          {gpus.length ? gpus.map((gpu,i)=><GpuDevice node={node} gpu={gpu} index={i} simulated={node.mode==='demo'} offline={node.status==='offline'} residents={node.mode==='demo' ? [] : residentsOnGpu(node, gpu.index ?? i)} jobs={jobs} busy={busy} onModelAction={onModelAction} onManageModels={onManageModels ? tab=>onManageModels(tab,node) : undefined} onToggleReserved={onToggleGpuReserved && node.mode !== 'demo' ? idx => onToggleGpuReserved(node, idx) : undefined} key={gpu.uuid || i}/>) : <p className="gcc-muted gcc-no-gpu">{t('尚未偵測到顯示卡。', 'No GPUs detected on this host.')}</p>}
         </div>}
         {!sshDisconnected && <HostResources node={node} jobs={jobs} onUnlockHost={onUnlockHost}/>}
         <footer className="gcc-host-services">
@@ -237,13 +238,15 @@ export function HardwarePanel({nodes,jobs,busy,onMaintenance,onModelAction,onRen
                 </li>)}
               </ul>
             </div>}
-            <span className="gcc-heartbeat" title={node.last_seen}>
+            {/* Online hosts refresh with the page (its footer shows the last sync); only a host that
+                stopped reporting needs its own timestamp. */}
+            {node.status==='offline' && <span className="gcc-heartbeat" title={node.last_seen}>
               <Clock size={14} aria-hidden="true"/>
-              {node.status==='offline' ? t('最後回報', 'Last seen') : t('最後更新', 'Updated')}
+              {t('最後回報', 'Last seen')}
               <time dateTime={node.last_seen}>{formatTime(node.last_seen)}</time>
-            </span>
+            </span>}
           </div>
-          <HostCardActions node={node} busy={busy} onNodeChange={onNodeChange}
+          <HostCardActions node={node} busy={busy} onNodeChange={onNodeChange} onNodeRemoved={onNodeRemoved}
             onManageModels={onManageModels && (() => onManageModels(comfyOnline && (comfy?.running?.length || 0) > 0 ? 'comfyui' : 'llm', node))}
             onMaintenance={() => onMaintenance(node)}
             onUnlock={onUnlockHost && (() => onUnlockHost(node))}

@@ -81,7 +81,7 @@ export function SchedulerHealthSection({ state, fairnessWindowS, onOpenJob }: { 
                   </span>
                 </div>
                 {(n.resource_guard_blockers || []).length > 0 && (
-                  <p className="gcc-sched-err">{t('資源保護：自動調整或等待資源恢復', 'Resource guard: recovering or waiting for resources')} · {n.resource_guard_blockers.map(resourceGuardLabel).join(' · ')}</p>
+                  <p className="gcc-sched-err">{t('資源保護：自動調整或等待資源恢復', 'Resource guard: recovering or waiting for resources')} · {n.resource_guard_blockers.map(code => resourceGuardLabel(n, code, t, blockerLabel)).join(' · ')}</p>
                 )}
                 {n.resource_recovery_supported && <small>{t('支援自動釋放閒置模型；調整紀錄可在任務清單查看', 'Idle-model recovery supported; see Jobs for recovery actions')}</small>}
                 {n.warm_models.length > 0 && (

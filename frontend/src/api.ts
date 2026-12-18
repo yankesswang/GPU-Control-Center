@@ -44,7 +44,7 @@ export interface ComfyLoadOptions {
 }
 export interface LoadedModel { instance_id?: string; name: string; size_bytes: number | null; vram_bytes: number | null; parallel_slots?: number; configured_placement?: ConfiguredPlacement | null; load_config?: LmStudioLoadConfig | null; observed_gpus?: ObservedGpu[]; observed_status?: 'observed' | 'cpu_only' | 'unmatched' | 'ambiguous' | 'unavailable' }
 export interface DiskVolume { mount: string; device?: string; fstype?: string; total_bytes: number | null; used_bytes: number | null; free_bytes: number | null; percent: number | null; inode_percent?: number | null; is_system?: boolean; }
-export interface Node { ssh_telemetry?: {connected:boolean;sampled_at:string|null;platform:'linux'|'darwin'|'windows'|null;auth_mode?:'key'|'password'|null;auto_connect?:boolean;username?:string|null;port?:number;last_error?:string|null}; connection_host?:string|null; connection_services?:Record<string,string>; auth_required?:boolean; auth_unlocked?:boolean; auth_unlock_expires_at?:string|null; id: string; name: string; mode: 'demo' | 'host'; default_runtime: LlmRuntime; runtime_autostart?: boolean; runtime_autostart_state?: {runtime: string; result: 'starting'|'started'|'not_installed'|'failed'|'skipped'|string; detail?: string|null; attempted_at: string} | null; model_aliases?: Record<string, string>; model_notes?: Record<string, {summary?: string; tags?: string[]}>; hidden_models?: string[]; status: string; maintenance: boolean; last_seen: string; capabilities: string[]; model_catalog?: Model[]; metrics: {simulated?: boolean; cpu_percent?: number; ram_percent?: number; ram_total_gb?: number; disk_percent?: number | null; disk_total_bytes?:number|null; disk_used_bytes?:number|null; disk_free_bytes?:number|null; disk_inode_percent?:number|null; disk_volumes?:DiskVolume[]; gpus?: GPU[]; ollama?: RuntimeStatus; lmstudio?: RuntimeStatus; vllm?: RuntimeStatus; llamacpp?: RuntimeStatus; comfyui?: ComfyStatus} }
+export interface Node { ssh_telemetry?: {connected:boolean;sampled_at:string|null;platform:'linux'|'darwin'|'windows'|null;auth_mode?:'key'|'password'|null;auto_connect?:boolean;username?:string|null;port?:number;last_error?:string|null}; connection_host?:string|null; connection_services?:Record<string,string>; auth_required?:boolean; auth_unlocked?:boolean; auth_unlock_expires_at?:string|null; id: string; name: string; mode: 'demo' | 'host'; default_runtime: LlmRuntime; runtime_autostart?: boolean; runtime_autostart_state?: {runtime: string; result: 'starting'|'started'|'not_installed'|'failed'|'skipped'|string; detail?: string|null; attempted_at: string} | null; model_aliases?: Record<string, string>; model_notes?: Record<string, {summary?: string; tags?: string[]}>; hidden_models?: string[]; status: string; maintenance: boolean; reserved_gpus?: number[]; last_seen: string; capabilities: string[]; model_catalog?: Model[]; metrics: {simulated?: boolean; cpu_percent?: number; ram_percent?: number; ram_total_gb?: number; disk_percent?: number | null; disk_total_bytes?:number|null; disk_used_bytes?:number|null; disk_free_bytes?:number|null; disk_inode_percent?:number|null; disk_volumes?:DiskVolume[]; gpus?: GPU[]; ollama?: RuntimeStatus; lmstudio?: RuntimeStatus; vllm?: RuntimeStatus; llamacpp?: RuntimeStatus; comfyui?: ComfyStatus} }
 export type SlaClass = 'realtime' | 'interactive' | 'standard' | 'batch' | 'background';
 export interface GeneratedImageArtifact {
   artifact_id?: string;
@@ -59,7 +59,7 @@ export interface GeneratedImageArtifact {
 }
 export interface Job { id: string; name: string; source: string; model: string; priority: number; steps: number; status: string; progress: number; node_id: string | null; assigned_gpu_index?: number | null; created_at: string; started_at: string | null; finished_at: string | null; error: string | null; parameters: {prompt?:string; system_prompt?:string; negative_prompt?:string; max_tokens?:number; temperature?:number; top_p?:number; top_k?:number; min_p?:number; repeat_penalty?:number; presence_penalty?:number; frequency_penalty?:number; stop?:string[]|string; num_ctx?:number; draft_num_predict?:number; reasoning_effort?:string; think?:boolean; load_config?:LmStudioLoadConfig; model_action?:'load'|'unload'|'delete'; target_node_id?:string; gpu_indices?:number[]; replace?:boolean; sla_class?:SlaClass; deadline_seconds?:number; preferred_node_id?:string; fallback_models?:string[]; allow_defer?:boolean; original_model?:string; task_type?:string; width?:number; height?:number; steps?:number; cfg?:number; sampler_name?:string; scheduler?:string; denoise?:number; batch_size?:number; weight_dtype?:string; clip_name?:string; clip_type?:string; clip_device?:string; vae_name?:string; lora_name?:string; lora_strength_model?:number; lora_strength_clip?:number; gpu_index?:number; seed?:number; messages?:unknown[]; webhook_url?:string}; runtime_state: {message?:string; phase?:string; client_error?:boolean; mtp_prerequisite?:'model'|'engine'; text?:string; thinking?:string; tokens_generated?:number; chunks_received?:number; prompt_id?:string; task_type?:string; image_count?:number; gpu_index?:number | null}; result: Record<string, unknown> | null; events?: {id: number; message: string; created_at: string}[] }
 export interface RuntimeStatus {status: string; mtp_supported?: boolean; backend?: 'lmstudio_app' | 'direct_llama' | 'disk_only' | 'vllm' | 'llamacpp' | string; catalog_source?: 'api' | 'disk'; models_dir?: string; models: number; gpu_placement_supported?: boolean; loaded_models_status?: string; loaded_models?: LoadedModel[] | null}
-export interface ComfyStatus {status: string; version?:string; catalog_source?: 'api' | 'disk'; models_dir?: string; gpu_placement_supported?:boolean; loaded_models_telemetry?:string; loaded_models?:ComfyActiveModel[]; queue_status:string; models_status:string; running?:{id:string}[]; pending?:{id:string}[]; active_models?:ComfyActiveModel[]; active_models_source?:string; model_groups?:{folder:string;status:string;count?:number;files:string[];truncated?:boolean}[]; devices?:{index?:number;name:string;vram_total:number;vram_free:number;torch_vram_total?:number;torch_vram_free?:number}[]}
+export interface ComfyStatus {status: string; version?:string; catalog_source?: 'api' | 'disk'; models_dir?: string; gpu_placement_supported?:boolean; loaded_models_telemetry?:string; loaded_models?:ComfyActiveModel[]; queue_status:string; models_status:string; running?:{id:string}[]; pending?:{id:string}[]; active_models?:ComfyActiveModel[]; active_models_source?:string; model_groups?:{folder:string;status:string;count?:number;files:string[];truncated?:boolean}[]; devices?:{index?:number;name:string;vram_total:number;vram_free:number;torch_vram_total?:number;torch_vram_free?:number}[]; /** Physical GPUs the ComfyUI process uses, sampled over SSH; its device k is gpu_indices[k] when it sees fewer GPUs than the host. */ gpu_indices?:number[]}
 export interface Model { model_type?: string; mtp_supported?: boolean | null; display_name?: string; hidden?: boolean; size_bytes?: number | null; max_context_length?: number | null; id: string; name: string; runtime: string; description: string; capability: string; available: boolean; nodes: string[] }
 export const modelDisplayName = (node: Node, modelId: string, fallback: string) => node.model_aliases?.[modelId]?.trim() || fallback;
 
@@ -593,6 +593,10 @@ export interface SchedulerNodeState {
   gpu_slots_total?: number;
   occupied_gpu_indices?: number[];
   free_gpu_indices?: number[];
+  display_guard_gpu_indices?: number[];
+  comfyui_gpu_indices?: number[] | null;
+  comfyui_queue_known?: boolean;
+  gpu_activity?: { index: number; utilization: number | null; loaded_models: string[] }[];
   default_runtime: string;
   gpu_count: number;
   primary_gpu_name?: string | null;
@@ -632,7 +636,7 @@ export interface SchedulerNodeState {
   resource_guard_blockers: string[];
   resource_recovery_supported: boolean;
   health_notes: string[];
-  active_holders: { id: string; name: string; source: string; model: string; status: string; assigned_gpu_index?: number | null }[];
+  active_holders: { id: string; name: string; source: string; model: string; status: string; assigned_gpu_index?: number | null; gpu_indices?: number[] }[];
 }
 
 export interface SchedulerServiceUsage {
@@ -808,7 +812,27 @@ export interface TariffSetting {
   base_host_watts: number;
   co2_kg_per_kwh: number;
   monthly_budget: number | null;
+  cloud_ref_preset: string;
+  cloud_ref_input_usd_per_1m: number;
+  cloud_ref_output_usd_per_1m: number;
+  cloud_ref_embed_usd_per_1m: number;
+  cloud_ref_image_usd_each: number;
+  cloud_ref_fx_rate: number | null;
   updated_at?: string;
+}
+
+export interface CloudRefPreset {
+  id: string;
+  provider: string;
+  name_zh: string;
+  name_en: string;
+  description_zh: string;
+  description_en: string;
+  input_usd_per_1m: number;
+  output_usd_per_1m: number;
+  embed_usd_per_1m: number;
+  image_usd_each: number;
+  checked: string;
 }
 
 export interface ElectricityBill {
@@ -993,6 +1017,11 @@ export interface EnergyAnalytics {
       embedding_cost: number;
       image_cost: number;
     };
+    reference_preset: string;
+    reference_name_zh: string;
+    reference_name_en: string;
+    reference_checked: string | null;
+    fx_rate_auto: boolean;
     reference_rates_usd: {
       llm_input_per_1m: number;
       llm_output_per_1m: number;

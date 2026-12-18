@@ -54,6 +54,19 @@ export function providerControlState(node: Node, jobs: Job[], busy: boolean, pro
   const runtimeOnline = provider === 'comfyui'
     ? node.metrics.comfyui?.status === 'online'
     : node.metrics[provider]?.loaded_models_status === 'online';
-  const disabled = provider === 'vllm' || provider === 'llamacpp' || busy || !!activeJob || syncing || node.status !== 'online' || node.maintenance || !runtimeOnline || !node.capabilities.includes(`${provider}.model_control`);
-  return {activeJob, syncing, disabled};
+  const cannotControl = provider === 'vllm' || provider === 'llamacpp' || busy || node.status !== 'online' || !runtimeOnline || !node.capabilities.includes(`${provider}.model_control`);
+  const disabled = cannotControl || !!activeJob || syncing || node.maintenance;
+  // A manual unload is accepted on a busy host or one in maintenance: it waits only for the
+  // model's own jobs (server-side manual unload lane), so only an unreachable runtime blocks it.
+  const unloadDisabled = cannotControl;
+  return {activeJob, syncing, disabled, unloadDisabled};
+}
+
+/** Models with a manual unload queued or running for this host (keys are full model ids). */
+export function pendingManualUnloads(node: Node, jobs: Job[]): Set<string> {
+  return new Set(jobs
+    .filter(j => ['queued', 'running', 'cancelling', 'unknown'].includes(j.status)
+      && j.parameters.model_action === 'unload'
+      && (j.parameters.target_node_id === node.id || j.node_id === node.id))
+    .map(j => j.model));
 }

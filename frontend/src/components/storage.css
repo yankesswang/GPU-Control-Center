@@ -23,8 +23,8 @@
   --color-info: #326d91;
   --color-info-soft: #eaf3fa;
   color-scheme: light;
-  width: min(1040px, calc(100vw - 40px));
-  max-height: min(90dvh, 1000px);
+  width: min(1040px, calc(var(--vw-full) - 40px));
+  max-height: min(calc(.9 * var(--dvh-full)), 1000px);
   padding: 0;
   overflow: auto;
   background: var(--color-paper);
@@ -144,7 +144,7 @@
 .gcc-storage-footnote p { max-width: 75ch; margin: 8px 0 0; }
 .gcc-storage-dialog :focus-visible { outline: 2px solid var(--color-accent); outline-offset: 3px; }
 @media (max-width: 640px) {
-  .gcc-dialog.gcc-storage-dialog { width: calc(100vw - 20px); max-height: calc(100dvh - 24px); border-radius: 12px; }
+  .gcc-dialog.gcc-storage-dialog { width: calc(var(--vw-full) - 20px); max-height: calc(var(--dvh-full) - 24px); border-radius: 12px; }
   .gcc-storage-header { padding: 18px 16px; gap: 10px; }
   .gcc-storage-dialog .gcc-storage-header h2 { font-size: 16px; }
   .gcc-storage-symbol { width: 36px; height: 40px; }

@@ -670,7 +670,8 @@ export function HardwareHistoryPanel({ nodes }: { nodes: Node[] }) {
             <div className="gcc-accordion-body">
           <section className="gcc-panel gcc-energy-card">
             <div className="gcc-panel-head">
-              <h2>{t('異常與維運日誌', 'Alerts & Ops Log')}</h2>
+              {/* The accordion summary above already titles this log. */}
+              <h2 className="gcc-sr-only">{t('異常與維運日誌', 'Alerts & Ops Log')}</h2>
               <div className="gcc-energy-card-actions">
                 <div className="gcc-range-group" role="group" aria-label={t('篩選事件等級', 'Filter severity')}>
                   {(['all', 'critical', 'warning', 'info'] as const).map(sev => (
@@ -732,7 +733,8 @@ export function HardwareHistoryPanel({ nodes }: { nodes: Node[] }) {
                             {ev.gpu_index !== null && <small>GPU {String(ev.gpu_index).padStart(2, '0')}</small>}
                           </td>
                           <td>
-                            <span>{ev.message}</span>
+                            {/* The device column already names the GPU; drop the repeated "GPU 03 (model)" prefix. */}
+                            <span>{ev.gpu_index !== null ? ev.message.replace(/^GPU\s*\d+\s*\([^)]*\)\s*/, '') : ev.message}</span>
                             {ev.metric_value !== null && ev.threshold !== null && (
                               <small className="gcc-mono-sub">
                                 {ev.metric_name}: {ev.metric_value} (threshold {ev.threshold})

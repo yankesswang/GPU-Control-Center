@@ -183,22 +183,25 @@ export function GpuModelPicker({
     const spaceAbove = rect.top - 12;
     const openUpward = spaceBelow < 290 && spaceAbove > spaceBelow;
     const maxHeight = Math.max(190, Math.min(370, openUpward ? spaceAbove - 6 : spaceBelow - 6));
+    // The root element is zoomed (--ui-scale); fixed-position lengths are multiplied by it,
+    // while rect/viewport values are in unzoomed viewport pixels.
+    const z = parseFloat(getComputedStyle(document.documentElement).zoom) || 1;
 
     if (openUpward) {
       setMenuStyle({
         position: 'fixed',
-        left,
-        bottom: vh - rect.top + 6,
-        width: desiredWidth,
-        maxHeight,
+        left: left / z,
+        bottom: (vh - rect.top + 6) / z,
+        width: desiredWidth / z,
+        maxHeight: maxHeight / z,
       });
     } else {
       setMenuStyle({
         position: 'fixed',
-        left,
-        top: rect.bottom + 6,
-        width: desiredWidth,
-        maxHeight,
+        left: left / z,
+        top: (rect.bottom + 6) / z,
+        width: desiredWidth / z,
+        maxHeight: maxHeight / z,
       });
     }
   };

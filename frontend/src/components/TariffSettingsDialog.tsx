@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { CheckCircle, CircleNotch, Clock, GearSix, Globe, Plus, Trash, WarningCircle, X } from '@phosphor-icons/react';
-import { api, type TariffMode, type TariffPreset, type TariffSetting, type TieredRateBracket, type TouSchedule, type TouWindow } from '../api';
+import { CheckCircle, CircleNotch, Clock, Coins, GearSix, Globe, Plus, Trash, WarningCircle, X } from '@phosphor-icons/react';
+import { api, type CloudRefPreset, type TariffMode, type TariffPreset, type TariffSetting, type TieredRateBracket, type TouSchedule, type TouWindow } from '../api';
 import { useI18n } from '../i18n';
 
 const CURRENCY_OPTIONS: { code: string; label: string }[] = [
@@ -200,14 +200,26 @@ function TouScheduleEditor({
   );
 }
 
+type CloudRateField = 'cloud_ref_input_usd_per_1m' | 'cloud_ref_output_usd_per_1m' | 'cloud_ref_embed_usd_per_1m' | 'cloud_ref_image_usd_each';
+
+const CLOUD_PRESET_RATES: [CloudRateField, keyof CloudRefPreset][] = [
+  ['cloud_ref_input_usd_per_1m', 'input_usd_per_1m'],
+  ['cloud_ref_output_usd_per_1m', 'output_usd_per_1m'],
+  ['cloud_ref_embed_usd_per_1m', 'embed_usd_per_1m'],
+  ['cloud_ref_image_usd_each', 'image_usd_each'],
+];
+
 export function TariffSettingsDialog({
   initial,
   onClose,
   onSaved,
+  focusCloudRates = false,
 }: {
   initial: TariffSetting;
   onClose: () => void;
   onSaved: () => Promise<void>;
+  /** Open the dialog with the cloud API reference section expanded and in view. */
+  focusCloudRates?: boolean;
 }) {
   const { t, isZh } = useI18n();
   const ref = useRef<HTMLDialogElement>(null);
@@ -230,6 +242,8 @@ export function TariffSettingsDialog({
     summer_months: [...(initial.summer_months || [6, 7, 8, 9])],
   }));
   const [presets, setPresets] = useState<TariffPreset[]>([]);
+  const [cloudPresets, setCloudPresets] = useState<CloudRefPreset[]>([]);
+  const cloudSectionRef = useRef<HTMLDetailsElement>(null);
   const [selectedPreset, setSelectedPreset] = useState('');
   const [syncTzOnPreset, setSyncTzOnPreset] = useState(true);
   const [customCurrency, setCustomCurrency] = useState(
@@ -246,9 +260,10 @@ export function TariffSettingsDialog({
 
   useEffect(() => {
     let active = true;
-    api<{ presets: TariffPreset[] }>('/energy/presets')
+    api<{ presets: TariffPreset[]; cloud_presets?: CloudRefPreset[] }>('/energy/presets')
       .then(res => {
         if (active && Array.isArray(res.presets)) setPresets(res.presets);
+        if (active && Array.isArray(res.cloud_presets)) setCloudPresets(res.cloud_presets);
       })
       .catch(() => {});
     return () => { active = false; };
@@ -279,6 +294,25 @@ export function TariffSettingsDialog({
     if (s.currency) {
       setCustomCurrency(!CURRENCY_OPTIONS.some(c => c.code === s.currency));
     }
+  };
+
+  useEffect(() => {
+    if (focusCloudRates) cloudSectionRef.current?.scrollIntoView({ block: 'center' });
+  }, [focusCloudRates]);
+
+  const applyCloudPreset = (id: string) => {
+    const preset = cloudPresets.find(p => p.id === id);
+    setForm(f => {
+      if (!preset) return { ...f, cloud_ref_preset: 'custom' };
+      const next: TariffSetting = { ...f, cloud_ref_preset: preset.id };
+      for (const [field, key] of CLOUD_PRESET_RATES) next[field] = Number(preset[key]);
+      return next;
+    });
+  };
+
+  // Editing a rate by hand leaves the preset: the estimate is then labelled custom.
+  const setCloudRate = (field: CloudRateField, value: number) => {
+    setForm(f => ({ ...f, [field]: value, cloud_ref_preset: 'custom' }));
   };
 
   const toggleSummerMonth = (month: number) => {
@@ -357,6 +391,14 @@ export function TariffSettingsDialog({
         base_host_watts: Number(form.base_host_watts),
         co2_kg_per_kwh: Number(form.co2_kg_per_kwh),
         monthly_budget: form.monthly_budget != null && String(form.monthly_budget) !== '' ? Number(form.monthly_budget) : null,
+        cloud_ref_preset: form.cloud_ref_preset || 'custom',
+        cloud_ref_input_usd_per_1m: Number(form.cloud_ref_input_usd_per_1m || 0),
+        cloud_ref_output_usd_per_1m: Number(form.cloud_ref_output_usd_per_1m || 0),
+        cloud_ref_embed_usd_per_1m: Number(form.cloud_ref_embed_usd_per_1m || 0),
+        cloud_ref_image_usd_each: Number(form.cloud_ref_image_usd_each || 0),
+        cloud_ref_fx_rate: form.cloud_ref_fx_rate != null && String(form.cloud_ref_fx_rate) !== '' && Number(form.cloud_ref_fx_rate) > 0
+          ? Number(form.cloud_ref_fx_rate)
+          : null,
       };
       await api('/energy/tariff', 'PUT', payload);
       await onSaved();
@@ -371,6 +413,7 @@ export function TariffSettingsDialog({
   const isTiered = form.tariff_mode === 'tiered';
   const supportsSeasonal = form.tariff_mode !== 'flat';
   const activePresetObj = presets.find(p => p.id === selectedPreset);
+  const activeCloudPreset = cloudPresets.find(p => p.id === form.cloud_ref_preset);
 
   return (
     <dialog ref={ref} className="gcc-dialog gcc-create-dialog is-wide" aria-labelledby="tariff-title" onCancel={e => { if (busy) e.preventDefault(); else onClose(); }}>
@@ -781,6 +824,61 @@ export function TariffSettingsDialog({
                     <input type="number" step="0.001" min={0} max={1000} value={form.flat_rate} onChange={e => setForm({ ...form, flat_rate: Number(e.target.value) })} required />
                   </label>
                 )}
+              </div>
+            </div>
+          </details>
+
+          <details ref={cloudSectionRef} className="gcc-disclosure" style={{ marginTop: 12 }} open={focusCloudRates}>
+            <summary><Coins size={13} /> {t('雲端 API 比較基準（自架省錢試算）', 'Cloud API Reference Rates (Savings Estimate)')}</summary>
+            <div style={{ paddingTop: 10 }}>
+              <div className="gcc-preset-picker-row">
+                <select value={activeCloudPreset ? activeCloudPreset.id : 'custom'} onChange={e => applyCloudPreset(e.target.value)}>
+                  {cloudPresets.map(p => (
+                    <option key={p.id} value={p.id}>
+                      {isZh ? p.name_zh : p.name_en}{' — '}${p.input_usd_per_1m} / ${p.output_usd_per_1m} {t('每百萬 tokens', 'per 1M tok')}
+                    </option>
+                  ))}
+                  <option value="custom">{t('自訂價格', 'Custom rates')}</option>
+                </select>
+              </div>
+              <p className="gcc-preset-desc">
+                {activeCloudPreset
+                  ? `${isZh ? activeCloudPreset.description_zh : activeCloudPreset.description_en} · ${t('官方定價，查核於', 'official list price, checked')} ${activeCloudPreset.checked}`
+                  : t('使用下方自訂價格。選擇範本會覆蓋這些數值。', 'Using the rates below. Picking a preset overwrites them.')}
+              </p>
+              <div className="gcc-form-grid">
+                <label className="gcc-field">
+                  <span>{t('LLM 輸入', 'LLM input')} <small>USD / 1M tokens</small></span>
+                  <input type="number" step="0.01" min={0} max={10000} value={form.cloud_ref_input_usd_per_1m} onChange={e => setCloudRate('cloud_ref_input_usd_per_1m', Number(e.target.value))} required />
+                </label>
+                <label className="gcc-field">
+                  <span>{t('LLM 輸出', 'LLM output')} <small>USD / 1M tokens</small></span>
+                  <input type="number" step="0.01" min={0} max={10000} value={form.cloud_ref_output_usd_per_1m} onChange={e => setCloudRate('cloud_ref_output_usd_per_1m', Number(e.target.value))} required />
+                </label>
+              </div>
+              <div className="gcc-form-grid">
+                <label className="gcc-field">
+                  <span>Embedding <small>USD / 1M tokens</small></span>
+                  <input type="number" step="0.001" min={0} max={10000} value={form.cloud_ref_embed_usd_per_1m} onChange={e => setCloudRate('cloud_ref_embed_usd_per_1m', Number(e.target.value))} required />
+                </label>
+                <label className="gcc-field">
+                  <span>{t('生圖', 'Image')} <small>{t('USD / 張', 'USD / image')}</small></span>
+                  <input type="number" step="0.001" min={0} max={100} value={form.cloud_ref_image_usd_each} onChange={e => setCloudRate('cloud_ref_image_usd_each', Number(e.target.value))} required />
+                </label>
+              </div>
+              <div className="gcc-form-grid">
+                <label className="gcc-field">
+                  <span>{t('匯率', 'Exchange rate')} <small>{form.currency} / USD</small></span>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min={0}
+                    value={form.cloud_ref_fx_rate ?? ''}
+                    placeholder={t('留空使用內建匯率', 'Blank uses the built-in rate')}
+                    onChange={e => setForm({ ...form, cloud_ref_fx_rate: e.target.value === '' ? null : Number(e.target.value) })}
+                  />
+                  <span className="gcc-field-help">{t('雲端價格以美元計，換算成電價幣別後再與電費比較。', 'Cloud prices are in USD and converted to the tariff currency before comparing with electricity.')}</span>
+                </label>
               </div>
             </div>
           </details>

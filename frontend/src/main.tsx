@@ -2,8 +2,8 @@ import React, {useCallback, useEffect, useRef, useState} from 'react';
 import {createRoot} from 'react-dom/client';
 import {
   Pulse, IconContext, ArrowClockwise, ArrowRight, ArrowSquareOut, BookOpen, Check, CircleNotch, Copy, Cpu,
-  DesktopTower, DownloadSimple, FlowArrow, Gauge, GitBranch, HardDrive, Image, Info, Lightning, ListBullets, PlugsConnected, Plus,
-  Queue, SignOut, SlidersHorizontal, Stack, WarningCircle, X,
+  DesktopTower, DownloadSimple, FlowArrow, Gauge, GitBranch, HardDrive, Image, Info, Lightning, List, ListBullets, PlugsConnected, Plus,
+  Factory, Queue, SignOut, SlidersHorizontal, Stack, WarningCircle, X,
 } from '@phosphor-icons/react';
 import '@fontsource-variable/inter';
 import '@fontsource-variable/jetbrains-mono';
@@ -19,6 +19,7 @@ import {HardwareHistoryPanel} from './components/HardwareHistoryPanel';
 import {EnergyPanel} from './components/EnergyPanel';
 import {McpPanel} from './components/McpPanel';
 import {SchedulerPanel} from './components/SchedulerPanel';
+import {FactoryFloor} from './components/FactoryFloor';
 import {ModelControls} from './components/ModelControls';
 import {ComfyPanel} from './components/ComfyPanel';
 import {HostVramDropCard, ModelDragProvider} from './components/modelDrag';
@@ -41,6 +42,7 @@ import './connect.css';
 import './components/model-workspace.css';
 
 const HOST_ORDER_KEY = 'gcc:host-display-order';
+const SIDEBAR_DESKTOP = '(min-width: 75rem)';
 
 function readHostOrder(): string[] {
   try {
@@ -69,6 +71,22 @@ function App() {
   const [webAuth, setWebAuth] = useState<WebAuthStatus | null>(null);
   const [signingOut, setSigningOut] = useState(false);
   const [page, setPage] = useState(location.hash.startsWith('#jobs/') ? 'jobs' : 'overview');
+  const [desktopSidebar, setDesktopSidebar] = useState(() => window.matchMedia(SIDEBAR_DESKTOP).matches);
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const sidebarDialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const desktop = window.matchMedia(SIDEBAR_DESKTOP);
+    const resize = () => {
+      if (desktop.matches) {
+        sidebarDialog.current?.close();
+        setSidebarOpen(false);
+      }
+      setDesktopSidebar(desktop.matches);
+    };
+    desktop.addEventListener('change', resize);
+    resize();
+    return () => desktop.removeEventListener('change', resize);
+  }, []);
   const [data, setData] = useState<{nodes:Node[]; jobs:Job[]; models:Model[]; overview:Overview} | null>(null);
   const [error,setError] = useState('');
   const [actionError,setActionError] = useState('');
@@ -116,7 +134,8 @@ function App() {
   const [busy,setBusy] = useState(false);
   const [modelTabByNode, setModelTabByNode] = useState<Record<string, 'lmstudio' | 'ollama' | 'comfyui' | 'vllm' | 'llamacpp'>>({});
   const [modelHostId, setModelHostId] = useState<string|null>(null);
-  const [jobsTab, setJobsTab] = useState<'queue' | 'scheduler'>('queue');
+  // The dispatch floor is the first tab; a #jobs/<id> link still opens the job list with its detail.
+  const [jobsTab, setJobsTab] = useState<'queue' | 'floor' | 'scheduler'>(location.hash.startsWith('#jobs/') ? 'queue' : 'floor');
   const [monitorTab, setMonitorTab] = useState<'history' | 'energy'>('history');
   const [hostOrder, setHostOrder] = useState(readHostOrder);
   const [hostOrderNotice, setHostOrderNotice] = useState('');
@@ -145,6 +164,11 @@ function App() {
   function updateHost(node: Node) {
     nodeRevision.current++;
     setData(prev => prev && {...prev, nodes: prev.nodes.map(host => host.id === node.id ? node : host)});
+  }
+
+  function removeHost(nodeId: string) {
+    nodeRevision.current++;
+    setData(prev => prev && {...prev, nodes: prev.nodes.filter(host => host.id !== nodeId)});
   }
 
   function unlockHardwareHost(node: Node) {
@@ -201,11 +225,11 @@ function App() {
   }, []);
 
   const pages = [
-    {id:'overview', title:t('運算總覽', 'Overview'), short:t('總覽', 'Overview'), icon:Gauge},
-    {id:'models', title:t('模型管理', 'Models'), short:t('模型', 'Models'), icon:Stack},
-    {id:'jobs', title:t('任務與排程', 'Jobs'), short:t('任務', 'Jobs'), icon:Queue},
-    {id:'monitor', title:t('監控與電費', 'Monitor'), short:t('監控', 'Monitor'), icon:Pulse},
-    {id:'connect', title:t('API 與 MCP', 'API & MCP'), short:t('接入', 'API'), icon:PlugsConnected},
+    {id:'overview', title:t('運算總覽', 'Overview'), icon:Gauge},
+    {id:'jobs', title:t('任務與排程', 'Jobs'), icon:Queue},
+    {id:'monitor', title:t('監控與電費', 'Monitor'), icon:Pulse},
+    {id:'connect', title:t('API 與 MCP', 'API & MCP'), icon:PlugsConnected},
+    {id:'models', title:t('模型管理', 'Models'), icon:Stack},
   ];
 
   const refresh = useCallback(async () => {
@@ -213,7 +237,7 @@ function App() {
     refreshing.current = true;
     const revision = nodeRevision.current;
     try {
-      const [nodes,jobs,models,overview] = await Promise.all([api<Node[]>('/nodes'),api<Job[]>('/jobs'),api<Model[]>('/models'),api<Overview>('/overview')]);
+      const [nodes,jobs,models,overview] = await Promise.all([api<Node[]>('/nodes'),api<Job[]>('/jobs?view=summary'),api<Model[]>('/models'),api<Overview>('/overview')]);
       syncModelObservations(nodes, jobs);
       const nodesChanged = revision !== nodeRevision.current;
       setData(prev => ({nodes: nodesChanged && prev ? prev.nodes : nodes, jobs, models, overview})); setError('');
@@ -282,14 +306,19 @@ function App() {
   const loadedModels = (data?.nodes || []).reduce((sum, n) => {
     if (n.status === 'offline' || n.mode === 'demo') return sum;
     return sum
-      + (n.metrics.lmstudio?.loaded_models?.length || 0)
+      + new Set((n.metrics.lmstudio?.loaded_models || []).map(m => m.name)).size
       + (n.metrics.ollama?.loaded_models?.length || 0)
       + (n.metrics.vllm?.loaded_models?.length || 0)
       + (n.metrics.llamacpp?.loaded_models?.length || 0)
       + (n.metrics.comfyui?.status === 'online' ? (n.metrics.comfyui.active_models?.length || 0) : 0);
   }, 0);
   const gpuCount=data?.nodes.reduce((sum,n) => sum+(n.metrics.gpus?.length || 0),0) || 0;
-  function navigate(id:string) {setPage(id);setSelected(null);setActionError('');}
+  function navigate(id:string) {
+    sidebarDialog.current?.close();
+    setPage(id);
+    setSelected(null);
+    setActionError('');
+  }
   function openJob(id:string) {setSelected(id);setActionError('');}
   const describeModelAction = (node:Node, model:string, operation:'load'|'unload', gpuIndices?:number[]|null, replace?:boolean, loadConfig?:LmStudioLoadConfig|null, comfyOpts?:ComfyLoadOptions|null) => {
     if (model === 'comfyui:*' && operation === 'unload') {
@@ -352,6 +381,33 @@ function App() {
       setBusy(true); setActionError('');
       try {
         await api<Node>(`/nodes/${node.id}/maintenance`, 'PATCH', {enabled});
+        await refresh();
+      } catch (e) {
+        if (e instanceof ApiError && e.webAuthRequired) return;
+        if (e instanceof ApiError && e.authRequired) {
+          setUnlockTarget({node, pendingAction: {label, run}});
+          return;
+        }
+        setActionError(apiErrorText(e, t('操作失敗', 'Action failed')));
+      } finally {
+        setBusy(false);
+      }
+    };
+    if (node.auth_required && !node.auth_unlocked) {
+      setUnlockTarget({node, pendingAction: {label, run}});
+      return;
+    }
+    void run();
+  };
+  const toggleGpuReserved = (node:Node, gpuIndex:number) => {
+    const current = node.reserved_gpus || [];
+    const reserving = !current.includes(gpuIndex);
+    const gpuIndices = reserving ? [...current, gpuIndex] : current.filter(i => i !== gpuIndex);
+    const label = reserving ? t(`保留 GPU ${gpuIndex} 自用`, `Reserve GPU ${gpuIndex}`) : t(`釋出 GPU ${gpuIndex}`, `Release GPU ${gpuIndex}`);
+    const run = async () => {
+      setBusy(true); setActionError('');
+      try {
+        await api<Node>(`/nodes/${node.id}/reserved-gpus`, 'PATCH', {gpu_indices: gpuIndices});
         await refresh();
       } catch (e) {
         if (e instanceof ApiError && e.webAuthRequired) return;
@@ -458,25 +514,23 @@ function App() {
     );
   }
 
-  return <MtpNoticeContext.Provider value={publishMtpNotice}><ModelDragProvider jobs={data?.jobs || []} busy={busy} onModelAction={triggerModelAction}><div className="gcc gcc-shell" data-locale={locale}>
-    <a className="gcc-skip" href="#main-content">{t('跳至主要內容', 'Skip to main content')}</a>
-    <aside className="gcc-sidebar">
+  const sidebar = <aside className="gcc-sidebar">
+    <div className="gcc-sidebar-heading">
       <a className="gcc-brand" href="#" onClick={e => {e.preventDefault();navigate('overview');}} aria-label={t('GPU Control Center 首頁', 'GPU Control Center Home')}><span className="gcc-brand-symbol"><Cpu size={22} weight="regular" /></span><span>GPU<span className="gcc-brand-name">Control Center</span></span></a>
+      {!desktopSidebar && <button type="button" className="gcc-icon-button gcc-sidebar-close"
+        aria-label={t('關閉導覽', 'Close navigation')} onClick={() => sidebarDialog.current?.close()}><X size={22} /></button>}
+    </div>
       <nav className="gcc-nav" aria-label={t('主導覽', 'Primary navigation')}>
         {pages.map(p => (
           <button key={p.id} aria-current={page===p.id ? 'page' : undefined} className={`gcc-nav-link${page===p.id ? ' is-active' : ''}`} onClick={() => navigate(p.id)}>
             <p.icon size={19} />
-            <span className="gcc-nav-full">{p.title}</span>
-            <span className="gcc-nav-short">{p.short}</span>
+            <span>{p.title}</span>
             {p.id==='jobs' && !!(counts.queued || runningCount) && <b className="gcc-nav-count">{(counts.queued || 0) + runningCount}</b>}
           </button>
         ))}
       </nav>
+      {/* Host and GPU counts live in the overview summary strip; this card keeps what no page header shows. */}
       <div className="gcc-sidebar-fleet">
-        <div className="gcc-sidebar-fleet-row">
-          <span>{t('連線裝置', 'Fleet')}</span>
-          <strong>{data ? `${gpuCount} GPU · ${data.nodes.length} ${t('主機', data.nodes.length === 1 ? 'host' : 'hosts')}` : '—'}</strong>
-        </div>
         <button
           type="button"
           className="gcc-sidebar-fleet-row gcc-sidebar-fleet-link"
@@ -512,10 +566,30 @@ function App() {
           </button>
         )}
       </div>
-    </aside>
+    </aside>;
+
+  return <MtpNoticeContext.Provider value={publishMtpNotice}><ModelDragProvider jobs={data?.jobs || []} busy={busy} onModelAction={triggerModelAction}><div className="gcc gcc-shell" data-locale={locale}>
+    <a className="gcc-skip" href="#main-content">{t('跳至主要內容', 'Skip to main content')}</a>
+    {desktopSidebar ? sidebar : (
+      <dialog id="gcc-sidebar-drawer" className="gcc-sidebar-drawer" ref={sidebarDialog}
+        aria-label={t('側邊導覽', 'Sidebar navigation')} onClose={() => setSidebarOpen(false)}
+        onClick={event => { if (event.target === event.currentTarget) event.currentTarget.close(); }}>
+        {sidebar}
+      </dialog>
+    )}
     <div className="gcc-work-area">
       <header className="gcc-topbar">
-        <div className="gcc-breadcrumb"><strong>{currentPage.title}</strong></div>
+        <div className="gcc-breadcrumb">
+          {!desktopSidebar && <button type="button" className="gcc-button gcc-sidebar-toggle"
+            aria-label={t('開啟導覽', 'Open navigation')} aria-haspopup="dialog"
+            aria-controls="gcc-sidebar-drawer" aria-expanded={sidebarOpen}
+            onClick={() => { sidebarDialog.current?.showModal(); setSidebarOpen(true); }}>
+            <List size={22} weight="bold" aria-hidden="true" /><span>{t('導覽', 'Menu')}</span>
+          </button>}
+          {/* On desktop the page heading below already names the page; the sticky bar keeps it
+              only on narrow screens, where the navigation is folded away. */}
+          {!desktopSidebar && <strong>{currentPage.title}</strong>}
+        </div>
         <div className="gcc-topbar-actions">
           <div className="gcc-lang-switch" role="group" aria-label={t('切換顯示語言', 'Switch display language')}>
             <button type="button" className={`gcc-lang-btn${locale === 'zh-TW' ? ' is-active' : ''}`} aria-pressed={locale === 'zh-TW'} onClick={() => setLocale('zh-TW')}>繁中</button>
@@ -621,7 +695,7 @@ function App() {
               </div>
               <button type="button" className="gcc-button gcc-btn-sm" onClick={() => openJob(activeJobs[0].id)}>{t('查看輸出', 'Inspect')}<ArrowRight size={13}/></button>
             </div>}
-            <HardwarePanel nodes={orderedHosts} onMoveHost={moveHost} orderNotice={hostOrderNotice} jobs={data.jobs} onModelAction={triggerModelAction} onRename={renameModel} onHiddenChange={updateHiddenModels} onManageModels={(tab, node) => { if (node) setModelHostId(node.id); if (tab && node) setModelTabByNode(prev => ({ ...prev, [node.id]: tab === 'comfyui' ? 'comfyui' : (node.default_runtime || 'lmstudio') })); navigate('models'); }} onUnlockHost={unlockHardwareHost} onNodeChange={updateHost} onLockHost={lockHost} onManageHostPassword={node => setPasswordTarget(node)} busy={busy} onMaintenance={toggleMaintenance} />
+            <HardwarePanel nodes={orderedHosts} onMoveHost={moveHost} orderNotice={hostOrderNotice} jobs={data.jobs} onModelAction={triggerModelAction} onRename={renameModel} onHiddenChange={updateHiddenModels} onManageModels={(tab, node) => { if (node) setModelHostId(node.id); if (tab && node) setModelTabByNode(prev => ({ ...prev, [node.id]: tab === 'comfyui' ? 'comfyui' : (node.default_runtime || 'lmstudio') })); navigate('models'); }} onUnlockHost={unlockHardwareHost} onNodeChange={updateHost} onNodeRemoved={removeHost} onLockHost={lockHost} onManageHostPassword={node => setPasswordTarget(node)} busy={busy} onMaintenance={toggleMaintenance} onToggleGpuReserved={toggleGpuReserved} />
             <JobsPanel {...jobProps} compact />
           </>}
           {page==='models' && <section className="gcc-model-workspace gcc-model-library" aria-label={t('模型庫', 'Model library')}>
@@ -663,7 +737,8 @@ function App() {
                       id: 'lmstudio',
                       label: 'LM Studio',
                       icon: <Stack size={15} />,
-                      badge: lmsModels.length > 0 ? lmsModels.length : null,
+                      // Replicas of one model on several GPUs count once.
+                      badge: lmsModels.length > 0 ? new Set(lmsModels.map(m => m.name)).size : null,
                       badgeTone: 'accent',
                     },
                     {
@@ -719,12 +794,13 @@ function App() {
                 active={jobsTab}
                 onChange={setJobsTab}
                 items={[
+                  { id: 'floor', label: t('派工現場', 'Dispatch Floor'), icon: <Factory size={15} /> },
                   { id: 'queue', label: t('任務紀錄', 'Job Queue'), icon: <Queue size={15} />, badge: (counts.queued || 0) + runningCount || null, badgeTone: 'warning' },
                   { id: 'scheduler', label: t('排程策略', 'Scheduler Policy'), icon: <SlidersHorizontal size={15} /> },
                 ]}
               />
             </div>
-            {jobsTab === 'queue' ? <JobsPanel {...jobProps} /> : <SchedulerPanel models={data.models} onOpenJob={openJob} />}
+            {jobsTab === 'queue' ? <JobsPanel {...jobProps} /> : jobsTab === 'floor' ? <FactoryFloor jobs={data.jobs} hosts={data.nodes} onOpenJob={openJob} /> : <SchedulerPanel models={data.models} onOpenJob={openJob} />}
           </>}
           {page==='monitor' && <>
             <div className="gcc-section-tabs">

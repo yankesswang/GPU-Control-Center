@@ -23,6 +23,7 @@ export function EnergyPanel({ nodes }: { nodes: Node[] }) {
   const [analytics, setAnalytics] = useState<EnergyAnalytics | null>(null);
   const [error, setError] = useState('');
   const [editingTariff, setEditingTariff] = useState(false);
+  const [focusCloudRates, setFocusCloudRates] = useState(false);
   const loadingRef = useRef(false);
 
   const hasDemoNodes = nodes.some(n => n.mode === 'demo' || n.metrics?.simulated);
@@ -35,7 +36,8 @@ export function EnergyPanel({ nodes }: { nodes: Node[] }) {
       const qs = new URLSearchParams({ range });
       if (nodeFilter) qs.set('node_id', nodeFilter);
       if (includeSimulated) qs.set('include_simulated', 'true');
-      const res = await api<EnergyAnalytics>(`/energy/analytics?${qs.toString()}`);
+      // Uncached long ranges scan every completed job; the API caches answers, so only the first load is slow.
+      const res = await api<EnergyAnalytics>(`/energy/analytics?${qs.toString()}`, 'GET', undefined, 90000);
       setAnalytics(res);
       setError('');
     } catch (e) {
@@ -286,7 +288,13 @@ export function EnergyPanel({ nodes }: { nodes: Node[] }) {
                     <span>{t('等效雲端 API 費用（估）', 'Est. Cloud API Equivalent')}</span>
                     <strong>{formatMoney(savings.cloud_equivalent_cost, cur, 2)}</strong>
                     <small>
-                      Ref: ${savings.reference_rates_usd.llm_input_per_1m.toFixed(2)}/${savings.reference_rates_usd.llm_output_per_1m.toFixed(0)} per 1M tok · ${savings.reference_rates_usd.image_each.toFixed(2)}/img
+                      {t('對照', 'vs')} {isZh ? savings.reference_name_zh : savings.reference_name_en}
+                      {' · '}${savings.reference_rates_usd.llm_input_per_1m}/${savings.reference_rates_usd.llm_output_per_1m} {t('每百萬 tokens', 'per 1M tok')}
+                      {' · '}${savings.reference_rates_usd.image_each}/{t('張', 'img')}
+                      {' '}
+                      <button type="button" className="gcc-kpi-mini-link" onClick={() => { setFocusCloudRates(true); setEditingTariff(true); }}>
+                        {t('調整', 'Adjust')}
+                      </button>
                     </small>
                   </div>
                   <div className="gcc-roi-metric">
@@ -639,9 +647,11 @@ export function EnergyPanel({ nodes }: { nodes: Node[] }) {
       {editingTariff && tariff && (
         <TariffSettingsDialog
           initial={tariff}
-          onClose={() => setEditingTariff(false)}
+          focusCloudRates={focusCloudRates}
+          onClose={() => { setEditingTariff(false); setFocusCloudRates(false); }}
           onSaved={async () => {
             setEditingTariff(false);
+            setFocusCloudRates(false);
             await loadAnalytics();
           }}
         />
