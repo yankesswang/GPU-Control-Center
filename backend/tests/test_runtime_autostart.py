@@ -115,24 +115,19 @@ def test_local_autostart_only_when_enabled_and_down(monkeypatch):
     assert len(calls) == 1
 
 
-# ------------------------------------------------- llama.cpp router fallback
+# ------------------------------------------------- GCC's own llama-server instances
 
 ROUTER_URL = 'http://10.8.22.92:8080'
+DIRECT = {'lmstudio': {'status': 'online', 'backend': 'direct_llama', 'cuda_replicas': True}}
 
 
-def test_plan_skips_lmstudio_while_fallback_router_serves_its_models():
-    router_up = {'lmstudio': {'status': 'offline'}, 'llamacpp': {'status': 'online', 'router': True}}
+def test_plan_skips_lmstudio_while_gcc_instances_serve_its_models():
+    assert ra.plan_remote_starts([_remote(metrics=DIRECT)], FRESH) == []
+    assert ra.plan_remote_starts([_remote(default_runtime='llamacpp', metrics=DIRECT)], FRESH) == []
+    # A user's own llama-server does not stand in for LM Studio.
+    own_server = {'lmstudio': {'status': 'offline'}, 'llamacpp': {'status': 'online', 'router': True}}
     services = {'lmstudio': 'http://10.8.22.92:1234', 'llamacpp': ROUTER_URL}
-    assert ra.plan_remote_starts([_remote(connection_services=services, metrics=router_up)], FRESH) == []
-    # A user's own single-model llama-server does not stand in for LM Studio.
-    own_server = {'lmstudio': {'status': 'offline'}, 'llamacpp': {'status': 'online'}}
     assert len(ra.plan_remote_starts([_remote(connection_services=services, metrics=own_server)], FRESH)) == 1
-
-
-def test_plan_starts_llamacpp_default_runtime():
-    [plan] = ra.plan_remote_starts([_remote(default_runtime='llamacpp', connection_services={})], FRESH)
-    assert plan['runtime'] == 'llamacpp' and plan['port'] == 8080
-    assert plan['register_url'] == ROUTER_URL
 
 
 def test_router_key_is_derived_per_host(monkeypatch):
@@ -146,9 +141,10 @@ def test_router_key_is_derived_per_host(monkeypatch):
     assert ra.llamacpp_router_key('emily-pc') is None
 
 
-def test_router_command_ships_the_standalone_script():
+def test_instance_command_ships_the_standalone_script():
     command = ra.remote_router_command('linux')
     assert command.startswith('python3 -c ') and 'def scan_models' in command
+    assert 'models-preset' not in command  # No router server any more.
     assert ra.remote_router_command('windows') == 'echo UNSUPPORTED'
 
 
@@ -169,6 +165,7 @@ def fake_ssh(monkeypatch):
     monkeypatch.setenv('AGENT_TOKEN', 'agent-secret')
     registered = []
     monkeypatch.setattr(ra, '_register_service', lambda node_id, rt, url: registered.append((node_id, rt, url)))
+    monkeypatch.setattr(ra, '_unregister_service', lambda node_id, rt, url: registered.append(('-', node_id, rt, url)))
 
     def install(outputs):
         fake = FakeSSH(outputs)
@@ -182,21 +179,24 @@ def _plan(runtime='lmstudio'):
     return ra.plan_remote_starts([_remote(default_runtime=runtime)], FRESH)[0]
 
 
-def test_lmstudio_failure_falls_back_to_router(fake_ssh):
+LISTING = '{"ok": true, "binary": true, "models": [{"key": "qwen3.5-4b"}], "instances": []}'
+
+
+def test_lmstudio_failure_falls_back_to_gcc_instances_without_a_server(fake_ssh):
     import json
-    fake, registered = fake_ssh(['FAILED\n', 'OK\n'])
+    fake, registered = fake_ssh(['FAILED\n', LISTING])
     ra.execute_remote_start(_plan())
-    lms_call, router_call = fake.calls
+    lms_call, listing_call = fake.calls
     assert 'server start' in lms_call[1] and lms_call[2] is None
     key = ra.llamacpp_router_key('emily-pc')
-    assert key not in router_call[1]  # The key travels on stdin, never on the command line.
-    assert json.loads(router_call[2]) == {'bind': '10.8.22.92', 'port': 8080, 'api_key': key}
-    assert registered == [('emily-pc', 'llamacpp', ROUTER_URL)]
+    assert key not in listing_call[1]  # The key travels on stdin, never on the command line.
+    assert json.loads(listing_call[2])['action'] == 'instances'
+    assert registered == []  # Nothing is started or registered: the scheduler starts instances per request.
     state = ra.remote_status('emily-pc')
-    assert (state['runtime'], state['result'], state['detail']) == ('lmstudio', 'started', 'llamacpp_router')
+    assert (state['runtime'], state['result'], state['detail']) == ('lmstudio', 'started', 'direct_instances')
 
 
-def test_lmstudio_success_does_not_start_router(fake_ssh):
+def test_lmstudio_success_does_not_touch_instances(fake_ssh):
     fake, registered = fake_ssh(['OK\n'])
     ra.execute_remote_start(_plan())
     assert len(fake.calls) == 1 and registered == []
@@ -204,12 +204,11 @@ def test_lmstudio_success_does_not_start_router(fake_ssh):
 
 
 @pytest.mark.parametrize('output,result,detail', [
-    ('NOT_INSTALLED', 'not_installed', 'not_installed'),
-    ('NO_MODELS', 'failed', 'no GGUF models found'),
-    ('FAILED timeout', 'failed', 'timeout'),
-    ('FAILED /home/user/secret path', 'failed', None),  # Unknown remote text is never relayed.
+    ('{"ok": true, "binary": false, "models": []}', 'not_installed', 'llama-server not found'),
+    ('{"ok": true, "binary": true, "models": []}', 'failed', 'no GGUF models found'),
+    ('/home/user/secret path', 'not_installed', 'llama-server not found'),  # Unknown remote text is never relayed.
 ])
-def test_router_outcomes(fake_ssh, output, result, detail):
+def test_direct_instance_outcomes(fake_ssh, output, result, detail):
     _, registered = fake_ssh([output])
     ra.execute_remote_start(_plan('llamacpp'))
     state = ra.remote_status('emily-pc')
@@ -217,27 +216,34 @@ def test_router_outcomes(fake_ssh, output, result, detail):
     assert registered == []
 
 
-def test_worker_gets_router_key_only_with_llamacpp_service(monkeypatch):
+def test_worker_always_gets_the_instance_key(monkeypatch):
     from types import SimpleNamespace
     from app.remote_connections import worker_environment
     monkeypatch.setenv('AGENT_TOKEN', 'agent-secret')
     monkeypatch.setenv('LLAMACPP_API_KEY', 'central-key-must-not-leak')
-    with_router = SimpleNamespace(id='emily-pc', name='emily-pc', connection_services={'llamacpp': ROUTER_URL})
-    env = worker_environment(with_router)
+    monkeypatch.setenv('GCC_INSTANCE_API_KEY', 'central-key-must-not-leak')
+    key = ra.llamacpp_router_key('emily-pc')
+    with_server = SimpleNamespace(id='emily-pc', name='emily-pc', connection_services={'llamacpp': ROUTER_URL})
+    env = worker_environment(with_server)
     assert env['LLAMACPP_URL'] == ROUTER_URL
-    assert env['LLAMACPP_API_KEY'] == ra.llamacpp_router_key('emily-pc')
+    assert env['LLAMACPP_API_KEY'] == key == env['GCC_INSTANCE_API_KEY']
     without = SimpleNamespace(id='emily-pc', name='emily-pc', connection_services={'lmstudio': 'http://10.8.22.92:1234'})
-    assert 'LLAMACPP_API_KEY' not in worker_environment(without)
+    env = worker_environment(without)
+    assert 'LLAMACPP_API_KEY' not in env and env['GCC_INSTANCE_API_KEY'] == key
 
 
-def test_running_router_is_resynced_once_per_api_process():
+def test_legacy_router_is_retired_once_per_api_process(fake_ssh):
     router_up = {'llamacpp': {'status': 'online', 'router': True}}
     node = _remote(id='z890', metrics=router_up)
-    # A router that stayed up across a deploy still gets the new preset (e.g. a raised resident-model cap).
-    assert ra.plan_router_syncs([node], FRESH, set()) == [
-        {'node_id': 'z890', 'host': '10.8.22.92', 'runtime': 'llamacpp'}]
-    assert ra.plan_router_syncs([node], FRESH, {'z890'}) == []
-    # Not a router (a user's own llama-server), down, or unreachable: nothing to sync.
-    assert ra.plan_router_syncs([_remote(metrics={'llamacpp': {'status': 'online'}})], FRESH, set()) == []
-    assert ra.plan_router_syncs([_remote(metrics={'llamacpp': {'status': 'offline', 'router': True}})], FRESH, set()) == []
-    assert ra.plan_router_syncs([_remote(metrics=router_up, ssh_connected=False)], FRESH, set()) == []
+    assert ra.plan_router_retirements([node], FRESH, set()) == [{'node_id': 'z890', 'host': '10.8.22.92'}]
+    assert ra.plan_router_retirements([node], FRESH, {'z890'}) == []
+    # Not a router, down, or unreachable: nothing to stop.
+    assert ra.plan_router_retirements([_remote(metrics={'llamacpp': {'status': 'online'}})], FRESH, set()) == []
+    assert ra.plan_router_retirements([_remote(metrics={'llamacpp': {'status': 'offline', 'router': True}})], FRESH, set()) == []
+    assert ra.plan_router_retirements([_remote(metrics=router_up, ssh_connected=False)], FRESH, set()) == []
+
+    fake, registered = fake_ssh(['{"ok": true, "stopped": true}', '{"ok": true, "stopped": false}'])
+    ra.retire_router({'node_id': 'emily-pc', 'host': '10.8.22.92'})
+    # A router GCC did not start keeps its registered URL.
+    ra.retire_router({'node_id': 'emily-pc', 'host': '10.8.22.92'})
+    assert registered == [('-', 'emily-pc', 'llamacpp', ROUTER_URL)]

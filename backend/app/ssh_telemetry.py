@@ -33,6 +33,7 @@ from .placement import (
     attach_gpu_other_processes,
     attach_lmstudio_observations,
     attach_ollama_observations,
+    comfyui_gpu_indices,
     merge_comfyui_active_models,
     parse_nvidia_compute_apps,
 )
@@ -624,9 +625,13 @@ class SSHTelemetry:
             session = self.sessions.get(node_id)
             if session and time.monotonic() < session.expires and time.monotonic() - session.sampled < SAMPLE_MAX_AGE:
                 clean.update({key: value for key, value in session.metrics.items() if key in HARDWARE_KEYS})
-                processes = session.metrics.get('_compute_processes') if include_placement else None
+                sampled_processes = session.metrics.get('_compute_processes')
+                processes = sampled_processes if include_placement else None
             else:
-                processes = None
+                sampled_processes = processes = None
+        # The scheduler reads stored metrics, which carry no per-process detail: keep just the cards ComfyUI runs on.
+        if isinstance(clean.get('comfyui'), dict) and isinstance(sampled_processes, dict):
+            clean['comfyui'] = {**clean['comfyui'], 'gpu_indices': comfyui_gpu_indices(sampled_processes)}
         if processes is not None:
             matched: set[int] = set()
             for provider in ('lmstudio', 'ollama', 'llamacpp'):
@@ -766,6 +771,9 @@ class SSHTelemetry:
 
     def _connect_target(self, target: tuple[str, str, str, int]) -> str | None:
         node_id, host, username, port = target
+        with self.lock:
+            if self._replacement_hosts.get(node_id, host) != host:
+                return None
         try:
             self.connect_with_key(node_id, host, username, port, trusted_keys=True)
             return node_id

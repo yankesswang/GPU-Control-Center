@@ -25,6 +25,20 @@ def submit(client, **params):
         'name': 'Digital KOL 生圖 #1', 'source': 'digital_KOL'})
 
 
+def test_dkol_image_priority_defaults_to_zero_and_is_accepted(client):
+    register(client, 'matching-host', ['dkol:minimax'])
+    default = submit(client)
+    assert default.status_code == 202, default.text
+    assert default.json()['job']['priority'] == 0
+    high = client.post('/api/v1/dkol/images/generate', headers={'Idempotency-Key': 'dkol-test-high'}, json={
+        'model': 'dkol:minimax', 'params': {'prompt': 'portrait', 'image_model': 'minimax'},
+        'name': 'Digital KOL 生圖 #2', 'source': 'digital_KOL', 'priority': 8})
+    assert high.status_code == 202, high.text
+    assert high.json()['job']['priority'] == 8
+    job = client.post('/api/agent/nodes/matching-host/claim', headers=AUTH).json()['job']
+    assert job['id'] == high.json()['job_id']
+
+
 def test_real_queue_respects_lora_capabilities_idempotency_and_one_host_slot(client):
     register(client, 'wrong-host', ['dkol:minimax'])
     register(client, 'matching-host', ['dkol:minimax', 'dkol.lora:character'])

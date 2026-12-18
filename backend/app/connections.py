@@ -53,7 +53,7 @@ class AddConnectionInput(ConnectionInput):
 
 class RemoteAddressUpdate(BaseModel):
     address: str = Field(min_length=1, max_length=255)
-    operation_password: SecretStr | None = Field(default=None, min_length=1, max_length=128)
+    operation_password: SecretStr | None = None
 
     @field_validator('address')
     @classmethod

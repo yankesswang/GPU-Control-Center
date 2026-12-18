@@ -1,4 +1,4 @@
-"""The standalone script GCC runs over SSH to serve LM Studio's GGUF models with llama.cpp."""
+"""The standalone script GCC runs over SSH to serve LM Studio's GGUF models with llama-server instances."""
 from pathlib import Path
 
 from app import local_runtime
@@ -39,41 +39,11 @@ def test_scan_matches_native_disk_names_and_pairs_mmproj(tmp_path, monkeypatch):
     assert set(scanned) <= native_llm  # Same names as a native agent would list for these files.
 
 
-def test_preset_lists_each_model(tmp_path):
-    preset = router.render_preset([
-        ('qwen3.8-27b', tmp_path / 'q.gguf', tmp_path / 'mmproj-F16.gguf'),
-        ('text-embedding-nomic', tmp_path / 'n.gguf', None),
-    ])
-    assert f'[qwen3.8-27b]\nmodel = {tmp_path / "q.gguf"}\nmmproj = {tmp_path / "mmproj-F16.gguf"}\n' in preset
-    assert f'[text-embedding-nomic]\nmodel = {tmp_path / "n.gguf"}\nembeddings = true\n' in preset
-
-
 def test_backend_rank_prefers_newest_cuda12(tmp_path):
     names = ['llama.cpp-linux-x86_64-avx2-2.28.2', 'llama.cpp-linux-x86_64-nvidia-cuda-avx2-2.28.2',
              'llama.cpp-linux-x86_64-nvidia-cuda12-avx2-2.27.1', 'llama.cpp-linux-x86_64-nvidia-cuda12-avx2-2.86.1']
     paths = [tmp_path / n / 'llama-server' for n in names]
     assert max(paths, key=router.backend_rank).parent.name == 'llama.cpp-linux-x86_64-nvidia-cuda12-avx2-2.86.1'
-
-
-def test_broken_gpu_is_excluded(monkeypatch):
-    import subprocess
-    from types import SimpleNamespace
-
-    def fake_run(stdout_text, stderr_text, code):
-        return lambda *a, **k: SimpleNamespace(stdout=stdout_text.encode(), stderr=stderr_text.encode(), returncode=code)
-
-    healthy = 'GPU-aaa\nGPU-bbb\n'
-    monkeypatch.setattr(subprocess, 'run', fake_run(healthy, '', 0))
-    assert router.healthy_gpu_uuids() is None  # All healthy: leave CUDA's default device list alone.
-    monkeypatch.setattr(subprocess, 'run', fake_run(
-        healthy, 'Unable to determine the device handle for GPU2: 0000:81:00.0: Unknown Error\n', 15))
-    assert router.healthy_gpu_uuids() == ['GPU-aaa', 'GPU-bbb']
-    assert '; GPUs: GPU-aaa,GPU-bbb' in router.render_preset([], ['GPU-aaa', 'GPU-bbb'])
-
-    def missing(*a, **k):
-        raise FileNotFoundError('nvidia-smi')
-    monkeypatch.setattr(subprocess, 'run', missing)
-    assert router.healthy_gpu_uuids() is None
 
 
 # ------------------------------------------- deleting LM Studio files it serves
@@ -201,7 +171,55 @@ def test_replicas_hold_one_copy_per_card_and_unload_one_card_at_a_time(tmp_path,
                                         'gpu_indices': [0], 'replica': True})
     assert unloaded == {'ok': True, 'unloaded': True}
     assert [i['replica_gpu_uuid'] for i in router.read_instances()] == ['GPU-bbb']
-    # A replica must name exactly one card.
+    # A shared load on card 1 replaces the replica holding that card only; a later shared load moves the shared copy.
+    shared = router.instances_action({'action': 'instance_load', 'model': 'qwen3.5-4b', 'bind': '127.0.0.1',
+                                      'api_key': 'k', 'gpu_indices': [1], 'parallel_slots': 4})
+    assert shared['ok']
+    load(0)
+    assert sorted((i['gpu_indices'], bool(i['replica_gpu_uuid'])) for i in router.read_instances()) == [
+        ([0], True), ([1], False)]
+    monkeypatch.setattr(router, 'gpu_table', lambda: {0: ('GPU-aaa', 1000.0), 1: ('GPU-bbb', 20000.0),
+                                                      2: ('GPU-ccc', 20000.0)})
     assert router.instances_action({'action': 'instance_load', 'model': 'qwen3.5-4b', 'bind': '127.0.0.1',
-                                    'api_key': 'k', 'gpu_indices': [0, 1], 'replica': True}) == {
-        'ok': False, 'error': 'bad_input'}
+                                    'api_key': 'k', 'gpu_indices': [2], 'parallel_slots': 4})['ok']
+    assert sorted((i['gpu_indices'], bool(i['replica_gpu_uuid'])) for i in router.read_instances()) == [
+        ([0], True), ([2], False)]
+    # Stopping a failed shared start names its cards and leaves the replica serving.
+    assert router.instances_action({'action': 'instance_unload', 'model': 'qwen3.5-4b', 'gpu_indices': [2]}) == {
+        'ok': True, 'unloaded': True}
+    assert [i['replica_gpu_uuid'] for i in router.read_instances()] == ['GPU-aaa']
+    # A model-level unload without cards still stops every copy.
+    assert router.instances_action({'action': 'instance_unload', 'model': 'qwen3.5-4b'})['unloaded']
+    assert router.read_instances() == []
+    # A scheduler-placed instance must name its card(s).
+    assert router.instances_action({'action': 'instance_load', 'model': 'qwen3.5-4b', 'bind': '127.0.0.1',
+                                    'api_key': 'k', 'replica': True}) == {'ok': False, 'error': 'bad_input'}
+
+
+def test_instance_spanning_cards_is_named_by_its_first_card_and_unloaded_by_it(tmp_path, monkeypatch):
+    import subprocess
+    from types import SimpleNamespace
+
+    _fake_instances_env(tmp_path, monkeypatch)
+    launched = []
+    monkeypatch.setattr(subprocess, 'Popen',
+                        lambda command, env=None, **kw: launched.append(env['CUDA_VISIBLE_DEVICES']) or SimpleNamespace(pid=20_000))
+    monkeypatch.setattr(router, 'free_port', lambda bind, taken: 18150)
+    stopped = []
+    monkeypatch.setattr(router, 'instance_alive', lambda state: state['pid'] not in stopped)
+    monkeypatch.setattr(router, 'stop_instance', lambda state: (stopped.append(state['pid']), router.state_file(state).unlink()))
+    loaded = router.instances_action({'action': 'instance_load', 'model': 'qwen3.5-4b', 'bind': '127.0.0.1',
+                                      'api_key': 'k', 'gpu_indices': [1, 0], 'context_length': 8192, 'replica': True})
+    assert loaded['ok'], loaded
+    # Order kept: the scheduler assigned the request to GPU 1, so the instance is named by it.
+    assert loaded['instance']['gpu_indices'] == [1, 0] and loaded['instance']['replica_gpu_uuid'] == 'GPU-bbb'
+    assert launched == ['GPU-bbb,GPU-aaa']
+    assert router.instances_action({'action': 'instance_unload', 'model': 'qwen3.5-4b', 'gpu_indices': [1],
+                                    'replica': True}) == {'ok': True, 'unloaded': True}
+
+
+def test_router_stop_leaves_a_router_gcc_did_not_start(tmp_path, monkeypatch):
+    monkeypatch.setattr(router, 'PID_FILE', tmp_path / 'llama-router.pid')
+    assert router.instances_action({'action': 'router_stop'}) == {'ok': True, 'stopped': False}
+    (tmp_path / 'llama-router.pid').write_text('1')  # PID 1 is not our router.
+    assert router.instances_action({'action': 'router_stop'}) == {'ok': True, 'stopped': False}

@@ -24,6 +24,7 @@ from .local_runtime import (
     control_direct_llama,
     discover_disk_comfyui_snapshot,
     discover_disk_lmstudio_models,
+    embed_direct_llama,
     generate_direct_llama,
     generate_direct_llama_replica,
 )
@@ -35,7 +36,7 @@ from .openai_runtimes import (
 )
 from .placement import attach_gpu_other_processes, collect_gpu_processes, merge_comfyui_active_models
 from .platform_telemetry import collect_host_metrics
-from .runtimes import discover_ollama, resident_ollama, control_ollama, generate_ollama, embed_ollama, ExecutionUncertain, MtpPrerequisiteError
+from .runtimes import discover_ollama, resident_ollama, control_ollama, generate_ollama, embed_ollama, EndpointUnreachable, ExecutionUncertain, MtpPrerequisiteError
 from .services import (
     lmstudio_inventory,
     control_lmstudio,
@@ -73,6 +74,61 @@ def _is_context_overflow_exception(exc: Exception) -> bool:
         if is_context_overflow_error(body_text):
             return True
     return is_context_overflow_error(str(exc))
+
+
+def remote_manual_load_fields(load_config: dict | None) -> dict:
+    """Map an operator's load_config to fields for a remote 'instance_load'.
+
+    A manual load used to forward only context_length, so parallel_slots and
+    kv_cache_quantization were silently dropped on SSH-connected hosts (an
+    8-slot request came up with one slot). context_length is per slot here, as
+    it is for a local load: the remote llama-server shares one unified KV cache
+    across its slots, so its --ctx-size is the total, context_length × slots.
+    """
+    cfg = load_config if isinstance(load_config, dict) else {}
+    ctx = cfg.get('context_length')
+    ctx = ctx if isinstance(ctx, int) and not isinstance(ctx, bool) and ctx > 0 else None
+    raw_slots = cfg.get('parallel_slots')
+    slots = max(1, min(16, raw_slots)) if isinstance(raw_slots, int) and not isinstance(raw_slots, bool) else None
+    kv = cfg.get('kv_cache_quantization')
+    kv = kv if kv in ('f16', 'q8_0', 'q4_0') else None
+    fields: dict = {}
+    if ctx is not None:
+        fields['context_length'] = min(1_048_576, ctx * (slots or 1))
+    if slots is not None:
+        fields['parallel_slots'] = slots
+    if kv is not None:
+        fields['kv_cache_quantization'] = kv
+    if isinstance(cfg.get('flash_attention'), bool):
+        fields['flash_attention'] = cfg['flash_attention']
+    return fields
+
+
+def replica_total_ctx(ctx_per_slot: int, slots: int) -> int:
+    """llama-server --ctx-size for a replica: its slots share one unified KV pool, so the total is per-slot × slots.
+
+    The scheduler sizes a replica's VRAM per slot × slots and reuses it only for requests that fit one slot; a remote
+    replica started with the per-slot value as its total gave each of 4 slots a quarter and overflowed long prompts.
+    """
+    return min(1_048_576, int(ctx_per_slot) * max(1, int(slots)))
+
+
+def instance_ctx_per_slot(inst: dict) -> int | None:
+    """Context one request can use on a running remote llama-server instance."""
+    ctx = inst.get('context_length')
+    if not isinstance(ctx, int) or isinstance(ctx, bool):
+        return None
+    slots = inst.get('parallel_slots') if isinstance(inst.get('parallel_slots'), int) else 1
+    return ctx // max(1, slots)
+
+
+def port_reachable(host: str, port: int, timeout: float = 1.5) -> bool:
+    """Whether a TCP connection to host:port can be opened from this process."""
+    try:
+        with socket.create_connection((host.strip('[]'), port), timeout=timeout):
+            return True
+    except OSError:
+        return False
 
 
 def _format_agent_error(exc: Exception) -> str:
@@ -149,6 +205,8 @@ def main():
     lm_headers = {'Authorization': 'Bearer ' + os.environ['LMSTUDIO_API_TOKEN']} if os.getenv('LMSTUDIO_API_TOKEN') else {}
     vllm_headers = {'Authorization': 'Bearer ' + os.environ['VLLM_API_KEY']} if os.getenv('VLLM_API_KEY') else {}
     llamacpp_headers = {'Authorization': 'Bearer ' + os.environ['LLAMACPP_API_KEY']} if os.getenv('LLAMACPP_API_KEY') else {}
+    instance_key = os.getenv('GCC_INSTANCE_API_KEY') or os.getenv('LLAMACPP_API_KEY')
+    instance_headers = {'Authorization': 'Bearer ' + instance_key} if instance_key else {}
     llama_manager = LocalLlamaManager()
     atexit.register(llama_manager.shutdown_all)
     # Remote workers never start runtimes; the central API does that over SSH.
@@ -171,6 +229,8 @@ def main():
     remote_host = (remote_config or {}).get('host') or urlsplit(lmstudio_url).hostname or ''
     remote_direct = {'state': None, 'sampled': 0.0}
     remote_direct_lock = threading.Lock()
+    # One load per (model, cards): requests the scheduler assigns to an instance still loading wait here for it.
+    instance_load_locks: dict[tuple[str, tuple[int, ...]], threading.Lock] = {}
 
     def remote_instances(action: str, **fields) -> dict:
         payload = {'action': action, **{k: v for k, v in fields.items() if v is not None}}
@@ -192,9 +252,27 @@ def main():
             state = data if data.get('ok') and data.get('binary') and isinstance(data.get('models'), list) else None
         except (httpx.HTTPError, ValueError):
             state = None
+        if state is not None:
+            mark_replica_reachability(state)
         with remote_direct_lock:
             remote_direct.update(state=state, sampled=time.monotonic())
         return state
+
+    def mark_replica_reachability(state: dict) -> None:
+        """Probe each live replica's port from this side, where requests come from.
+
+        The host's own readiness check runs locally over SSH and cannot see a firewall in between;
+        the scheduler skips replicas marked unreachable instead of sending work that cannot connect.
+        """
+        targets = [i for i in state.get('instances') or []
+                   if isinstance(i, dict) and i.get('alive') and i.get('replica_gpu_uuid')
+                   and isinstance(i.get('port'), int)]
+        if not targets or not remote_host:
+            return
+        with ThreadPoolExecutor(max_workers=min(8, len(targets))) as pool:
+            results = list(pool.map(lambda i: port_reachable(remote_host, i['port']), targets))
+        for inst, ok in zip(targets, results):
+            inst['reachable'] = ok
 
     def remote_direct_inventory(state: dict) -> tuple[list[dict], dict]:
         catalog = []
@@ -213,7 +291,7 @@ def main():
             if not isinstance(inst, dict) or not inst.get('alive'):
                 continue
             gpus = [i for i in inst.get('gpu_indices') or [] if isinstance(i, int)]
-            ctx = inst.get('context_length')
+            ctx = instance_ctx_per_slot(inst)
             slots = inst.get('parallel_slots') if isinstance(inst.get('parallel_slots'), int) else 1
             load_config = {'context_length': ctx} if isinstance(ctx, int) else {}
             entry = {
@@ -229,12 +307,14 @@ def main():
             if inst.get('replica_gpu_uuid'):
                 entry['instance_id'] += ':' + inst['replica_gpu_uuid']
                 entry['replica_gpu_uuid'] = inst['replica_gpu_uuid']
+                if inst.get('reachable') is False:
+                    entry['reachable'] = False
                 load_config.update(parallel_slots=slots, kv_cache_quantization=inst.get('kv_cache_quantization') or 'f16')
             loaded.append(entry)
         return catalog, {
             'status': 'online', 'backend': 'direct_llama', 'catalog_source': 'disk', 'models': len(catalog),
             'gpu_placement_supported': True, 'loaded_models_status': 'online', 'loaded_models': loaded,
-            # Each card can hold its own copy of a model that fits on one GPU (see generate_remote_replica).
+            # The scheduler places every request in an instance (see scheduler/instances.py).
             'cuda_replicas': True,
         }
 
@@ -247,19 +327,8 @@ def main():
 
     def remote_instance_client(inst: dict, timeout) -> httpx.Client:
         shown = f'[{remote_host}]' if ':' in remote_host else remote_host
-        return httpx.Client(base_url=f"http://{shown}:{int(inst['port'])}", headers=llamacpp_headers,
+        return httpx.Client(base_url=f"http://{shown}:{int(inst['port'])}", headers=instance_headers,
                             timeout=timeout, trust_env=False)
-
-    def unload_router_models() -> None:
-        """Free the on-demand router's VRAM before pinning a model, so the two never fight over a card."""
-        try:
-            with httpx.Client(base_url=llamacpp_url, headers=llamacpp_headers, timeout=30, trust_env=False) as client:
-                _, router = llamacpp_inventory(client)
-                if router.get('router'):
-                    for model in router.get('loaded_models') or []:
-                        client.post('/models/unload', json={'model': model['name']})
-        except (httpx.HTTPError, ValueError, KeyError, TypeError):
-            pass
 
     def control_remote_direct(job: dict, report) -> None:
         model = job['model'].split(':', 1)[1]
@@ -279,10 +348,8 @@ def main():
                    message='已卸載遠端 llama-server 模型並釋放顯存。',
                    result={'runtime': 'lmstudio', 'backend': 'direct_llama', 'model': model, 'model_action': 'unload', 'loaded': False})
             return
-        load_config = params.get('load_config') if isinstance(params.get('load_config'), dict) else {}
-        ctx = load_config.get('context_length') if isinstance(load_config.get('context_length'), int) else None
-        unload_router_models()
-        result = remote_instances('instance_load', **bound, gpu_indices=params.get('gpu_indices') or None, context_length=ctx)
+        load_fields = remote_manual_load_fields(params.get('load_config'))
+        result = remote_instances('instance_load', **bound, gpu_indices=params.get('gpu_indices') or None, **load_fields)
         if not result.get('ok') or not isinstance(result.get('instance'), dict):
             reasons = {'model_not_found': 'SSD 上找不到這個模型檔', 'gpu_not_found': '找不到指定的 GPU',
                        'not_installed': '遠端沒有 llama-server', 'no_port': '沒有可用的連接埠'}
@@ -292,7 +359,8 @@ def main():
         report(status='running', progress=10, runtime_state={'phase': 'loading'},
                message=f"正在從 SSD 載入 {model} 至 {'、'.join(f'GPU {i:02d}' for i in gpus)}。")
         wait_remote_instance(
-            inst, model, lambda: remote_instances('instance_unload', **bound),
+            # A failed start stops only this shared instance; replicas on other cards keep serving.
+            inst, model, lambda: remote_instances('instance_unload', **bound, gpu_indices=gpus or None),
             progress=lambda: report(status='running', progress=40, runtime_state={'phase': 'loading'},
                                     message=f'仍在載入 {model}…'),
         )
@@ -301,7 +369,7 @@ def main():
                message=f"遠端 llama-server 已在 {'、'.join(f'GPU {i:02d}' for i in gpus)} 載入模型並就緒。",
                result={'runtime': 'lmstudio', 'backend': 'direct_llama', 'model': model, 'model_action': 'load', 'loaded': True,
                        'configured_placement': {'mode': 'pinned', 'gpu_indices': gpus},
-                       'load_config': {'context_length': inst.get('context_length')}})
+                       'load_config': {'context_length': inst.get('context_length'), 'parallel_slots': inst.get('parallel_slots'), 'kv_cache_quantization': inst.get('kv_cache_quantization')}})
 
     def wait_remote_instance(inst: dict, model: str, on_timeout, *, replica_gpu_uuid: str | None = None,
                              progress=None) -> None:
@@ -333,56 +401,89 @@ def main():
                 time.sleep(1)
 
     def generate_remote_replica(job: dict, report) -> None:
-        """Serve a scheduler-assigned request from a llama-server holding the whole model on one remote GPU.
+        """Serve a scheduler-placed request from its llama-server instance on the GPU(s) it was assigned.
 
-        A model that fits on one card runs one copy per card instead of being split across all of them, so every
-        GPU computes at once rather than each waiting its turn in a layer split.
+        The scheduler chose the card(s), the context per slot, the slot count and any idle instances of other
+        models to unload first (scheduler/instances.py); this only carries that decision out.
         """
         model = job['model'].split(':', 1)[1]
         gpu_index = job['assigned_gpu_index']
         gpu_uuid = job.get('assigned_gpu_uuid')
         config = job['scheduler_decision']['replica_load_config']
         ctx = int(config['context_length'])
+        gpus = [int(i) for i in config.get('gpu_indices') or [gpu_index]]
+        with remote_direct_lock:
+            load_lock = instance_load_locks.setdefault((model, tuple(gpus)), threading.Lock())
+        if not config.get('evict') and not job['scheduler_decision'].get('warm_hit'):
+            report(status='running', runtime_state={'phase': 'loading', 'text': ''},
+                   message=f"等待遠端 {'、'.join(f'GPU {i}' for i in gpus)} 上的模型載入完成。")
+        with load_lock:
+            inst = ensure_remote_instance(job, report, model, gpu_index, gpu_uuid, config, ctx, gpus)
+            if inst is None:
+                return
+        if not port_reachable(remote_host, int(inst['port'])):
+            # Ready on the host (checked over SSH) but closed from here: a firewall or a bind address.
+            request_immediate_heartbeat()
+            raise EndpointUnreachable(
+                f'遠端 GPU {gpu_index} 副本 {remote_host}:{inst["port"]} 無法從中央連線（請確認防火牆放行此埠號），請求未送出。'
+            )
+        with remote_instance_client(inst, httpx.Timeout(180, connect=5)) as client:
+            served = {**job, 'model': 'llamacpp:' + model}
+            if (job.get('parameters') or {}).get('task_type') == 'embedding':
+                embed_openai_compat(client, served, report, runtime_name='llamacpp')
+            else:
+                generate_openai_compat(client, served, report, runtime_name='llamacpp')
+
+    def ensure_remote_instance(job, report, model, gpu_index, gpu_uuid, config, ctx, gpus) -> dict | None:
+        """The ready instance for a request (loaded here if missing), or None when cancelled before loading.
+
+        Called under the (model, cards) load lock: a request batched onto an instance another request is
+        loading finds it here once that load has finished, instead of starting a second load that would
+        replace it.
+        """
         state = remote_direct_state(max_age=0) or {}
         inst = next((i for i in state.get('instances') or []
                      if isinstance(i, dict) and i.get('alive') and i.get('model') == model
-                     and i.get('replica_gpu_uuid') and i.get('gpu_indices') == [gpu_index]
+                     and i.get('replica_gpu_uuid') and i.get('gpu_indices') == gpus
                      and (gpu_uuid is None or i.get('replica_gpu_uuid') == gpu_uuid)
-                     and int(i.get('context_length') or 0) >= ctx), None)
+                     and (instance_ctx_per_slot(i) or 0) >= ctx), None)
+        if inst is not None:
+            # Running, but possibly still loading weights (e.g. started before this agent restarted).
+            wait_remote_instance(inst, model, lambda: None, replica_gpu_uuid=inst.get('replica_gpu_uuid'))
+            return inst
         if inst is None:
             ack = report(status='running', runtime_state={'phase': 'loading', 'text': ''},
-                         message=f'正在遠端 GPU {gpu_index} 載入模型副本。')
+                         message=f"正在遠端 {'、'.join(f'GPU {i}' for i in gpus)} 載入模型。")
             if ack.get('status') == 'cancelling':
                 report(status='cancelled', message='模型載入前已取消。')
                 return
-            if config.get('reclaim_router'):
-                # The scheduler counted the idle router's VRAM as free for this card.
-                unload_router_models()
-            bound = {'job_id': job['id'], 'attempt_id': job['attempt_id'], 'model': model,
-                     'gpu_indices': [gpu_index], 'replica': True}
+            bound = {'job_id': job['id'], 'attempt_id': job['attempt_id'], 'replica': True}
+            for victim in config.get('evict') or []:
+                # Idle instances of other models the scheduler chose to unload to make room on this card.
+                remote_instances('instance_unload', **bound, model=victim['model'], gpu_indices=[victim['gpu_index']])
+                log.info('Unloaded idle %s on GPU %s to make room for %s', victim['model'], victim['gpu_index'], model)
+            slots = max(1, min(16, int(config.get('parallel_slots') or 1)))
             result = remote_instances(
-                'instance_load', **bound, context_length=ctx,
-                parallel_slots=max(1, min(16, int(config.get('parallel_slots') or 1))),
+                'instance_load', **bound, model=model, gpu_indices=gpus, context_length=replica_total_ctx(ctx, slots),
+                parallel_slots=slots,
                 kv_cache_quantization=config.get('kv_cache_quantization'), flash_attention=True,
             )
             if not result.get('ok') or not isinstance(result.get('instance'), dict):
-                raise RuntimeError(f"遠端 GPU {gpu_index} 副本載入失敗：{result.get('error')}")
+                raise RuntimeError(f"遠端 GPU {gpu_index} 模型載入失敗：{result.get('error')}")
             inst = result['instance']
-            wait_remote_instance(inst, model, lambda: remote_instances('instance_unload', **bound),
+            wait_remote_instance(inst, model, lambda: remote_instances('instance_unload', **bound, model=model, gpu_indices=gpus),
                                  replica_gpu_uuid=inst.get('replica_gpu_uuid'))
             remote_direct_state(max_age=0)
             request_immediate_heartbeat()
-        with remote_instance_client(inst, httpx.Timeout(180, connect=5)) as client:
-            generate_openai_compat(client, {**job, 'model': 'llamacpp:' + model}, report, runtime_name='llamacpp')
+        return inst
 
     def remote_direct_runtime(job: dict, timeout):
-        """(client, job, runtime_name) for SSD-served inference: the pinned instance, else the on-demand router."""
+        """(client, job, runtime_name) for an operator-loaded instance of the job's model on this remote host."""
         model_name = job['model'].split(':', 1)[1]
         inst = remote_instance_for(model_name)
-        if inst is not None:
-            return remote_instance_client(inst, timeout), job, 'llamacpp'
-        router = httpx.Client(base_url=llamacpp_url, headers=llamacpp_headers, timeout=timeout, trust_env=False)
-        return router, {**job, 'model': 'llamacpp:' + model_name}, 'llamacpp'
+        if inst is None:
+            raise RuntimeError(f'遠端主機沒有載入 {model_name} 的實例；排程器會為下一次嘗試配置 GPU。')
+        return remote_instance_client(inst, timeout), job, 'llamacpp'
 
     def _lmstudio_app_online(studio_client: httpx.Client) -> bool:
         try:
@@ -625,9 +726,10 @@ def main():
     active_lock = threading.Lock()
     active_workers: dict[str, tuple[threading.Thread, bool, int]] = {}
     slot_freed = threading.Event()
+    last_control_poll = 0.0  # When a full agent last asked for a manual unload.
 
     def remote_lmstudio_file_residency() -> dict:
-        """Who holds LM Studio's files on this remote host, after unloading GCC's on-demand router models."""
+        """Who holds LM Studio's files on this remote host."""
         state: dict = {'remote': True}
         try:
             with httpx.Client(base_url=lmstudio_url, headers=lm_headers, timeout=5, trust_env=False) as client:
@@ -639,15 +741,6 @@ def main():
         try:
             with httpx.Client(base_url=llamacpp_url, headers=llamacpp_headers, timeout=30, trust_env=False) as client:
                 _, router = llamacpp_inventory(client)
-                if router.get('router'):
-                    for model in router.get('loaded_models') or []:
-                        client.post('/models/unload', json={'model': model['name']})  # 400 when it already stopped
-                    # Unloading is asynchronous: the model's server instance exits shortly after.
-                    deadline = time.monotonic() + 20
-                    _, router = llamacpp_inventory(client)
-                    while router.get('loaded_models') and time.monotonic() < deadline and not stop.is_set():
-                        time.sleep(0.5)
-                        _, router = llamacpp_inventory(client)
         except (httpx.HTTPError, ValueError, KeyError, TypeError):
             router = {'status': 'offline'}
         state['llamacpp'] = router
@@ -757,7 +850,7 @@ def main():
                 elif args.mode == 'host' and job.get('parameters', {}).get('resource_recovery'):
                     execute_resource_recovery(job, report, manager=llama_manager,
                         comfyui_url=comfyui_url, collect_metrics=host_metrics, remote=remote)
-                elif args.mode == 'host' and not remote and job['model'].startswith('dkol:'):
+                elif args.mode == 'host' and not remote and job['model'].startswith(('dkol:', 'dkol.asr:')):
                     def upload_dkol_artifact(raw_bytes, filename, mime_type, _job=job):
                         response = worker_central.post(f"/api/agent/jobs/{_job['id']}/artifacts", json={
                             'node_id': node_id, 'attempt_id': _job['attempt_id'], 'filename': filename,
@@ -776,7 +869,7 @@ def main():
                             maybe_handoff_vram('ollama', ollama_url=ollama_url, comfyui_url=comfyui_url, remote=remote, report=report)
                             live_metrics = None if remote else host_metrics()
                             generate_ollama(runtime, job, report, host_metrics_snapshot=live_metrics)
-                elif (args.mode == 'host' and remote and job['model'].startswith('lmstudio:')
+                elif (args.mode == 'host' and remote and job['model'].startswith(('lmstudio:', 'llamacpp:'))
                       and job.get('assigned_gpu_index') is not None
                       and isinstance((job.get('scheduler_decision') or {}).get('replica_load_config'), dict)):
                     generate_remote_replica(job, report)
@@ -825,6 +918,10 @@ def main():
                                 direct_client, direct_job, direct_runtime = remote_direct_runtime(job, httpx.Timeout(180, connect=5))
                                 with direct_client:
                                     embed_openai_compat(direct_client, direct_job, report, runtime_name=direct_runtime)
+                            elif not remote and (llama_manager.has_instance(model_name) or not _lmstudio_app_online(studio)):
+                                # Same fallback as chat: without it, a host whose LM Studio app is down
+                                # failed every embedding to connect and left it `unknown`, holding the slot.
+                                embed_direct_llama(llama_manager, {}, job, report, available_gpu_indices=gpu_indices)
                             else:
                                 embed_openai_compat(studio, job, report, runtime_name='lmstudio')
                         else:
@@ -967,6 +1064,12 @@ def main():
                                 'client_error': True,
                             },
                         )
+                    elif isinstance(exc, EndpointUnreachable):
+                        report(
+                            status='failed',
+                            message=_format_agent_error(exc),
+                            runtime_state={'phase': 'failed', 'error_code': 'endpoint_unreachable'},
+                        )
                     elif is_comfyui_client_error(exc):
                         report(
                             status='failed',
@@ -984,7 +1087,7 @@ def main():
             finally:
                 pulse_stop.set()
                 pulse_thread.join(timeout=15)
-                if job['model'].startswith('dkol:') or (job.get('parameters') or {}).get('model_action') or (job.get('parameters') or {}).get('resource_recovery'):
+                if job['model'].startswith(('dkol:', 'dkol.asr:')) or (job.get('parameters') or {}).get('model_action') or (job.get('parameters') or {}).get('resource_recovery'):
                     request_immediate_heartbeat()
 
     def run_worker_entry(job: dict):
@@ -1008,14 +1111,23 @@ def main():
                         # Replica requests (cap 0) run on their own GPUs; the scheduler bounds them per GPU.
                         busy_count = sum(1 for _, _, cap in active_workers.values() if cap != 0)
                     effective_limit = max(max_workers, batch_cap)
-                    if has_exclusive or busy_count >= effective_limit:
+                    controls_only = has_exclusive or busy_count >= effective_limit
+                    if controls_only:
+                        # No slot for inference, but a manual unload needs none: keep asking for those.
+                        if time.monotonic() - last_control_poll < 2.0:
+                            slot_freed.wait(0.5)
+                            slot_freed.clear()
+                            continue
+                        last_control_poll = time.monotonic()
+
+                    response = central.post(f'/api/agent/nodes/{node_id}/claim',
+                                            headers={'X-GCC-Claim': 'manual-unload'} if controls_only else None)
+                    response.raise_for_status()
+                    job = response.json()['job']
+                    if not job and controls_only:
                         slot_freed.wait(0.5)
                         slot_freed.clear()
                         continue
-
-                    response = central.post(f'/api/agent/nodes/{node_id}/claim')
-                    response.raise_for_status()
-                    job = response.json()['job']
                     if not job:
                         if busy_count == 0 and args.mode == 'host' and not remote:
                             if llama_manager.unload_replicas(idle_after_s=120):
@@ -1034,8 +1146,15 @@ def main():
                     raw_llm_slots = sched_dec.get('concurrent_llm_slots')
                     llm_slots = raw_llm_slots if isinstance(raw_llm_slots, int) and not isinstance(raw_llm_slots, bool) and raw_llm_slots > 1 else 1
                     is_exclusive = (job.get('assigned_gpu_index') is None) and (llm_slots <= 1)
-                    if job.get('assigned_gpu_index') is not None and str(job.get('model') or '').startswith('lmstudio:'):
+                    if job.get('assigned_gpu_index') is not None and str(job.get('model') or '').startswith(('lmstudio:', 'llamacpp:')):
                         llm_slots = 0
+                    if sched_dec.get('manual_unload') is True:
+                        # Runs beside inference on other models; it takes no worker slot.
+                        is_exclusive, llm_slots = False, 0
+                    elif sched_dec.get('shares_host') is True:
+                        # Router or GPU-pinned shared instance on a remote multi-GPU host: the scheduler already
+                        # bounded what may run beside it, so it neither locks the host nor takes the one worker slot.
+                        is_exclusive, llm_slots = False, 0
                     worker_thread = threading.Thread(
                         target=run_worker_entry,
                         args=(job,),

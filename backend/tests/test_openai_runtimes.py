@@ -343,6 +343,30 @@ def test_generate_openai_compat_sse_streaming_and_usage():
     assert result['tokens_per_second'] > 0
 
 
+def test_generate_openai_compat_keeps_unicode_line_separators_inside_sse_json():
+    # LM Studio's llama-server echoes the prompt in the final chunk (`__lmstudio`) without escaping U+2028, which
+    # PDF-extracted paper text contains (z890, 2026-12-16). httpx iter_lines() split that data line in two, so a
+    # finished generation was reported as an interrupted stream and held its slot for 300 s.
+    final = json.dumps({'choices': [], 'usage': {'prompt_tokens': 9, 'completion_tokens': 3},
+                        '__lmstudio': {'prompt': 'page one page two\x85end '}}, ensure_ascii=False)
+    sse = ('data: {"choices":[{"delta":{"content":"A B"}}]}\r\n\r\n'
+           'data: {"choices":[{"delta":{"content":"C"},"finish_reason":"length"}]}\n\n'
+           f'data: {final}\n\ndata: [DONE]\n\n').encode()
+
+    def handler(request: httpx.Request):
+        # Small chunks split a \r\n and the separators across reads.
+        chunks = [sse[i:i + 7] for i in range(0, len(sse), 7)]
+        return httpx.Response(200, headers={'content-type': 'text/event-stream'}, content=iter(chunks))
+
+    reports: list[dict] = []
+    with _client_for(handler) as client:
+        generate_openai_compat(client, {'model': 'llamacpp:test', 'parameters': {'prompt': 'x', 'max_tokens': 3}},
+                               lambda **p: reports.append(p) or {'status': 'running'}, runtime_name='llamacpp')
+    assert reports[-1]['status'] == 'completed'
+    assert reports[-1]['result']['text'] == 'A BC'
+    assert reports[-1]['result']['completion_tokens'] == 3
+
+
 def test_generate_openai_compat_stream_options_fallback_and_non_stream_json():
     attempts: list[dict] = []
 
@@ -731,3 +755,23 @@ def test_llamacpp_router_marks_only_loaded_models():
     assert info['max_resident_models'] == 1
     assert info['loaded_models'] == [
         {'name': 'qwen3-4b-instruct-2507', 'model_id': 'llamacpp:qwen3-4b-instruct-2507', 'runtime': 'llamacpp'}]
+
+
+def test_generate_openai_compat_connect_failure_is_definite_not_uncertain():
+    """No connection means the request never left: fail at once instead of holding the slot as unknown."""
+    from app.runtimes import EndpointUnreachable
+
+    for exc_type in (httpx.ConnectError, httpx.ConnectTimeout):
+        def refuse(request: httpx.Request, exc_type=exc_type):
+            raise exc_type('connection failed', request=request)
+
+        with _client_for(refuse) as client:
+            with pytest.raises(EndpointUnreachable) as info:
+                generate_openai_compat(
+                    client,
+                    {'model': 'llamacpp:qwen3-8b', 'parameters': {'prompt': 'Hi'}},
+                    lambda **p: {'status': 'running'},
+                    runtime_name='llamacpp',
+                )
+        assert not isinstance(info.value, ExecutionUncertain)
+        assert '請求未送出' in str(info.value) and 'runtime.test' in str(info.value)

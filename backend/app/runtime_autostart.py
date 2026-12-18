@@ -4,9 +4,9 @@ Local hosts: the native agent launches the runtime itself.
 Remote hosts: the central API runs a fixed start command over the host's
 existing SSH telemetry session. Workers never get SSH access.
 When LM Studio cannot start on a remote Linux/macOS host (no app or daemon,
-e.g. an AppImage install without a desktop session), the API starts a
-llama.cpp router there instead: LM Studio's bundled llama-server serving the
-GGUF models LM Studio downloaded, behind a per-host API key.
+e.g. an AppImage install without a desktop session), the host's GGUF models
+are served by llama-server instances the scheduler places per request
+(see scheduler/instances.py and remote_llama_router.py), behind a per-host API key.
 Every attempt is rate-limited per host so a broken install cannot loop.
 """
 from __future__ import annotations
@@ -45,7 +45,7 @@ def _now_iso() -> str:
 
 
 def llamacpp_router_key(node_id: str) -> str | None:
-    """The API key of the llama.cpp router GCC starts on a remote host.
+    """The API key of the llama-server instances GCC starts on a remote host.
 
     Derived from AGENT_TOKEN, which the API and its remote workers share, so it
     is never stored and never crosses a command line.
@@ -295,11 +295,9 @@ def plan_remote_starts(nodes: list[dict], fresh_after: datetime) -> list[dict]:
             continue  # No worker heartbeat means its runtime status is unknown.
         if runtime_is_up(runtime, node['metrics']):
             continue
+        if runtime in ('lmstudio', 'llamacpp') and serves_direct_instances(node['metrics']):
+            continue  # GCC's llama-server instances already serve the host's GGUF models.
         services = dict(node['connection_services'] or {})
-        llamacpp = (node['metrics'] or {}).get('llamacpp')
-        if (runtime == 'lmstudio' and 'llamacpp' in services and runtime_is_up('llamacpp', node['metrics'])
-                and isinstance(llamacpp, dict) and llamacpp.get('router')):
-            continue  # The fallback router already serves LM Studio's models.
         url = services.get(runtime) or remote_service_url(node['connection_host'], runtime)
         _, port = url_host_port(url, runtime)
         plans.append({
@@ -336,38 +334,20 @@ def _register_service(node_id: str, runtime: str, url: str) -> None:
             node.connection_services = {**(node.connection_services or {}), runtime: url}
 
 
+def serves_direct_instances(metrics: dict | None) -> bool:
+    """The host's GGUF models are served by GCC's own llama-server instances (no LM Studio app needed)."""
+    info = (metrics or {}).get('lmstudio')
+    return isinstance(info, dict) and info.get('status') == 'online' and info.get('backend') == 'direct_llama'
+
+
 def remote_router_command(platform: str) -> str:
     if platform not in ('linux', 'darwin'):
-        return 'echo UNSUPPORTED'  # Windows hosts: no router fallback yet.
+        return 'echo UNSUPPORTED'  # Windows hosts: no direct llama-server instances yet.
     program = Path(__file__).with_name('remote_llama_router.py').read_text(encoding='utf-8')
     return 'python3 -c ' + shlex.quote(program)
 
 
-def start_remote_router(node_id: str, bind: str, port: int) -> tuple[str, str | None]:
-    """Start GCC's llama.cpp router on a connected remote host. Returns (result, detail)."""
-    from . import ssh_telemetry as ssh_mod
-    key = llamacpp_router_key(node_id)
-    if key is None:
-        return 'failed', 'AGENT_TOKEN is not set'
-    params = json.dumps({'bind': bind, 'port': int(port), 'api_key': key}).encode()
-    try:
-        output = ssh_mod.ssh_telemetry.run_command(
-            node_id, remote_router_command, REMOTE_START_TIMEOUT_S, stdin_data=params,
-        ).decode('utf-8', 'replace').strip()
-    except Exception as exc:  # SSH errors may echo remote text; keep only the type.
-        return 'failed', type(exc).__name__
-    if output == 'OK':
-        return 'started', None
-    if output in ('NOT_INSTALLED', 'UNSUPPORTED'):
-        return 'not_installed', output.lower()
-    if output == 'NO_MODELS':
-        return 'failed', 'no GGUF models found'
-    # The script prints only fixed tokens; never relay anything else.
-    reason = output[len('FAILED '):] if output.startswith('FAILED ') else ''
-    return 'failed', reason if reason in ('bad_input', 'exited', 'timeout') else None
-
-
-INSTANCE_ACTIONS = ('instances', 'instance_load', 'instance_unload')
+INSTANCE_ACTIONS = ('instances', 'instance_load', 'instance_unload', 'router_stop')
 INSTANCE_TIMEOUT_S = 60
 
 
@@ -411,16 +391,21 @@ def remote_instance_action(node_id: str, host: str, action: str, *, model: str |
     return data
 
 
-def _start_router_for(node_id: str, host: str, requested: str) -> bool:
-    """Start the router and register its URL; records the outcome under ``requested``."""
-    port = DEFAULT_PORTS['llamacpp']
-    result, detail = start_remote_router(node_id, remote_bind_address(host), port)
-    if result != 'started':
-        remote_throttle.record(node_id, requested, result, detail)
+def _use_direct_instances(node_id: str, host: str, requested: str) -> bool:
+    """Serve the host's GGUF files with GCC's llama-server instances; records the outcome under ``requested``."""
+    try:
+        result = remote_instance_action(node_id, host, 'instances')
+    except Exception as exc:  # SSH errors may echo remote text; keep only the type.
+        remote_throttle.record(node_id, requested, 'failed', type(exc).__name__)
         return False
-    _register_service(node_id, 'llamacpp', remote_service_url(host, 'llamacpp'))
-    remote_throttle.record(node_id, requested, 'started', 'llamacpp_router' if requested != 'llamacpp' else None)
-    log.info('Started llama.cpp router on remote host %s', node_id)
+    if not result.get('ok') or not result.get('binary'):
+        remote_throttle.record(node_id, requested, 'not_installed', 'llama-server not found')
+        return False
+    if not result.get('models'):
+        remote_throttle.record(node_id, requested, 'failed', 'no GGUF models found')
+        return False
+    # Nothing to start: the scheduler starts an instance for each request where it fits.
+    remote_throttle.record(node_id, requested, 'started', 'direct_instances')
     return True
 
 
@@ -429,7 +414,7 @@ def execute_remote_start(plan: dict) -> None:
     node_id, runtime = plan['node_id'], plan['runtime']
     remote_throttle.record(node_id, runtime, 'starting')
     if runtime == 'llamacpp':
-        _start_router_for(node_id, plan['host'], runtime)
+        _use_direct_instances(node_id, plan['host'], runtime)
         return
     try:
         output = ssh_mod.ssh_telemetry.run_command(
@@ -440,8 +425,8 @@ def execute_remote_start(plan: dict) -> None:
         remote_throttle.record(node_id, runtime, 'failed', type(exc).__name__)
         return
     if 'OK' not in output:
-        # LM Studio's CLI cannot start without its app or daemon; serve its models with llama.cpp instead.
-        if runtime == 'lmstudio' and _start_router_for(node_id, plan['host'], runtime):
+        # LM Studio's CLI cannot start without its app or daemon; serve its models with llama-server instead.
+        if runtime == 'lmstudio' and _use_direct_instances(node_id, plan['host'], runtime):
             return
         if runtime != 'lmstudio':
             remote_throttle.record(node_id, runtime, 'not_installed' if 'NOT_INSTALLED' in output else 'failed')
@@ -452,22 +437,46 @@ def execute_remote_start(plan: dict) -> None:
     log.info('Autostarted %s on remote host %s', runtime, node_id)
 
 
-# Remote routers this API process has re-run the start script for. A router that stays up across a deploy
-# would otherwise keep the old preset (models, GPUs, resident-model cap) until it next goes down.
-_routers_synced: set[str] = set()
+# Hosts this API process has asked to stop the on-demand router earlier versions started there.
+_routers_retired: set[str] = set()
 
 
-def plan_router_syncs(nodes: list[dict], fresh_after: datetime, synced: set[str]) -> list[dict]:
-    """Pure selection: running GCC routers not yet re-synced by this process (the script is a no-op if unchanged)."""
+def plan_router_retirements(nodes: list[dict], fresh_after: datetime, retired: set[str]) -> list[dict]:
+    """Pure selection: hosts reporting a llama.cpp router, not yet asked to stop GCC's own (the script leaves
+    any router it did not start alone)."""
     plans = []
     for node in nodes:
         llamacpp = (node['metrics'] or {}).get('llamacpp')
-        if (node['id'] in synced or node['maintenance'] or not node['ssh_connected'] or node['last_seen'] < fresh_after
+        if (node['id'] in retired or not node['ssh_connected'] or node['last_seen'] < fresh_after
                 or not isinstance(llamacpp, dict) or not llamacpp.get('router')
                 or not runtime_is_up('llamacpp', node['metrics'])):
             continue
-        plans.append({'node_id': node['id'], 'host': node['connection_host'], 'runtime': 'llamacpp'})
+        plans.append({'node_id': node['id'], 'host': node['connection_host']})
     return plans
+
+
+def _unregister_service(node_id: str, runtime: str, url: str) -> None:
+    from . import db as database
+    from .models import Node
+    with database.Session.begin() as db:
+        node = db.get(Node, node_id, with_for_update=True)
+        services = dict(node.connection_services or {}) if node else {}
+        if services.get(runtime) == url:
+            services.pop(runtime)
+            node.connection_services = services
+
+
+def retire_router(plan: dict) -> None:
+    """Stop GCC's legacy router: every model on the host is now an instance the scheduler places."""
+    node_id, host = plan['node_id'], plan['host']
+    try:
+        result = remote_instance_action(node_id, host, 'router_stop')
+    except Exception as exc:  # SSH errors may echo remote text; keep only the type.
+        log.warning('Could not stop the llama.cpp router on %s: %s', node_id, type(exc).__name__)
+        return
+    if result.get('ok') and result.get('stopped'):
+        _unregister_service(node_id, 'llamacpp', remote_service_url(host, 'llamacpp'))
+        log.info('Stopped the legacy llama.cpp router on remote host %s', node_id)
 
 
 def remote_autostart_tick() -> None:
@@ -477,10 +486,9 @@ def remote_autostart_tick() -> None:
     for plan in plan_remote_starts(nodes, fresh_after):
         if remote_throttle.claim(plan['node_id']):
             threading.Thread(target=execute_remote_start, args=(plan,), daemon=True).start()
-    for plan in plan_router_syncs(nodes, fresh_after, _routers_synced):
-        if remote_throttle.claim(plan['node_id']):
-            _routers_synced.add(plan['node_id'])
-            threading.Thread(target=execute_remote_start, args=(plan,), daemon=True).start()
+    for plan in plan_router_retirements(nodes, fresh_after, _routers_retired):
+        _routers_retired.add(plan['node_id'])
+        threading.Thread(target=retire_router, args=(plan,), daemon=True).start()
 
 
 async def run_remote_autostart() -> None:

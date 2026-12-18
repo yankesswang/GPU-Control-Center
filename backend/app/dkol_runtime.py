@@ -81,25 +81,43 @@ def gpu_device_env(job: dict) -> dict[str, str]:
     return {}
 
 
+IMAGE_TIMEOUT_S = 1850
+ASR_TIMEOUT_S = 4 * 3600
+
+
+def task_type(job: dict) -> str:
+    kind = (job.get('parameters') or {}).get('task_type') or 'dkol_image'
+    if kind not in ('dkol_image', 'dkol_asr'):
+        raise RuntimeError(f'不支援的 Digital KOL 任務類型：{kind}')
+    return kind
+
+
 def execute(job, report, upload_artifact, *, stop=None):
+    kind = task_type(job)
+    asr = kind == 'dkol_asr'
+    noun = '轉錄' if asr else '生圖'
+    timeout_s = ASR_TIMEOUT_S if asr else IMAGE_TIMEOUT_S
     root, python = installation()
     info = inventory()
     required = [job['model'], *(job.get('parameters', {}).get('required_capabilities') or [])]
     if not set(required).issubset(info['capabilities']):
-        raise RuntimeError('此主機的 Digital KOL 模型或 LoRA 已不可用，尚未啟動生圖。')
+        raise RuntimeError(f'此主機的 Digital KOL ASR 能力已不可用，尚未啟動{noun}。' if asr
+                           else '此主機的 Digital KOL 模型或 LoRA 已不可用，尚未啟動生圖。')
     job_id = str(uuid.UUID(job['id']))
     unit = f'dkol-gcc-{job_id}'
     params = job['parameters']
     assigned_gpu = job.get('assigned_gpu_index')
     gpu_tag = f'（GPU {assigned_gpu}）' if isinstance(assigned_gpu, int) and not isinstance(assigned_gpu, bool) else ''
     ack = report(status='running', runtime_state={'phase': 'starting', 'message': f'準備 Digital KOL runner{gpu_tag}', 'gpu_index': assigned_gpu},
-                 message=f'GCC 已認領生圖{gpu_tag}，準備啟動 Digital KOL runner。')
+                 message=f'GCC 已認領{noun}{gpu_tag}，準備啟動 Digital KOL runner。')
     if ack.get('status') == 'cancelling' or (stop and stop.is_set()):
         report(status='cancelled', message='尚未啟動 runner，已取消。')
         return
     with tempfile.TemporaryDirectory(prefix='gcc-dkol-') as folder:
         payload = Path(folder) / 'request.json'
-        payload.write_text(json.dumps({'params': params['dkol_params'], 'reference_image': params.get('reference_image')}, ensure_ascii=False))
+        request = ({'task': 'asr.transcribe', 'capability': job['model'], 'params': params['dkol_params']} if asr
+                   else {'params': params['dkol_params'], 'reference_image': params.get('reference_image')})
+        payload.write_text(json.dumps(request, ensure_ascii=False))
         payload.chmod(0o600)
         env = {k: v for k, v in os.environ.items() if k not in ('AGENT_TOKEN', 'DB_PASSWORD', 'MCP_API_KEY', 'EXTERNAL_API_KEY')}
         env['DKOL_GCC_JOB_ID'] = job_id
@@ -123,7 +141,7 @@ def execute(job, report, upload_artifact, *, stop=None):
                     event = {}
                 if event.get('type') == 'progress':
                     progress = max(progress, min(99, float(event['progress']) * 100))
-                    state = {'phase': 'generating', 'message': event['message'], 'gpu_index': assigned_gpu}
+                    state = {'phase': 'transcribing' if asr else 'generating', 'message': event['message'], 'gpu_index': assigned_gpu}
                 elif event.get('type') == 'result':
                     result = event['result']
                 elif event.get('type') == 'error':
@@ -135,20 +153,28 @@ def execute(job, report, upload_artifact, *, stop=None):
                     if ack.get('status') == 'cancelling' or (stop and stop.is_set()):
                         cancelled = True
                         break
-                if time.monotonic() - started > 1850:
-                    raise RuntimeError('Digital KOL runner 超過 1850 秒；已要求停止。')
+                if time.monotonic() - started > timeout_s:
+                    raise RuntimeError(f'Digital KOL runner 超過 {timeout_s} 秒；已要求停止。')
         finally:
             stop_execution(proc, unit)
             proc.stdout.close()
             reader.join(timeout=2)
         if cancelled:
-            report(status='cancelled', runtime_state={'phase': 'cancelled'}, message='已確認 Digital KOL runner 與生圖服務停止。')
+            report(status='cancelled', runtime_state={'phase': 'cancelled'}, message=f'已確認 Digital KOL runner 與{noun}服務停止。')
             return
         if resource_wait:
-            report(status='resource_wait', message=error or '生圖資源不足，等待重新派送。')
+            report(status='resource_wait', message=error or f'{noun}資源不足，等待重新派送。')
             return
         if proc.returncode or not isinstance(result, dict):
             raise RuntimeError(error or f'Digital KOL runner 未回傳結果（exit {proc.returncode}）。')
+        if asr:
+            transcript = result.get('transcript')
+            if not isinstance(transcript, dict):
+                raise RuntimeError('Digital KOL runner 未回傳轉錄結果（缺少 transcript）。')
+            report(status='completed', progress=100, runtime_state={'phase': 'completed', 'message': '轉錄完成'},
+                   message='Digital KOL 轉錄完成。',
+                   result={'runtime': 'dkol', 'simulated': False, 'transcript': transcript})
+            return
         report(status='running', progress=99, runtime_state={'phase': 'uploading', 'message': '回傳生成圖片'})
         files = {name: upload_artifact(target.read_bytes(), target.name, 'image/png')
                  for name, target in output_files(result, info['data_root']).items()}

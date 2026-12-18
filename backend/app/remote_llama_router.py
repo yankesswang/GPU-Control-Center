@@ -1,19 +1,16 @@
-"""Start a llama.cpp router server on a remote Linux/macOS host over SSH.
+"""Manage GCC's llama-server instances on a remote Linux/macOS host over SSH.
 
-The central API sends this file as ``python3 -c <program>`` over the host's
-SSH telemetry session (see ``runtime_autostart``). It must stay standalone
-(standard library only, Python 3.8+) because it runs on the remote host.
+The central API sends this file as ``python3 -c <program>`` over the host's SSH telemetry session (see
+``runtime_autostart.remote_instance_action``). It must stay standalone (standard library only, Python 3.8+)
+because it runs on the remote host.
 
-stdin: JSON ``{"bind": "<ip>", "port": <int>, "api_key": "<secret>"}``.
-stdout: one line, ``OK`` | ``NOT_INSTALLED`` | ``NO_MODELS`` | ``FAILED <reason>``.
+stdin: JSON with ``"action"``: ``instances`` (list SSD models and running instances), ``instance_load`` /
+``instance_unload`` (one model on the GPUs the scheduler chose) or ``router_stop`` (stop the on-demand router
+earlier GCC versions started here). stdout: one JSON line.
 
-With ``"action"`` in stdin it instead manages per-GPU llama-server instances
-(``instances`` / ``instance_load`` / ``instance_unload``) and prints one JSON line.
-
-It serves the GGUF models that LM Studio downloaded, with LM Studio's own
-bundled llama-server, so a host without the LM Studio app/daemon (for example
-an AppImage install with no desktop session) still runs them. Model names
-match the native agent's disk scan (``local_runtime.discover_disk_lmstudio_models``).
+It serves the GGUF models that LM Studio downloaded, with LM Studio's own bundled llama-server, so a host
+without the LM Studio app/daemon (for example an AppImage install with no desktop session) still runs them.
+Model names match the native agent's disk scan (``local_runtime.discover_disk_lmstudio_models``).
 """
 import json
 import os
@@ -22,8 +19,6 @@ import signal
 import subprocess
 import sys
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 # Kept identical to local_runtime (a test enforces it) so model names match.
@@ -37,11 +32,9 @@ _EMBED_HINTS = ('embed', 'bge-m3', 'minilm', 'e5-small', 'e5-base', 'e5-large')
 _SKIP_HINT_RE = re.compile(r're[-_. ]?rank|cross[-_. ]?encoder|(?:^|[/_.\s-])(?:tts|stt|asr|whisper)(?:[/_.\s-]|$)', re.IGNORECASE)
 
 STATE_DIR = Path.home() / '.cache' / 'gpu-control-center'
+# Files of the on-demand router earlier versions started; only router_stop still reads them.
 PRESET = STATE_DIR / 'llama-router.ini'
-KEY_FILE = STATE_DIR / 'llama-router.key'
 PID_FILE = STATE_DIR / 'llama-router.pid'
-LOG_FILE = STATE_DIR / 'llama-router.log'
-READY_TIMEOUT_S = 40
 
 
 def backend_rank(binary):
@@ -144,95 +137,6 @@ def scan_models():
     return models
 
 
-def healthy_gpu_uuids():
-    """UUIDs of the NVIDIA GPUs nvidia-smi can still query, or None when all are healthy or none exist.
-
-    One GPU that fell off the bus (Xid 79) makes CUDA initialisation fail for
-    every process that can see it, so the router is limited to the rest.
-    """
-    try:
-        result = subprocess.run(['nvidia-smi', '--query-gpu=uuid', '--format=csv,noheader'],
-                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    uuids = [line.strip() for line in result.stdout.decode('utf-8', 'replace').splitlines()
-             if line.strip().startswith('GPU-')]
-    broken = result.returncode != 0 or b'Unable to determine' in result.stderr or b'Unknown Error' in result.stderr
-    return uuids if broken and uuids else None
-
-
-ROUTER_VRAM_BUDGET = 0.9
-# A router child loads at the model's trained context, so KV cache and compute buffers can exceed the weights.
-ROUTER_FOOTPRINT_FACTOR = 2.5
-ROUTER_FOOTPRINT_PAD_MIB = 1024
-
-
-def gpu_totals_mib(gpus=None):
-    """Total MiB of each GPU the router may use (all when ``gpus`` is None)."""
-    try:
-        result = subprocess.run(['nvidia-smi', '--query-gpu=uuid,memory.total', '--format=csv,noheader,nounits'],
-                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15)
-    except (OSError, subprocess.SubprocessError):
-        return []
-    totals = []
-    for line in result.stdout.decode('utf-8', 'replace').splitlines():
-        parts = [p.strip() for p in line.split(',')]
-        if len(parts) != 2 or not parts[0].startswith('GPU-') or (gpus and parts[0] not in gpus):
-            continue
-        try:
-            totals.append(float(parts[1]))
-        except ValueError:
-            continue
-    return totals
-
-
-def router_models_max(models, totals_mib):
-    """How many models the router may keep resident at once.
-
-    A cap of 1 makes interleaved requests for two models reload weights on every
-    switch. Allow as many models as fit together even in the worst case (the
-    largest ones loaded at once); LRU eviction still applies beyond that.
-    """
-    if not models or not totals_mib:
-        return 1
-    budget = sum(totals_mib) * ROUTER_VRAM_BUDGET
-    footprints = []
-    for _key, path, mmproj in models:
-        size = (model_size(path) or 0) + ((model_size(mmproj) or 0) if mmproj is not None else 0)
-        footprints.append(size / (1024.0 * 1024.0) * ROUTER_FOOTPRINT_FACTOR + ROUTER_FOOTPRINT_PAD_MIB)
-    count, used = 0, 0.0
-    for footprint in sorted(footprints, reverse=True):
-        if used + footprint > budget:
-            break
-        used += footprint
-        count += 1
-    return max(1, count)
-
-
-def ini_value(value):
-    text = str(value)
-    if any(ch in text for ch in '\r\n'):
-        raise ValueError('newline in preset value')
-    return text
-
-
-def render_preset(models, gpus=None, models_max=None):
-    lines = ['; Generated by GPU Control Center. Rewritten on every start.']
-    if gpus:
-        lines.append('; GPUs: {}'.format(','.join(gpus)))  # A changed GPU set restarts the router.
-    if models_max is not None:
-        lines.append('; models-max: {}'.format(int(models_max)))  # So does a changed resident-model cap.
-    for key, path, mmproj in models:
-        lines.append('')
-        lines.append('[{}]'.format(ini_value(key)))
-        lines.append('model = {}'.format(ini_value(path)))
-        if mmproj is not None:
-            lines.append('mmproj = {}'.format(ini_value(mmproj)))
-        if key.startswith('text-embedding-'):
-            lines.append('embeddings = true')
-    return '\n'.join(lines) + '\n'
-
-
 def write_private(path, text):
     tmp = path.with_name('.' + path.name + '.tmp')
     fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -244,43 +148,42 @@ def write_private(path, text):
     os.replace(str(tmp), str(path))
 
 
-def ready(bind, port, api_key):
-    host = '[{}]'.format(bind) if ':' in bind else bind
-    req = urllib.request.Request('http://{}:{}/v1/models'.format(host, port),
-                                 headers={'Authorization': 'Bearer ' + api_key})
-    try:
-        with urllib.request.urlopen(req, timeout=2) as response:
-            return response.status == 200
-    except (urllib.error.URLError, OSError, ValueError):
-        return False
-
-
-def stop_previous():
+def stop_router():
+    """Stop the on-demand router an earlier GCC version started here. True when one was running."""
     try:
         pid = int(PID_FILE.read_text().strip())
     except (OSError, ValueError):
-        return
+        return False
     try:
         cmdline = Path('/proc/{}/cmdline'.format(pid)).read_bytes() if Path('/proc').is_dir() else b''
     except OSError:
         cmdline = b''
     # Never signal a recycled PID that is not our router.
     if Path('/proc').is_dir() and (b'llama-server' not in cmdline or str(PRESET).encode() not in cmdline):
-        return
+        return False
     try:
-        os.kill(pid, signal.SIGTERM)
+        os.killpg(pid, signal.SIGTERM)  # Its per-model children share its process group.
     except OSError:
-        return
-    for _ in range(50):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            return False
+    for _ in range(100):
         try:
             os.kill(pid, 0)
         except OSError:
-            return
+            break
         time.sleep(0.1)
+    else:
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except OSError:
+            pass
     try:
-        os.kill(pid, signal.SIGKILL)
+        PID_FILE.unlink()
     except OSError:
         pass
+    return True
 
 
 INSTANCE_DIR = STATE_DIR / 'instances'
@@ -322,7 +225,7 @@ def gpu_table():
 
 
 def instance_file(key, replica_gpu_uuid=None):
-    """One file per model, plus one per single-GPU replica of it (several cards may each hold a copy)."""
+    """One file per operator-loaded model, plus one per scheduler-placed instance, named by its first GPU."""
     name = _INSTANCE_FILE_RE.sub('-', key.lower())[:100]
     if replica_gpu_uuid:
         name += '@' + _INSTANCE_FILE_RE.sub('-', str(replica_gpu_uuid).lower())[:60]
@@ -413,8 +316,10 @@ def free_port(bind, taken):
 
 
 def instances_action(params):
-    """Per-GPU llama-server instances: list, load (one model pinned to chosen GPUs) and unload."""
+    """llama-server instances: list, load (one model pinned to chosen GPUs) and unload."""
     action = params.get('action')
+    if action == 'router_stop':
+        return {'ok': True, 'stopped': stop_router()}
     if action == 'instances':
         binary = find_llama_server()
         models = [{'key': key, 'path': str(path), 'size_bytes': model_size(path),
@@ -426,13 +331,16 @@ def instances_action(params):
         return {'ok': False, 'error': 'bad_input'}
     current = [s for s in read_instances() if s.get('model') == key]
     try:
-        gpu_indices = sorted({int(i) for i in params.get('gpu_indices') or []})
+        # Order kept: an instance is named by its first GPU, the one the scheduler assigned the request to.
+        gpu_indices = list(dict.fromkeys(int(i) for i in params.get('gpu_indices') or []))
     except (TypeError, ValueError):
         return {'ok': False, 'error': 'bad_input'}
     replica = params.get('replica') is True
     if action == 'instance_unload':
-        if replica:  # Only the copy on the given card; the model's other replicas keep serving.
-            current = [s for s in current if s.get('replica_gpu_uuid') and s.get('gpu_indices') == gpu_indices]
+        if replica:  # Only the copy that starts on the given card; the model's other instances keep serving.
+            current = [s for s in current if s.get('replica_gpu_uuid') and (s.get('gpu_indices') or [])[:1] == gpu_indices[:1]]
+        elif gpu_indices:  # The shared instance on these cards (a failed shared load); replicas keep serving.
+            current = [s for s in current if not s.get('replica_gpu_uuid') and s.get('gpu_indices') == gpu_indices]
         for state in current:
             stop_instance(state)
         return {'ok': True, 'unloaded': bool(current)}
@@ -446,7 +354,7 @@ def instances_action(params):
         return {'ok': False, 'error': 'bad_input'}
     kv_quant = params.get('kv_cache_quantization')
     if (not api_key or any(ch.isspace() for ch in api_key) or ctx < 256 or not 1 <= parallel <= 16
-            or kv_quant not in (None, 'f16', 'q8_0', 'q4_0') or (replica and len(gpu_indices) != 1)):
+            or kv_quant not in (None, 'f16', 'q8_0', 'q4_0') or (replica and not gpu_indices)):
         return {'ok': False, 'error': 'bad_input'}
     binary = find_llama_server()
     if binary is None:
@@ -461,8 +369,10 @@ def instances_action(params):
         return {'ok': False, 'error': 'gpu_not_found'}
     uuids = [table[i][0] for i in gpu_indices]
     for state in current:
-        # A shared instance moves when loaded elsewhere; a replica only replaces what holds its own card.
-        if not replica or set(state.get('gpu_uuids') or ()) & set(uuids):
+        # A shared instance moves when loaded elsewhere. Either load replaces the same model's copy on its own
+        # cards; instances of other models on those cards keep serving (the scheduler sized VRAM for both).
+        moves = not replica and not state.get('replica_gpu_uuid')
+        if moves or set(state.get('gpu_uuids') or ()) & set(uuids):
             stop_instance(state)
     port = free_port(bind, {s.get('port') for s in read_instances()})
     if port is None:
@@ -504,57 +414,12 @@ def instances_action(params):
 def main():
     try:
         params = json.loads(sys.stdin.read())
-        if isinstance(params, dict) and params.get('action'):
-            print(json.dumps(instances_action(params)))
-            return
-        bind, port, api_key = str(params['bind']), int(params['port']), str(params['api_key'])
-    except (ValueError, KeyError, TypeError):
-        print('FAILED bad_input')
+    except ValueError:
+        params = None
+    if not isinstance(params, dict) or not params.get('action'):
+        print(json.dumps({'ok': False, 'error': 'bad_input'}))
         return
-    if not api_key or any(ch.isspace() for ch in api_key):
-        print('FAILED bad_input')
-        return
-    binary = find_llama_server()
-    if binary is None:
-        print('NOT_INSTALLED')
-        return
-    models = scan_models()
-    if not models:
-        print('NO_MODELS')
-        return
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    os.chmod(str(STATE_DIR), 0o700)
-    gpus = healthy_gpu_uuids()
-    models_max = router_models_max(models, gpu_totals_mib(gpus))
-    preset = render_preset(models, gpus, models_max)
-    unchanged = PRESET.is_file() and PRESET.read_text(encoding='utf-8') == preset
-    if unchanged and ready(bind, port, api_key):
-        print('OK')
-        return
-    stop_previous()
-    write_private(PRESET, preset)
-    write_private(KEY_FILE, api_key + '\n')
-    env = dict(os.environ)
-    lib_dir = str(binary.parent)
-    env['LD_LIBRARY_PATH'] = lib_dir + (os.pathsep + env['LD_LIBRARY_PATH'] if env.get('LD_LIBRARY_PATH') else '')
-    if gpus:
-        env['CUDA_VISIBLE_DEVICES'] = ','.join(gpus)
-    command = [str(binary), '--host', bind, '--port', str(port), '--models-preset', str(PRESET),
-               '--models-max', str(models_max), '--api-key-file', str(KEY_FILE), '--no-webui']
-    with open(str(LOG_FILE), 'ab') as log:
-        process = subprocess.Popen(command, env=env, cwd=str(STATE_DIR), stdin=subprocess.DEVNULL,
-                                   stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-    PID_FILE.write_text(str(process.pid))
-    deadline = time.monotonic() + READY_TIMEOUT_S
-    while time.monotonic() < deadline:
-        if process.poll() is not None:
-            print('FAILED exited')
-            return
-        if ready(bind, port, api_key):
-            print('OK')
-            return
-        time.sleep(0.5)
-    print('FAILED timeout')
+    print(json.dumps(instances_action(params)))
 
 
 if __name__ == '__main__':

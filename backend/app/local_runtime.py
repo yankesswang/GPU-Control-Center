@@ -1474,6 +1474,11 @@ def generate_direct_llama_replica(manager, job, report, *, host_metrics_snapshot
             if ack.get('status') == 'cancelling':
                 report(status='cancelled', message='模型載入前已取消。')
                 return
+            for victim in config.get('evict') or []:
+                # Idle instances of other models the scheduler chose to unload to make room on this card.
+                other = manager.get_instance(victim['model'], gpu_uuid)
+                if other is not None and manager.unload_instance_if_idle(other):
+                    log.info('Unloaded idle %s on GPU %s to make room for %s', victim['model'], gpu_index, model)
             _, disk_index, _ = discover_disk_lmstudio_models()
             if model not in disk_index:
                 raise RuntimeError(f'磁碟模型目錄中找不到 {model}。')
@@ -1551,6 +1556,62 @@ def _reload_leased(lease: _InstanceLease, model: str, load) -> tuple[ManagedLlam
         if inst is None:
             raise RuntimeError(f'{model} 在重新載入期間已被卸載，請重新送出請求。') from None
         return inst, False
+
+
+# Context for an on-demand embedding server. llama-server's embedding default
+# (2048) rejects a full resume; clients send up to ~8k characters.
+_EMBED_DIRECT_CTX = 8192
+
+
+def embed_direct_llama(
+    manager: LocalLlamaManager,
+    disk_index: dict[str, dict[str, Any]],
+    job: dict[str, Any],
+    report,
+    *,
+    available_gpu_indices: list[int] | None = None,
+) -> None:
+    """Serve an LM Studio embedding job from a GCC-managed llama-server.
+
+    The chat path already falls back to direct llama-server when the LM Studio
+    app is not running; embeddings did not, so every embedding routed to such a
+    host failed to connect and was left `unknown`, holding the host slot.
+    The model stays loaded afterwards: embedding bursts arrive one text per
+    request, and reloading per request would cost more than the request itself.
+    """
+    from .openai_runtimes import embed_openai_compat
+
+    model = job['model'].split(':', 1)[1]
+    lease = _InstanceLease(manager)
+    try:
+        inst = lease.acquire(model)
+        if inst is None:
+            model_info = disk_index.get(model)
+            if not model_info:
+                _, fresh_index, _ = discover_disk_lmstudio_models()
+                model_info = fresh_index.get(model)
+            if not model_info:
+                raise RuntimeError(f'磁碟模型目錄中找不到 {model}。')
+            ack = report(status='running', runtime_state={'phase': 'loading', 'text': ''},
+                         message='正在啟動本地 llama-server 載入嵌入模型。')
+            if ack.get('status') == 'cancelling':
+                report(status='cancelled', message='尚未啟動本地嵌入，已取消。')
+                return
+            inst = lease.hold(manager.load(
+                model,
+                model_info,
+                target_gpus=None,
+                available_gpu_indices=list(available_gpu_indices or []),
+                replace=False,
+                load_config={'context_length': _EMBED_DIRECT_CTX},
+                reuse_existing=True,
+                acquire=True,
+                temporary=False,
+            ))
+        with httpx.Client(base_url=f'http://127.0.0.1:{inst.port}', timeout=httpx.Timeout(180, connect=5)) as client:
+            embed_openai_compat(client, job, report, runtime_name='llamacpp')
+    finally:
+        lease.finish(keep_loaded=True)
 
 
 def generate_direct_llama(

@@ -1,7 +1,9 @@
 """Real Ollama execution. URLs are operator configuration, never caller input."""
 import json
 import os
+import re
 import time
+from collections.abc import Iterator
 
 import httpx
 from .context_guard import (
@@ -23,6 +25,42 @@ class MtpPrerequisiteError(RuntimeError):
 
 class ExecutionUncertain(Exception):
     """The upstream may still be computing; do not release the central slot."""
+
+
+_STREAM_LINE_END = re.compile(r'\r\n|\r|\n')
+
+
+def iter_stream_lines(response: httpx.Response) -> Iterator[str]:
+    """Lines of a streamed SSE / NDJSON body, split only at \\n, \\r\\n or \\r.
+
+    httpx's iter_lines() uses str.splitlines(), which also breaks at U+2028, U+2029, U+0085 and \\x1c-\\x1e.
+    JSON may carry those unescaped (llama.cpp does for U+2028 in PDF-extracted text), so a data line was cut in
+    two, failed to parse, and a finished generation was reported as an interrupted stream.
+    """
+    buffer = ''
+    for chunk in response.iter_text():
+        if not chunk:
+            continue
+        buffer += chunk
+        start = 0
+        for match in _STREAM_LINE_END.finditer(buffer):
+            if match.group() == '\r' and match.end() == len(buffer):
+                break  # may be the first half of a \r\n split across chunks
+            yield buffer[start:match.start()]
+            start = match.end()
+        buffer = buffer[start:]
+    if buffer.endswith('\r'):
+        buffer = buffer[:-1]
+    if buffer:
+        yield buffer
+
+
+class EndpointUnreachable(RuntimeError):
+    """The connection to the inference endpoint was never established, so no request was sent.
+
+    Unlike ExecutionUncertain this is a definite failure: nothing can be running upstream, the slot is
+    released at once, and it says nothing about the host's health (often a firewall or a stopped process).
+    """
 
 
 _UNSET = object()
@@ -393,7 +431,7 @@ def generate_ollama(client, job, report, *, host_metrics_snapshot: dict | None =
             if stream.is_error:
                 stream.read()  # buffer the error body so the agent can report its detail
             stream.raise_for_status()
-            for line in stream.iter_lines():
+            for line in iter_stream_lines(stream):
                 if time.monotonic() - started > timeout_s:
                     raise ExecutionUncertain(f'Ollama 推論超過 {int(timeout_s)} 秒，無法確認已停止。')
                 if not line:
@@ -488,6 +526,11 @@ def generate_ollama(client, job, report, *, host_metrics_snapshot: dict | None =
             'model_released': not keep_loaded,
             'total_duration_ms': round(final.get('total_duration', 0) / 1e6, 2),
         }
+        # Engine-reported phases (nanoseconds); absent fields stay absent rather than zero.
+        for src_key, dst_key in (('load_duration', 'engine_load_ms'), ('prompt_eval_duration', 'engine_prompt_eval_ms')):
+            raw_ns = final.get(src_key)
+            if isinstance(raw_ns, (int, float)) and not isinstance(raw_ns, bool) and raw_ns >= 0:
+                result_payload[dst_key] = round(raw_ns / 1e6, 1)
         if tool_calls:
             result_payload['tool_calls'] = tool_calls
         if clamped_from is not None:

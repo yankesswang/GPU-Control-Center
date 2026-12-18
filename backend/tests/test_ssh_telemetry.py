@@ -152,6 +152,20 @@ def test_ssh_maps_loaded_model_to_observed_gpu_without_double_counting(ssh_clien
     assert all(not m['observed_gpus'] for m in ambiguous['lmstudio']['loaded_models'])
 
 
+def test_stored_metrics_keep_the_cards_comfyui_runs_on(ssh_client):
+    # The scheduler reads stored metrics (no include_placement), so the ComfyUI cards must survive there.
+    manager, _, fingerprint = ssh_client
+    manager.connect('remote', 'host', login(fingerprint))
+    manager.sessions['remote'].metrics['_compute_processes'] = {
+        54429: {'pid': 54429, 'process_name': 'python', 'cmdline': 'python /home/u/ComfyUI/main.py --port 8188',
+                'gpus': [{'index': 3, 'memory_used_mb': 386}]},
+        123: {'pid': 123, 'process_name': 'llama-server', 'cmdline': 'llama-server', 'gpus': [{'index': 0, 'memory_used_mb': 900}]},
+    }
+    stored = manager.overlay('remote', {'comfyui': {'status': 'online'}})
+    assert stored['comfyui']['gpu_indices'] == [3]
+    assert 'other_processes' not in stored['gpus'][0]
+
+
 def test_ssh_maps_llamacpp_model_to_lmstudio_engine_across_gpus(ssh_client):
     manager, _, fingerprint = ssh_client
     manager.connect('remote', 'host', login(fingerprint))

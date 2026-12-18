@@ -19,6 +19,7 @@ from .placement import (
     build_lmstudio_gpu_config,
     normalize_lmstudio_gpu_config,
     normalize_lmstudio_load_config,
+    rest_lmstudio_load_config,
     sort_comfyui_models,
 )
 from .comfyui_guard import (
@@ -30,7 +31,7 @@ from .comfyui_guard import (
     select_best_comfyui_gpu,
 )
 from .context_guard import clamp_max_tokens, estimate_prompt_tokens
-from .runtimes import ExecutionUncertain, MtpPrerequisiteError, apply_openai_reasoning_controls
+from .runtimes import ExecutionUncertain, MtpPrerequisiteError, apply_openai_reasoning_controls, iter_stream_lines
 from .vram_handoff import estimate_idle_llama_vram_by_gpu, maybe_handoff_vram
 
 _UNSET = object()
@@ -314,6 +315,13 @@ def lmstudio_inventory(
                     entry['load_config'] = detail['load_config']
                 if detail and detail.get('model_path'):
                     model_paths[inst_id] = detail['model_path']
+            if 'load_config' not in entry:
+                # Without SDK details (e.g. a remote LM Studio app) the REST inventory still reports the loaded
+                # context; the scheduler needs it, or it assumes the catalog maximum and sends prompts LM Studio
+                # rejects ("exceeds the available context size").
+                rest_cfg = rest_lmstudio_load_config(instance.get('config'))
+                if rest_cfg:
+                    entry['load_config'] = rest_cfg
             loaded.append(entry)
     if gpu_processes is not _UNSET:
         loaded = attach_lmstudio_observations(loaded, gpu_processes, model_paths, matched_pids=matched_pids)
@@ -565,7 +573,7 @@ def generate_lmstudio(client, job, report, *, cache_prompt: bool | None = None, 
             if response.is_error:
                 response.read()  # buffer the error body so the agent can report its detail
             response.raise_for_status()
-            for line in response.iter_lines():
+            for line in iter_stream_lines(response):
                 if time.monotonic() - started > timeout_s:
                     raise ExecutionUncertain('LM Studio 超過執行時間，保留工作槽。')
                 if not line.startswith('data:'):
@@ -1370,6 +1378,9 @@ def build_comfyui_txt2img_workflow(
                 'vae': vae_ref,
                 'tile_size': 512,
                 'overlap': 64,
+                # Required by current ComfyUI (used only by video VAEs); older versions ignore extra inputs.
+                'temporal_size': 64,
+                'temporal_overlap': 8,
             },
         }
     else:

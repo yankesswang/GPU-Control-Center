@@ -25,6 +25,7 @@ def worker_environment(node):
         'VLLM_API_KEY',
         'VLLM_URL',
         'LLAMACPP_API_KEY',
+        'GCC_INSTANCE_API_KEY',
         'LLAMACPP_URL',
         'GCC_SSH_KNOWN_HOSTS',
         'GCC_SSH_PRIVATE_KEY_PATH',
@@ -34,11 +35,12 @@ def worker_environment(node):
                NODE_ID=node.id, GCC_REMOTE_CONFIG=json.dumps({'name': node.name, 'host': getattr(node, 'connection_host', None), 'services': node.connection_services}))
     for provider in ('lmstudio', 'ollama', 'comfyui', 'vllm', 'llamacpp'):
         env[provider.upper() + '_URL'] = node.connection_services.get(provider, 'http://127.0.0.1:1')
-    if 'llamacpp' in (node.connection_services or {}):
-        # Authenticates to the router GCC may start on this host; a keyless llama-server ignores it.
-        key = llamacpp_router_key(node.id)
-        if key:
-            env['LLAMACPP_API_KEY'] = key
+    key = llamacpp_router_key(node.id)
+    if key:
+        # Authenticates to the llama-server instances GCC starts on this host.
+        env['GCC_INSTANCE_API_KEY'] = key
+        if 'llamacpp' in (node.connection_services or {}):
+            env['LLAMACPP_API_KEY'] = key  # A keyless llama-server ignores it.
     return env
 
 

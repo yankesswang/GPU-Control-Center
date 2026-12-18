@@ -13,7 +13,7 @@ from typing import Any, Callable
 import httpx
 
 from .context_guard import clamp_max_tokens, estimate_prompt_tokens
-from .runtimes import ExecutionUncertain, apply_openai_reasoning_controls
+from .runtimes import EndpointUnreachable, ExecutionUncertain, apply_openai_reasoning_controls, iter_stream_lines
 
 
 def _positive_int(val: Any) -> int | None:
@@ -470,8 +470,17 @@ def generate_openai_compat(
     cached_tokens: int | None = None
     started = last = time.monotonic()
     first_token_at: float | None = None
+    engine_prompt_ms: float | None = None
     done = False
     cancel = False
+
+    def _note_engine_timings(raw: Any) -> None:
+        # llama.cpp reports its own prefill time; other OpenAI-compatible engines leave this unset.
+        nonlocal engine_prompt_ms
+        if isinstance(raw, dict):
+            value = raw.get('prompt_ms')
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
+                engine_prompt_ms = round(float(value), 1)
 
     def _consume_response(req_payload: dict[str, Any]) -> bool:
         nonlocal text, thinking, finish_reason, chunks, prompt_tokens, completion_tokens, cached_tokens, last, first_token_at, done, cancel
@@ -508,10 +517,11 @@ def generate_openai_compat(
                 prompt_tokens, completion_tokens, cached_tokens = _extract_usage(
                     part.get('usage'), prompt_tokens, completion_tokens, cached_tokens, part.get('timings')
                 )
+                _note_engine_timings(part.get('timings'))
                 done = True
                 return True
 
-            for line in response.iter_lines():
+            for line in iter_stream_lines(response):
                 if time.monotonic() - started > timeout_s:
                     raise ExecutionUncertain(f'{label} 超過執行時間，保留工作槽。')
                 if not line or not line.startswith('data:'):
@@ -548,6 +558,7 @@ def generate_openai_compat(
                 prompt_tokens, completion_tokens, cached_tokens = _extract_usage(
                     part.get('usage'), prompt_tokens, completion_tokens, cached_tokens, part.get('timings')
                 )
+                _note_engine_timings(part.get('timings'))
                 if time.monotonic() - last > 0.5:
                     ack_mid = report(
                         status='running',
@@ -567,6 +578,11 @@ def generate_openai_compat(
         if not handled:
             retry_payload = {k: v for k, v in payload.items() if k != 'stream_options'}
             _consume_response(retry_payload)
+    except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+        # No connection, so the request never left: fail now instead of holding the slot as unknown.
+        raise EndpointUnreachable(
+            f'{label} 無法連線至 {client.base_url}（{type(exc).__name__}），請求未送出。'
+        ) from exc
     except (httpx.RequestError, ValueError, KeyError, TypeError) as exc:
         raise ExecutionUncertain(f'{label} 串流中斷，無法確認推論已停止。') from exc
 
@@ -603,11 +619,15 @@ def generate_openai_compat(
         'tokens_generated': completion_tokens,
         'total_duration_ms': round(elapsed_s * 1000),
         'ttft_ms': round((first_token_at - started) * 1000, 1) if first_token_at is not None else round(elapsed_s * 1000, 1),
+        # False when no output token arrived and `ttft_ms` is only the total elapsed time.
+        'ttft_measured': first_token_at is not None,
         'tokens_per_second': tokens_per_second,
         'residency_policy': f'managed_by_{runtime_name}',
     }
     if final_tool_calls:
         result['tool_calls'] = final_tool_calls
+    if engine_prompt_ms is not None:
+        result['engine_prompt_eval_ms'] = engine_prompt_ms
     if cached_tokens is not None:
         result['cached_tokens'] = cached_tokens
         if isinstance(prompt_tokens, int) and prompt_tokens > 0:

@@ -135,6 +135,23 @@ def test_lmstudio_discovery_does_not_invent_memory_usage():
     assert state['loaded_models'][0] == {'name':'test','instance_id':'real-instance-id','size_bytes':None,'vram_bytes':None}
 
 
+def test_lmstudio_rest_loaded_context_reaches_scheduler_limits():
+    # A remote LM Studio app without SDK details (Emily-PC, 2026-12-15): the REST config is the only place the
+    # loaded context appears; without it the scheduler assumed the 262144 catalog maximum.
+    from app.context_guard import extract_node_model_context_limits
+    body = {'models': [{'key': 'test', 'type': 'llm', 'max_context_length': 262144, 'loaded_instances': [{
+        'id': 'real-instance-id',
+        'config': {'context_length': 16384, 'parallel': 4, 'flash_attention': True, 'eval_batch_size': 2048},
+    }]}]}
+    with client_for(lambda r: httpx.Response(200, json=body)) as client:
+        catalog, state = lmstudio_inventory(client)
+    assert state['loaded_models'][0]['load_config'] == {
+        'context_length': 16384, 'eval_batch_size': 2048, 'flash_attention': True,
+    }
+    warm, catalog_max = extract_node_model_context_limits({'lmstudio': state}, catalog)
+    assert warm == {'lmstudio:test': 16384} and catalog_max == {'lmstudio:test': 262144}
+
+
 def test_lmstudio_stream_requires_done_and_keeps_model_resident():
     calls, reports = [], []
     def handler(request):
@@ -734,6 +751,39 @@ def test_comfyui_proc_paths_and_multi_gpu_attachment():
     ]
     # GPU 1 only has CUDA context overhead (386 MiB, torch_vram_total=0) and should not claim the model.
     assert 'models' not in gpus[1]['other_processes'][0]
+
+
+def test_comfyui_restricted_to_one_gpu_maps_its_device_zero_to_the_physical_gpu():
+    # z890: ComfyUI runs with CUDA_VISIBLE_DEVICES=3, so it reports its models on cuda:0.
+    procs = {
+        103592: {
+            'pid': 103592,
+            'process_name': '.venv/bin/python',
+            'cmdline': '.venv/bin/python main.py --listen 0.0.0.0 --port 8188',
+            'cwd': '/home/u/ComfyUI',
+            'paths': set(),
+            'gpus': [{'index': 3, 'memory_used_mb': 23106.0}],
+        }
+    }
+    comfy_snap = {
+        'status': 'online',
+        'loaded_models_telemetry': 'online',
+        'devices': [{'index': 0, 'torch_vram_total': 33554432, 'torch_vram_free': 17837004}],
+        'active_models': [
+            {'name': 'minimax_h3_image.safetensors', 'role': 'diffusion', 'gpu_index': 0,
+             'vram_bytes': 20972723228, 'memory_source': 'comfyui_internal'},
+            {'name': 'minimax_h3_image_vae.safetensors', 'role': 'vae', 'gpu_index': 0,
+             'vram_bytes': 939681164, 'memory_source': 'comfyui_internal'},
+        ],
+    }
+    gpus = [{'index': i, 'name': 'RTX 4090'} for i in range(4)]
+    attach_gpu_other_processes(gpus, procs, comfyui=comfy_snap, comfyui_url='http://10.0.0.5:8188')
+    comfy_row = gpus[3]['other_processes'][0]
+    assert comfy_row['category'] == 'comfyui'
+    assert [m['name'] for m in comfy_row['models']] == ['minimax_h3_image.safetensors', 'minimax_h3_image_vae.safetensors']
+    assert all(m['gpu_index'] == 3 for m in comfy_row['models'])
+    # The shared snapshot keeps ComfyUI's own numbering.
+    assert comfy_snap['active_models'][0]['gpu_index'] == 0
 
 
 def test_comfyui_internal_vram_telemetry_merges_and_routes_per_gpu():
