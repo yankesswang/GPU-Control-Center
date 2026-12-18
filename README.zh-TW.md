@@ -149,7 +149,7 @@ img = client.images.generate(model="comfyui:auto", prompt="minimalist dark works
   - 直接納管既有 **Ollama**、**LM Studio**（含 Agent 直接管理 `llama-server` GGUF 推論）、**ComfyUI**、**vLLM** 與 **llama.cpp**，支援 **Linux**、**macOS Apple Silicon** 與 **Windows**；內建零安裝區網探測、**持久化 Ed25519 SSH Key 遠端遙測**、拖曳指定 GPU 載入、安全的**磁碟與模型檔案空間清理**、選用**協作式 VRAM 交接（`AUTO_VRAM_HANDOFF=true`）**與每主機 `scrypt` 操作密碼鎖。
 - **真實時間電價帳單、自架省錢 ROI 與 Grafana**：
   - **彈性電價引擎**：支援單一固定電價、台電 6 級累進、2/3 段時間電價（TOU），內建 `TW / US / EU / UK / JP / CN` 預設方案、基本月費、稅率、7×24 熱力圖、逐卡／逐模型成本歸因與 CSV 匯出。
-  - **實測電費 vs. 雲端 API 省錢試算**：自動彙整區間內完成的本機 LLM tokens、embeddings 與 ComfyUI 生圖數量，對照透明可調的 USD 雲端參考費率（`CLOUD_REF_*`），於監控面板與 MCP `get_energy_analytics` 即時呈現淨省金額與節省倍率。
+  - **實測電費 vs. 雲端 API 省錢試算**：自動彙整區間內完成的本機 LLM tokens、embeddings 與 ComfyUI 生圖數量，對照可在電價設定中選擇範本（OpenAI／Anthropic／Google 官方定價）或自訂的 USD 雲端參考費率，於監控面板與 MCP `get_energy_analytics` 即時呈現淨省金額與節省倍率。
   - **Prometheus `/metrics` ＋ 開箱即用 Grafana 儀表板**：直接匯入 [`deploy/grafana/dashboard.json`](deploy/grafana/dashboard.json) 即可上線監控。
 
 ---
@@ -386,7 +386,7 @@ WEB_AUTH_TTL_SECONDS=43200
 - **每主機單一受管工作槽（1 slot per host）**：確保模型載卸與推論互斥，不宣稱硬性 VRAM 預留或多槽併發塞卡。
 - **選用協作式 VRAM 交接（`AUTO_VRAM_HANDOFF=true`）**：預設關閉；僅在閒置時協助 Ollama 與 ComfyUI 讓出顯存，絕不中斷執行中的 ComfyUI 佇列。
 - **主機回應性保護與有界閒置回收**：RAM / Linux PSI / 逐卡 VRAM / 顯示輸出卡 / 高溫保護與安全關閉（fail-closed）回收機制僅延後新派工或卸載閒置受管模型，不強殺執行中任務或外部程序。
-- **雲端 API 省錢 ROI 為參考估算**：依實際完成的本機 tokens 與生圖張數對照透明可調的 USD 參考費率（`CLOUD_REF_*`），預設排除維護與模擬任務。
+- **雲端 API 省錢 ROI 為參考估算**：依實際完成的本機 tokens 與生圖張數對照電價設定中可調整的 USD 參考費率，預設排除維護與模擬任務。
 - **模擬模式明確標記**：Demo 模式一律標註 `simulated: true`。
 - **Linux 安全關機**：請一律使用 `./scripts/stop.sh`（`make down`），切勿重啟共用 Docker daemon。
 

@@ -149,7 +149,7 @@ img = client.images.generate(model="comfyui:auto", prompt="minimalist dark works
   - Connects to existing **Ollama**, **LM Studio** (+ direct agent-managed `llama-server` GGUF execution), **ComfyUI**, **vLLM**, and **llama.cpp** across **Linux**, **macOS Apple Silicon**, and **Windows** — with zero-install LAN auto-discovery, persistent **Ed25519 SSH Key remote telemetry**, drag-to-GPU placement for LM Studio & ComfyUI, safe **disk & model file storage cleanup**, opt-in **Cooperative VRAM Handoff (`AUTO_VRAM_HANDOFF=true`)**, and per-host `scrypt` operation passwords.
 - **Real Electricity Billing, Cloud Savings ROI & Grafana**:
   - **Flexible tariff engine**: Flat, 6-tier Progressive Block, and 2/3-tier Time-of-Use (TOU) with regional presets (`TW / US / EU / UK / JP / CN`), standing charges, VAT, 7×24 heatmaps, per-GPU/per-model attribution, and CSV export.
-  - **Local Electricity vs. Cloud API Savings ROI**: Automatically compares completed local LLM tokens, embeddings, and ComfyUI images against transparent, configurable USD reference API rates (`CLOUD_REF_*`) right in the Monitor workspace and MCP `get_energy_analytics`.
+  - **Local Electricity vs. Cloud API Savings ROI**: Automatically compares completed local LLM tokens, embeddings, and ComfyUI images against USD reference API rates chosen in the tariff dialog (OpenAI / Anthropic / Google list-price presets, or custom) right in the Monitor workspace and MCP `get_energy_analytics`.
   - **Prometheus `/metrics` + Ready-to-Import Grafana Dashboard**: Import [`deploy/grafana/dashboard.json`](deploy/grafana/dashboard.json) directly into Grafana.
 
 ---
@@ -388,7 +388,7 @@ We are upfront about what GPU Control Center guarantees — and what it does **n
 - **One managed slot per host**: Grants **1 active slot per compute host** for clean mutual exclusion around model loads/unloads and inference; does **not** claim hard VRAM reservation or multi-slot packing.
 - **Cooperative VRAM Handoff (`AUTO_VRAM_HANDOFF=true`)**: Opt-in best-effort idle eviction between Ollama and ComfyUI; never interrupts an active ComfyUI queue.
 - **Host guards & bounded idle recovery**: Admission guards (RAM, Linux PSI, per-card VRAM, display-GPU, thermal) and fail-closed idle recovery protect host stability without killing running jobs or unmanaged external processes.
-- **Cloud Savings ROI is an estimate**: Compares recorded local tokens and images against transparent, configurable USD reference API rates (`CLOUD_REF_*`), excluding maintenance and simulated runs by default.
+- **Cloud Savings ROI is an estimate**: Compares recorded local tokens and images against USD reference API rates set in the tariff dialog, excluding maintenance and simulated runs by default.
 - **Simulated Demo Mode**: Always explicitly marked `simulated: true`.
 - **Safe Linux shutdown**: Always stop with `./scripts/stop.sh` (`make down`); never restart a shared Docker daemon.
 

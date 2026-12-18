@@ -51,7 +51,7 @@ flowchart TD
 | :--- | :--- | :--- | :--- |
 | `dkol:minimax`（原生獨立 `systemd-run` 行程，非控制操作） | **單卡綁定（GPU-pinned）** | `0`, `1`, … | 只要主機無獨占任務、尚有健康空閒 GPU 且系統 RAM 足夠，可每卡並行 1 筆 |
 | 本機多卡 CUDA 上由 Agent 管理的直接 llama-server 推論 | **單卡綁定（GPU-pinned）** | `0`, `1`, … | 同一模型可在每張有足夠 VRAM 的空閒卡上各跑 1 筆，每卡重用自己的模型副本 |
-| 遠端多卡主機（無 LM Studio App，由 GCC 從 SSD 直接執行）的 `lmstudio:` 推論 | **單卡綁定（GPU-pinned）** | `0`, `1`, … | 與本機相同：放得進單卡的模型每卡各一份副本，不切層分散；同一主機 llama.cpp router 的請求只與副本競爭 VRAM，可同時執行 |
+| 遠端主機（無 LM Studio App，由 GCC 從 SSD 直接執行）的 `lmstudio:` / `llamacpp:` 推論與 embedding | **實例放置（instance）** | `0`, `1`, …（跨卡實例為第一張卡） | 所有模型由同一套放置演算法決定在哪張卡起實例（見 3.1.1）；一張卡可同時放多個模型，由顯存決定 |
 | `dkol:qwen`（單筆需 `MemoryMax=28G` 系統記憶體） | **主機獨占（Host-exclusive）** | `NULL` | 需等主機上所有活躍任務結束（`holders == 0`），執行期間阻擋全機其他任務 |
 | 共用 Ollama / LM Studio / vLLM / llama.cpp / ComfyUI 與控制操作 | **主機槽** | `NULL` | 預設主機獨占，已載入且回報多個推論槽的 LLM 可併行同模型請求 |
 
@@ -65,11 +65,45 @@ flowchart TD
    4. **GPU 編號較小**（`index`）
 3. 認領時將 `assigned_gpu_index` 寫入資料庫，並從 `node.metrics.gpus` 解析該卡的 `uuid` 回傳為 `assigned_gpu_uuid`。Host Agent 啟動子行程時注入 `CUDA_DEVICE_ORDER=PCI_BUS_ID` 與 `CUDA_VISIBLE_DEVICES=<GPU_UUID>`，避免 PCI 與 CUDA 編號不一致。
 
-直接 llama-server 依請求的輸入、完整輸出預算與 `num_ctx` 估算單卡顯存。排程優先重用 context 足夠的副本，其次在合格空卡載入新副本。顯存不足時可量化 KV cache，仍無法單卡執行時走原有的主機槽與自適應載入流程。Agent 在主機無執行任務且副本閒置滿 120 秒時回收副本。
+直接 llama-server 依請求的輸入、完整輸出預算與 `num_ctx` 估算單卡顯存。Agent 在主機無執行任務且副本閒置滿 120 秒時回收本機副本。
 
-遠端多卡主機的副本由中央 API 經 SSH 在指定 GPU 啟動（`remote_llama_router.py` 的 `instance_load` + `replica`）。已有副本的模型在副本全忙時排隊等副本槽，不會退回 router 再載入一份跨全部卡片的拷貝。冷載入時若剩餘 VRAM 不足、但 router 閒置且其模型佔用的顯存可回收，排程在 `replica_load_config.reclaim_router` 標記，Agent 先卸載 router 模型再載入副本；每卡另保留 512 MiB 給 router 的小模型（它們分散在所有卡上，每卡佔用很少）。遠端副本目前不會自動閒置回收。
+#### 3.1.1 實例放置（`scheduler/instances.py`）
 
-llama.cpp router 的常駐模型上限（`--models-max`）依 GPU 總顯存計算：每個模型以「權重 ×2.5 + 1 GiB」估算，從最大的開始累加，最壞情況全部同時常駐也不超過總顯存 90%。排程器從 router `/props` 讀取 `max_instances`；router 已滿時載入新模型會判為 `cold_evict`（需先卸載常駐模型），即使顯存仍有餘裕。遠端 router 已載入的 `llamacpp:X` 也視為 `lmstudio:X` 的熱模型。
+實例 = 一個 llama-server 行程，在一組 GPU 上服務一個 GGUF 檔（放得進單卡就只用一張卡）。每個模型都走同一套規則，沒有依模型或依 runtime 的特例：
+
+1. **閒置熱實例**：該模型有閒置實例、且每槽 context 足夠，就交給它。
+2. **分散**：否則在放得下的卡上新起一份實例，同時湧入的請求分到多張卡並行，而不是在同一張卡上排隊。一張卡可同時放多個模型的實例；能不能放，看「該卡回報的已用顯存 ＋ 已指派到該卡但尚未回報的載入（依 `runtime_state.instance_config` 估算）＋ 固定保留（1 GiB，顯示卡 2.5 GiB）」。
+3. **批次**：沒有空間再放一份時，交給有空槽的忙碌實例。
+4. **驅逐**：該模型在主機上完全沒有可用實例時，可以在一張卡上卸載其他模型的**閒置**實例來騰出空間（`replica_load_config.evict`，Agent 先卸載再載入）。忙碌實例與操作員手動載入的實例不會被驅逐。已有實例的模型只等自己的槽，兩個模型不會輪流互相驅逐。
+5. **跨卡**：在遠端實例主機上，連空卡都放不下的模型，選可用顯存足夠的最少張卡（`replica_load_config.gpu_indices`）。
+
+槽數與 KV 量化依顯存挑選：優先多槽（最多 `GCC_REPLICA_PARALLEL_SLOTS`，預設 4），KV 依序試 f16、q8_0，最後才用單槽 q4_0。操作員手動載入的實例視同該模型的熱實例：閒置時優先使用，有空槽時排在「分散」之後。
+
+遠端主機沒有 LM Studio App 時，模型只透過這些實例服務，GCC 不再啟動 llama.cpp router。`llamacpp:X` 與 `lmstudio:X` 是同一個檔案，共用同一批實例。實例由中央 API 經 SSH 啟停（`remote_llama_router.py` 的 `instance_load` / `instance_unload`）；舊版留下的 router 由 `runtime_autostart` 以 `router_stop` 停掉一次（只停 GCC 自己啟動的那個），並移除它註冊的 `llamacpp` 服務網址。推論請求只能在自己被指派的卡上載入實例，也只能在那張卡上卸載沒有活躍任務的其他模型實例。
+
+遠端實例由中央 API 每 30 秒檢查一次閒置（`remote_replica_reclaim.py`）：以「模型 × 第一張卡」為單位，該卡上沒有這個模型（`lmstudio:X` 或 `llamacpp:X`）的活躍任務，且超過 `GCC_REMOTE_REPLICA_IDLE_S`（預設 300 秒，0 為停用）沒有這個模型的請求開始或結束，就經 SSH 卸載。同卡上其他模型的請求不會讓它常駐。檢查與卸載期間鎖住該主機的列，認領請求不會被派到正在停止的實例。操作員手動載入的實例不會被回收。
+
+遠端主機的 Agent 預設一次只認領一筆工作。實例請求與綁定 GPU 的操作員實例請求不佔那一筆名額（後者的派送決策帶 `shares_host: true`），實際併行上限由排程決定（每個實例依自己的槽數）。
+
+遠端實例的 `--ctx-size` 為「每槽 context × 槽數」（slots 共用一個 unified KV pool），與排程的顯存估算及本機副本一致；遠端實例回報的 `load_config.context_length` 為每槽可用的 context。
+
+#### 3.1.2 ComfyUI：綁在自己卡上的行程
+
+ComfyUI 行程跑在哪幾張卡，從每張 GPU 的行程清單（`other_processes` 中 `category = comfyui`）判斷；SSH 監控的主機把取樣到的卡存在 `comfyui.gpu_indices`（儲存的 metrics 不含行程清單）；單卡主機就是那張卡。知道卡的時候：
+
+- 生圖任務只佔 ComfyUI 的卡，不是整台主機。同主機其他卡上的 LLM 實例照常接單；同一張卡能不能共用，由顯存決定。派送決策帶 `shares_host: true`，Agent 不把它當成獨占。
+- 同一個 ComfyUI 一次只跑一筆生圖（它本身的佇列是序列的）。ComfyUI 卡上有其他綁卡任務，或主機上有位置不明的任務時，生圖等待。
+- 溫度、顯示卡與顯存保護只看 ComfyUI 的卡；`external_inference_busy`（ComfyUI 正在算）不再擋其他卡上的 LLM 實例。
+- 生圖送出前，ComfyUI 卡要有足夠顯存：可用顯存（扣掉載入中的實例）加上 ComfyUI 已持有可重用的顯存，至少 `GCC_COMFYUI_MIN_FREE_MB`（預設 5120 MiB，約是實測生圖時 ComfyUI 留在卡上的用量；其餘由 ComfyUI 卸到 RAM）。不夠時以 `vram_cold_load_guard` 等待，不會送出後才顯存不足。ComfyUI 自己的快取占滿、或可協調交接顯存時不擋。
+- 佇列中有這台能跑的生圖時，主機若還有其他卡，ComfyUI 卡不再放新的 LLM 請求（`comfy_cards_reserved`），讓那張卡上的實例跑完；遠端主機上這些卡的閒置實例立即卸載（`remote_replica_reclaim`，不等 idle 時間）。單卡主機不保留，以免 LLM 完全停擺。
+
+不知道卡（多卡主機、看不到 ComfyUI 行程）時，維持原本的整機任務規則。
+
+#### 3.1.3 只有這台能做的工作優先（`dispatch._prefer_work_only_this_host_can_run`）
+
+主機認領時，若佇列裡有可在此執行、而且沒有其他在線主機能做的工作（能力只在這台，或指定這台），就先做這些；其他主機也能做的工作留給其他主機。例外：模型操作不受影響；優先權等級（含等待後升級）較高的工作不會被擋。這條規則只在稀缺工作此刻可執行時生效，所以那些工作做完或被擋住時，主機照常接其他工作。
+
+使用者自己執行、處於 router 模式的 llama.cpp server（`llamacpp` runtime）仍照舊支援：排程器從 `/props` 讀取 `max_instances`，router 已滿時載入新模型判為 `cold_evict`。它的模型只算 `llamacpp:X` 的熱模型，不會當成 `lmstudio:X`。
 
 ### 3.2 並發安全與防重入
 - `/claim` 交易一開始以 `SELECT ... FOR UPDATE` 鎖住 `Node` 列，確保同主機兩個執行緒同時認領時嚴格串行，不會把同一張 GPU 分配給兩筆任務。
@@ -123,6 +157,12 @@ $$\text{RAM}_{\text{projected}} = \text{RAM}_{\text{avail}} - \sum_{\substack{h 
 
 $$S_{\text{control}} = 100.0 + \text{priority} + \frac{\text{wait\_s}}{\max(1, \text{aging\_interval\_s})}$$
 
+**手動卸載走獨立通道**（`backend/app/manual_unload.py`）：從介面或 API 送出的卸載（不含排程器自己產生的資源回收）不參與上面的評分，也不需要空的推論執行槽。
+
+- 主機忙碌或維護中都會接受；同一主機、同一模型重複送出只保留一筆。
+- Agent 每次領工作時先檢查這條通道。執行槽滿了，agent 仍會每 2 秒帶 `X-GCC-Claim: manual-unload` 詢問一次。卸載執行時不佔 worker 槽。
+- 若該模型在這台主機上還有 job 在跑（`comfyui:*` 涵蓋所有 ComfyUI job），卸載會先等這些 job 結束。等待期間，這台主機不再派新 job 給該模型（阻擋原因 `model_unloading`），其他主機與其他模型不受影響。
+
 ### 5.2 一般推論與生圖任務
 總分拆分為**任務急迫與公平（$S_{\text{task}}$）**與**節點適配度（$S_{\text{node\_fit}}$）**兩部分：
 
@@ -168,6 +208,22 @@ $$S_{\text{node\_fit}} = T_{\text{warm}} + T_{\text{cache}} + T_{\text{compute}}
 
 ---
 
+### 5.4 優先級分層（Band）與換手保護（Drain）
+
+候選任務排序鍵為 `(控制任務優先, −effective_band, −S_total, created_at, id)`：**層級嚴格優先**，同層才比加權總分。佇列預覽（`/api/scheduler/state`）與 `explain` 的 `queue_rank` 使用同一排序鍵。
+
+| Band | `priority` |
+| :--- | :--- |
+| `high` | 8–10 |
+| `normal` | 4–7 |
+| `low` | 0–3 |
+
+- Band 只由 `priority` 決定，SLA 只影響同層分數。送單端以 body `priority` 或 header `X-GCC-Priority` 指定。
+- **防飢餓**：`low` 等待超過 `band_promote_after_s`（預設 600 秒）晉升為 `normal`，不會晉升到 `high`。
+- **不中斷**：執行中任務一律跑完；高優先任務在槽位釋放後的下一次認領優先取得。
+- **換手保護（`drain`）**：高優先任務 H 在某主機只因 `slot_occupied` 或可由該主機自行釋放的資源保護（`vram_cold_load_guard`、`ram_pressure_guard`、`ram_headroom_guard`、`memory_stall_guard`）而無法執行、沒有其他主機能立即執行、且已等待 `drain_after_s`（預設 10 秒）時，在 H 適配度最高的那一台主機上，停止開始層級低於 H 的新任務（blocker `drain_for_higher_priority`）。執行中的任務照常完成；主機閒置後由 H 取得槽位，或經自動資源回收釋放記憶體後取得。單卡任務只限制 H 所選的那張卡。等待超過 `drain_after_s + drain_max_s`（預設 900 秒）即解除，避免主機長期閒置。每次認領都重新計算，不儲存狀態，並記錄 `action='drain'` 決策。
+- `strict_priority_bands=false` 時回到純加權排序，且不做 drain。
+
 ## 6. Stage 3：多機路由、溢流、降級與自動資源回收
 
 ### 6.1 本機與遠端之間的讓位（`yield`）與自動溢流（Overflow）
@@ -181,6 +237,12 @@ $$S_{\text{node\_fit}} = T_{\text{warm}} + T_{\text{cache}} + T_{\text{compute}}
 ### 6.2 跨引擎選型與備援模型降級（`fallback_models`）
 - 若任務帶有 `candidate_models`（例如不指定引擎的裸模型名），同一主機內依序比對：`熔斷未開 > 非顯存阻擋 > 熱命中 > 顯存容納 > 符合 default_runtime > 實測 tok/s 較快`。
 - 若任務帶有 `fallback_models`，僅在**「其他所有空閒主機都無法跑主模型」**且本機僅因 `unsupported_capability`、`model_circuit_open` 或 `vram_cold_load_guard` 受阻時，才自動降級改跑備援模型，並記錄 `fallback` 決策。
+
+### 6.2.1 模型載入失敗自動改派（`load_failover.py`）
+- 文字推論任務回報失敗、且訊息是模型載入失敗（`Failed to load model`、`unknown model architecture`、`error loading model`、`requires more system memory` 等，或 `error_code=model_load_failed`）時，API **不結束任務**：把 `(主機, 模型)` 記進 `parameters.load_failed_targets`，任務重回 `queued`。
+- 改派候選：原模型在其他主機、原有 `candidate_models`，再加上**同模型在其他文字引擎**（例如 `lmstudio:qwen3.8-27b` 失敗可改跑 `llamacpp:qwen3.8-27b`；載入失敗後才放寬明確指定的引擎前綴）。評估時已失敗的組合視為 `unsupported_capability`。
+- 失敗的 `(主機, 模型)` 也對**其他任務**封鎖 5 分鐘，或在該組合完成任何一筆任務時解除，避免一個壞掉的引擎逐一燒掉整個佇列。
+- 全部候選都失敗（或已改派 4 次以上）才標記 `failed`，錯誤訊息列出每一次嘗試，`runtime_state.error_code=model_load_failed`。模型控制、刪除、資源回收任務不適用。
 
 ### 6.3 自動資源回收（`_schedule_resource_recovery`）
 當原生本機完全空閒（`ready_slot = true`、無外部 ComfyUI 排隊、GPU 使用率 ≤ 20%）、卻有排隊任務因資源保護（RAM / PSI / VRAM / Display）卡單，且無其他主機可代跑時：
@@ -199,8 +261,21 @@ $$S_{\text{node\_fit}} = T_{\text{warm}} + T_{\text{cache}} + T_{\text{compute}}
 1. 每個執行中任務持有 **30 秒租約**，由 Agent 的獨立 `pulse` 執行緒每 5 秒續約。
 2. 租約過期未續約 → 狀態轉為 `unknown`（不自動重送，避免重複執行造成副作用）。
 3. 若任務停在 `unknown` 超過 `GCC_UNKNOWN_STALE_SECONDS`（預設 **300 秒**，節點離線時寬限至 **600 秒**）且 Agent 仍未回報 → 系統自動將其結案為 `failed`（若曾請求取消則為 `cancelled`）並釋放節點／GPU 插槽，防止殭屍任務永久鎖死主機。
+4. **遙測提早釋放**（`backend/app/idle_release.py`，在第 3 步之前執行，`GCC_UNKNOWN_IDLE_RELEASE=false` 可關閉）：Agent 自己中斷串流（例如超過 `timeout_seconds`）時無法證明推論已停止，任務會進入 `unknown`。若主機硬體遙測能直接證明 GPU 已回到待機，就不必等 300 秒，立即結案為 `failed`（或 `cancelled`）並在事件中記下證據。以下**全部**成立才釋放，否則照第 3 步等待：
+   - 是已進入 `generating` 階段的 LLM 文字推論：排除 `model_action`、資源回收、生圖、ComfyUI、Digital KOL 與 embedding。載入權重時 GPU 也接近閒置，不能以此判斷。
+   - 是該主機（單卡綁定時為該張卡）唯一的占用者。
+   - 任務執行期間至少有 3 筆取樣，且 GPU 功耗明顯高於待機。
+   - 轉為 `unknown` 之後連續 3 筆取樣（跨度 ≥ 8 秒，最新一筆在 20 秒內）都是：GPU 使用率 ≤ 2%，且功耗 ≤ min（待機基準 + 15W，執行時功耗中位數 × 0.6）。待機基準是該卡過去 24 小時功耗的第 5 百分位，至少需 60 筆樣本。
+   - 不能只看使用率：實測 RTX 4090 跑 27B 模型解碼時使用率只有約 10%，跟閒置時差不多；功耗則是生成時約 80W、待機約 20W。實測也確認 LM Studio 在用戶端斷線後 6 秒內就停止生成。
+5. **無進度看門狗**（`backend/app/stall_watch.py`，在第 4 步之前執行，`GCC_STALL_SECONDS` 預設 **900 秒**，設 0 關閉）：第 1 步的 `pulse` 不看生成進度，執行卡死時租約仍會一直續下去（曾觀察到三台主機的工作同時卡在 `generating` 約 10 小時）。中央 API 在每次「有進度」的回報記下時間（帶 `runtime_state`、訊息、進度增加或狀態變更；單純續約不算），存在 `runtime_state.last_progress_at`，公開的工作資料不顯示這個欄位。LLM 文字推論超過門檻沒有進度時改為 `unknown`，並標記 `runtime_state.stalled_at`；之後由第 4 步或第 3 步處理，不自動重送。被標記的任務，單純續約不會恢復成 `running`，真正的進度回報才會。
 
 ---
+
+### 7.1 推論端點無法連線（`endpoint_unreachable`）
+
+- 連線階段失敗（`httpx.ConnectError` / `ConnectTimeout`）代表請求從未送出，推論端不可能仍在執行。Agent 拋出 `EndpointUnreachable`，直接回報 `failed`（`runtime_state.error_code = 'endpoint_unreachable'`），立即釋放工作槽，不進入 `unknown` 與 300 秒保留。
+- 這類失敗不計入節點與模型熔斷器的連續失敗次數：它反映的是網路路徑（防火牆、綁定位址、程序已停止），不是主機推論失敗。
+- 遠端多卡主機的每卡副本在主機端以 SSH 確認就緒；中央端的遠端 worker 另外從自身（請求實際來源）以 TCP 連線探測副本埠號，無法連線者在回報中標記 `reachable: false`，排程不再把該卡作為副本目標。派送前 worker 也會再探測一次，失敗即以 `endpoint_unreachable` 結案並在訊息中提示檢查防火牆。
 
 ## 8. 除錯與可觀測性介面
 
@@ -210,3 +285,5 @@ $$S_{\text{node\_fit}} = T_{\text{warm}} + T_{\text{cache}} + T_{\text{compute}}
 | 模擬某模型／SLA／前綴會派去哪一台與各維度分數 | `POST /api/scheduler/simulate` | `simulate_dispatch` |
 | 解釋某筆排隊中任務在每台主機受阻的詳細原因 | `GET /api/jobs/{job_id}/explain` | `explain_wait` |
 | 查詢或調整策略模式與權重 | `GET/PUT /api/scheduler/policy` | — |
+| 每筆工作的排程時間線與基線統計（排隊、TTFT、完成、冷載入、SLO） | `GET /api/scheduler/timeline` | — |
+| 主機有認領請求卻未派工的原因（每台每 60 秒一筆彙總） | `GET /api/scheduler/decisions?action=blocked` | — |

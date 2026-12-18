@@ -13,7 +13,7 @@ GPU Control Center 堅持誠實說明系統的保證範圍，以及刻意**不�
 - **支援的回收範圍與遙測限制**：自動回收僅清除閒置 ComfyUI 快取並卸載 `/slots` 確認無處理中工作的本機 Agent 納管 `llama-server` 實例，遙測不明或不支援時一律採安全關閉（fail-closed）；外部 Ollama / LM Studio App / vLLM / llama.cpp 服務因缺乏獨佔閒置生命週期契約，不會自動卸載。準入保護與回收不會搬移執行中模型、不會中止現有工作或外部程序，也不保證新準入請求必定裝得下。
 - **磁碟與模型檔案管理**：點擊主機的「系統磁碟」可查看總容量、已使用與可用空間，以及按佔用大小排列的模型檔案（Linux 優先顯示實際配置的磁碟區塊；其他平台回報檔案大小；共享 Ollama blobs 使清單大小不等於保證可釋放空間）。原生 Agent 掃描 `LMSTUDIO_MODELS_DIR` 與 `COMFYUI_MODELS_DIR`，遠端主機透過已連線 SSH 工作階段掃描。刪除前需明確確認模型名稱、路徑與容量，經中央佇列在主機在線／已解鎖／閒置且該執行器模型已全數卸載時執行，並在 `unlink` 前再次驗證檔案身分（路徑、裝置、inode、大小與 mtime）；卸載 VRAM 絕不會刪除磁碟檔案。
 - **Ollama 常駐語意**：預設推論帶 `keep_alive=0`；經平台手動載入的模型維持 `keep_alive=-1` 直到卸載，生成結束後會核對 `/api/ps` 才釋放工作槽。
-- **雲端 API 省錢試算說明**：Monitor → 電費面板中的自架 ROI 卡片，係依據區間內真實完成的本機 tokens 與生圖張數，對照公開且可透過環境變數自訂的 USD 雲端參考費率（`CLOUD_REF_INPUT_USD_PER_1M`、`CLOUD_REF_OUTPUT_USD_PER_1M`、`CLOUD_REF_EMBED_USD_PER_1M`、`CLOUD_REF_IMAGE_USD_EACH` 與選用 `CLOUD_REF_FX_RATE`）估算；所有數據皆明確標註為估算值，並預設排除維護與模擬任務。
+- **雲端 API 省錢試算說明**：Monitor → 電費面板中的自架 ROI 卡片，係依據區間內真實完成的本機 tokens 與生圖張數，對照存於 `tariff_settings` 的 USD 雲端參考費率估算：可在電價設定選擇各家官方定價範本或自訂 LLM 輸入／輸出、Embedding、生圖單價與匯率（`CLOUD_REF_*` 環境變數只在首次建立設定時作為初始值）；所有數據皆明確標註為估算值，並預設排除維護與模擬任務。
 - **模擬模式明確標記**：預設 `ENABLE_DEMO=false`；Demo 模式（`./scripts/demo.sh`）的所有模擬節點、指標與任務執行皆明確標記 `simulated: true`。
 - **Linux 安全關機提醒**：請一律使用 `./scripts/stop.sh`（`make down`；僅需重啟前端時可加 `--web-only`）停止服務，`./scripts/start.sh` 在重建既有容器前亦會自動先呼叫 `./scripts/stop.sh`。部分 Linux 主機環境下 Docker daemon 直接送出停止訊號可能權限受限，**切勿重啟共用 Docker daemon**。
 
