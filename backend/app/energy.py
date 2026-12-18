@@ -9,7 +9,7 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import desc, func, inspect, select
+from sqlalchemy import desc, func, inspect, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from .config import demo_enabled
 from .models import (
@@ -38,8 +38,78 @@ MAX_SAMPLE_INTERVAL_S = 30.0
 DEFAULT_SAMPLE_INTERVAL_S = 4.0
 IDLE_UTIL_THRESHOLD = 5.0
 
-# Transparent reference cloud API rates (USD) for self-hosted vs. cloud ROI estimation.
-# Operators may override via env vars (CLOUD_REF_INPUT_USD_PER_1M, etc.).
+# Reference cloud API prices (USD) for the self-hosted vs. cloud savings estimate, from the
+# providers' official pricing pages, standard tier, short context, no caching or batch discount.
+# Checked 2026-12-18. The operator picks one in the tariff dialog and can edit every rate.
+# Anthropic has no embedding or image API, so its presets use OpenAI's for those two.
+CLOUD_REF_PRICES_CHECKED = '2026-12-18'
+CLOUD_REF_PRESETS: dict[str, dict[str, Any]] = {
+    'openai_frontier': {
+        'id': 'openai_frontier', 'provider': 'OpenAI',
+        'name_zh': 'OpenAI 旗艦（GPT-6.3 Astra）', 'name_en': 'OpenAI flagship (GPT-6.3 Astra)',
+        'description_zh': 'LLM GPT-6.3 Astra；Embedding text-embedding-3-large；生圖 GPT-Image-2 中畫質 1024²',
+        'description_en': 'LLM GPT-6.3 Astra; embedding text-embedding-3-large; image GPT-Image-2 medium 1024²',
+        'input_usd_per_1m': 8.0, 'output_usd_per_1m': 40.0, 'embed_usd_per_1m': 0.13, 'image_usd_each': 0.053,
+    },
+    'openai_mid': {
+        'id': 'openai_mid', 'provider': 'OpenAI',
+        'name_zh': 'OpenAI 中階（GPT-6.2 Sol）', 'name_en': 'OpenAI mid-tier (GPT-6.2 Sol)',
+        'description_zh': 'LLM GPT-6.2 Sol；Embedding text-embedding-3-small；生圖 GPT-Image-2 中畫質 1024²',
+        'description_en': 'LLM GPT-6.2 Sol; embedding text-embedding-3-small; image GPT-Image-2 medium 1024²',
+        'input_usd_per_1m': 2.0, 'output_usd_per_1m': 10.0, 'embed_usd_per_1m': 0.02, 'image_usd_each': 0.053,
+    },
+    'openai_small': {
+        'id': 'openai_small', 'provider': 'OpenAI',
+        'name_zh': 'OpenAI 小模型（GPT-6 Luna）', 'name_en': 'OpenAI small (GPT-6 Luna)',
+        'description_zh': 'LLM GPT-6 Luna；Embedding text-embedding-3-small；生圖 GPT-Image-2 低畫質 1024²',
+        'description_en': 'LLM GPT-6 Luna; embedding text-embedding-3-small; image GPT-Image-2 low 1024²',
+        'input_usd_per_1m': 0.10, 'output_usd_per_1m': 0.50, 'embed_usd_per_1m': 0.02, 'image_usd_each': 0.006,
+    },
+    'anthropic_opus': {
+        'id': 'anthropic_opus', 'provider': 'Anthropic',
+        'name_zh': 'Anthropic Claude Opus 5.5', 'name_en': 'Anthropic Claude Opus 5.5',
+        'description_zh': 'LLM Claude Opus 5.5；Anthropic 無 Embedding／生圖 API，沿用 OpenAI 中階價格',
+        'description_en': 'LLM Claude Opus 5.5; no Anthropic embedding/image API, OpenAI mid-tier rates used',
+        'input_usd_per_1m': 4.0, 'output_usd_per_1m': 20.0, 'embed_usd_per_1m': 0.02, 'image_usd_each': 0.053,
+    },
+    'anthropic_sonnet': {
+        'id': 'anthropic_sonnet', 'provider': 'Anthropic',
+        'name_zh': 'Anthropic Claude Sonnet 5.5', 'name_en': 'Anthropic Claude Sonnet 5.5',
+        'description_zh': 'LLM Claude Sonnet 5.5；Anthropic 無 Embedding／生圖 API，沿用 OpenAI 中階價格',
+        'description_en': 'LLM Claude Sonnet 5.5; no Anthropic embedding/image API, OpenAI mid-tier rates used',
+        'input_usd_per_1m': 2.0, 'output_usd_per_1m': 10.0, 'embed_usd_per_1m': 0.02, 'image_usd_each': 0.053,
+    },
+    'anthropic_haiku': {
+        'id': 'anthropic_haiku', 'provider': 'Anthropic',
+        'name_zh': 'Anthropic Claude Haiku 5.5', 'name_en': 'Anthropic Claude Haiku 5.5',
+        'description_zh': 'LLM Claude Haiku 5.5（提示 ≤100K tokens）；Embedding／生圖沿用 OpenAI 小模型價格',
+        'description_en': 'LLM Claude Haiku 5.5 (prompts ≤100K tokens); embedding/image at OpenAI small rates',
+        'input_usd_per_1m': 0.10, 'output_usd_per_1m': 0.50, 'embed_usd_per_1m': 0.02, 'image_usd_each': 0.006,
+    },
+    'google_pro': {
+        'id': 'google_pro', 'provider': 'Google',
+        'name_zh': 'Google Gemini 3.1 Pro', 'name_en': 'Google Gemini 3.1 Pro',
+        'description_zh': 'LLM Gemini 3.1 Pro Preview（提示 ≤200K）；Embedding gemini-embedding-2；生圖 Gemini 3 Pro Image 1K',
+        'description_en': 'LLM Gemini 3.1 Pro Preview (prompts ≤200K); embedding gemini-embedding-2; image Gemini 3 Pro Image 1K',
+        'input_usd_per_1m': 2.0, 'output_usd_per_1m': 12.0, 'embed_usd_per_1m': 0.20, 'image_usd_each': 0.134,
+    },
+    'google_flash': {
+        'id': 'google_flash', 'provider': 'Google',
+        'name_zh': 'Google Gemini 3.8 Flash', 'name_en': 'Google Gemini 3.8 Flash',
+        'description_zh': 'LLM Gemini 3.8 Flash（2026-12-31 前價格，2027-01-01 起調為 $1.50／$7.50）；Embedding gemini-embedding-2；生圖 Nano Banana 3 1K',
+        'description_en': 'LLM Gemini 3.8 Flash (price through 2026-12-31; $1.50/$7.50 from 2027-01-01); embedding gemini-embedding-2; image Nano Banana 3 1K',
+        'input_usd_per_1m': 0.75, 'output_usd_per_1m': 3.75, 'embed_usd_per_1m': 0.20, 'image_usd_each': 0.0336,
+    },
+}
+DEFAULT_CLOUD_REF_PRESET = 'openai_mid'
+CLOUD_REF_RATE_FIELDS = {
+    'input_usd_per_1m': 'cloud_ref_input_usd_per_1m',
+    'output_usd_per_1m': 'cloud_ref_output_usd_per_1m',
+    'embed_usd_per_1m': 'cloud_ref_embed_usd_per_1m',
+    'image_usd_each': 'cloud_ref_image_usd_each',
+}
+
+# Local currency per USD when the operator has not set cloud_ref_fx_rate.
 _DEFAULT_CLOUD_FX_TO_USD: dict[str, float] = {
     'USD': 1.0,
     'TWD': 32.0,
@@ -55,15 +125,16 @@ _DEFAULT_CLOUD_FX_TO_USD: dict[str, float] = {
 }
 
 
-def _cloud_ref_float(name: str, default: float) -> float:
-    raw = os.getenv(name, '').strip()
-    if not raw:
-        return default
+def list_cloud_ref_presets() -> list[dict[str, Any]]:
+    return [dict(v, checked=CLOUD_REF_PRICES_CHECKED) for v in CLOUD_REF_PRESETS.values()]
+
+
+def _positive_or(value: Any, default: float) -> float:
     try:
-        val = float(raw)
-        return val if math.isfinite(val) and val >= 0 else default
-    except ValueError:
+        val = float(value)
+    except (TypeError, ValueError):
         return default
+    return val if math.isfinite(val) and val >= 0 else default
 
 
 def _compute_cloud_savings(
@@ -75,23 +146,52 @@ def _compute_cloud_savings(
     include_simulated: bool,
     electricity_cost: float,
 ) -> dict[str, Any]:
-    """Compare completed local inference workloads against reference cloud API rates."""
-    input_usd_per_1m = _cloud_ref_float('CLOUD_REF_INPUT_USD_PER_1M', 2.50)
-    output_usd_per_1m = _cloud_ref_float('CLOUD_REF_OUTPUT_USD_PER_1M', 10.00)
-    embed_usd_per_1m = _cloud_ref_float('CLOUD_REF_EMBED_USD_PER_1M', 0.13)
-    image_usd_each = _cloud_ref_float('CLOUD_REF_IMAGE_USD_EACH', 0.04)
+    """Compare completed local inference workloads against the tariff's cloud API reference rates."""
+    defaults = CLOUD_REF_PRESETS[DEFAULT_CLOUD_REF_PRESET]
+    input_usd_per_1m = _positive_or(tariff.cloud_ref_input_usd_per_1m, defaults['input_usd_per_1m'])
+    output_usd_per_1m = _positive_or(tariff.cloud_ref_output_usd_per_1m, defaults['output_usd_per_1m'])
+    embed_usd_per_1m = _positive_or(tariff.cloud_ref_embed_usd_per_1m, defaults['embed_usd_per_1m'])
+    image_usd_each = _positive_or(tariff.cloud_ref_image_usd_each, defaults['image_usd_each'])
 
     cur = (tariff.currency or 'USD').upper()
-    fx_override = os.getenv('CLOUD_REF_FX_RATE', '').strip()
-    fx_rate = _cloud_ref_float('CLOUD_REF_FX_RATE', 0.0) if fx_override else 0.0
-    if fx_rate <= 0:
+    fx_rate = _positive_or(tariff.cloud_ref_fx_rate, 0.0)
+    fx_auto = fx_rate <= 0
+    if fx_auto:
         fx_rate = _DEFAULT_CLOUD_FX_TO_USD.get(cur, 1.0)
+    preset_id = tariff.cloud_ref_preset or 'custom'
+    preset = CLOUD_REF_PRESETS.get(preset_id)
+    if preset is not None and any(
+        abs(float(getattr(tariff, column) or 0.0) - float(preset[key])) > 1e-9
+        for key, column in CLOUD_REF_RATE_FIELDS.items()
+    ):
+        preset_id, preset = 'custom', None
 
-    q = select(Job).where(Job.status == 'completed')
+    # jobs.parameters/result are `json` (not jsonb) and hold whole prompts and outputs
+    # (hundreds of MB a day), so never load the rows: json_to_record parses each result
+    # once and returns only the keys used here, and maintenance jobs (model_action is set
+    # for loads, unloads, storage deletes and resource recovery) are excluded through the
+    # ix_jobs_param_model_action expression index instead of reading parameters.
+    where = ["j.status = 'completed'", 'j.id NOT IN (SELECT id FROM jobs WHERE (parameters ->> \'model_action\') IS NOT NULL)']
+    bind: dict[str, Any] = {}
     if start_utc is not None:
-        q = q.where(func.coalesce(Job.finished_at, Job.created_at) >= start_utc)
+        where.append('COALESCE(j.finished_at, j.created_at) >= :start_utc')
+        bind['start_utc'] = start_utc
     if node_id:
-        q = q.where(Job.node_id == node_id)
+        where.append('j.node_id = :node_id')
+        bind['node_id'] = node_id
+    q = text(
+        "SELECT j.model, r.simulated, r.task_type, r.model_action, r.resource_recovery,"
+        " CASE WHEN json_typeof(r.images) = 'array' THEN json_array_length(r.images) ELSE 0 END AS image_count,"
+        " json_typeof(r.embeddings) = 'array' AS has_embeddings,"
+        " json_typeof(r.text) = 'string' AS has_text,"
+        " r.completion_tokens, r.tokens_generated, r.prompt_tokens, r.total_tokens"
+        " FROM jobs j CROSS JOIN LATERAL json_to_record("
+        "   CASE WHEN json_typeof(j.result) = 'object' THEN j.result ELSE '{}'::json END"
+        " ) AS r(simulated json, task_type json, model_action json, resource_recovery json, images json,"
+        "        embeddings json, text json, completion_tokens json, tokens_generated json,"
+        "        prompt_tokens json, total_tokens json)"
+        " WHERE " + ' AND '.join(where)
+    )
 
     llm_jobs = 0
     embedding_jobs = 0
@@ -101,19 +201,23 @@ def _compute_cloud_savings(
     embedding_tokens = 0
     images_generated = 0
 
-    for job in db.scalars(q).all():
-        params = job.parameters if isinstance(job.parameters, dict) else {}
-        if params.get('model_action') or params.get('storage_delete') or params.get('resource_recovery'):
+    for row in db.execute(q, bind).mappings():
+        result = {
+            key: row[key] for key in (
+                'simulated', 'task_type', 'model_action', 'resource_recovery',
+                'completion_tokens', 'tokens_generated', 'prompt_tokens', 'total_tokens',
+            )
+        }
+        if result['model_action'] or result['resource_recovery']:
             continue
-        result = job.result if isinstance(job.result, dict) else {}
-        if (job.model == 'demo.progress' or bool(result.get('simulated'))) and not include_simulated:
+        if (row['model'] == 'demo.progress' or bool(result.get('simulated'))) and not include_simulated:
             continue
 
-        task_type = str(result.get('task_type') or params.get('task_type') or '')
-        imgs = result.get('images')
-        if isinstance(imgs, list) and imgs:
+        task_type = str(result.get('task_type') or ('embedding' if row['has_embeddings'] else ''))
+        image_count = int(row['image_count'] or 0)
+        if image_count > 0:
             image_jobs += 1
-            images_generated += len(imgs)
+            images_generated += image_count
             continue
 
         if task_type == 'embedding':
@@ -129,7 +233,7 @@ def _compute_cloud_savings(
         raw_pt = result.get('prompt_tokens')
         ct = int(raw_ct) if isinstance(raw_ct, (int, float)) and not isinstance(raw_ct, bool) and raw_ct > 0 else 0
         pt = int(raw_pt) if isinstance(raw_pt, (int, float)) and not isinstance(raw_pt, bool) and raw_pt > 0 else 0
-        if ct > 0 or pt > 0 or isinstance(result.get('text'), str):
+        if ct > 0 or pt > 0 or row['has_text']:
             llm_jobs += 1
             prompt_tokens += pt
             completion_tokens += ct
@@ -170,6 +274,11 @@ def _compute_cloud_savings(
             'embedding_cost': round(embed_usd * fx_rate, 4),
             'image_cost': round(image_usd * fx_rate, 4),
         },
+        'reference_preset': preset_id,
+        'reference_name_zh': preset['name_zh'] if preset else '自訂價格',
+        'reference_name_en': preset['name_en'] if preset else 'Custom rates',
+        'reference_checked': CLOUD_REF_PRICES_CHECKED if preset else None,
+        'fx_rate_auto': fx_auto,
         'reference_rates_usd': {
             'llm_input_per_1m': input_usd_per_1m,
             'llm_output_per_1m': output_usd_per_1m,
@@ -500,6 +609,12 @@ def _default_tariff_values_from_env() -> dict[str, Any]:
         ('TARIFF_MONTHLY_BUDGET', 'monthly_budget', 0.0, 10000000.0),
         ('TARIFF_FIXED_MONTHLY_CHARGE', 'fixed_monthly_charge', 0.0, 1000000.0),
         ('TARIFF_TAX_RATE_PCT', 'tax_rate_pct', 0.0, 100.0),
+        # Cloud reference rates: seed values only; the console edits them afterwards.
+        ('CLOUD_REF_INPUT_USD_PER_1M', 'cloud_ref_input_usd_per_1m', 0.0, 10000.0),
+        ('CLOUD_REF_OUTPUT_USD_PER_1M', 'cloud_ref_output_usd_per_1m', 0.0, 10000.0),
+        ('CLOUD_REF_EMBED_USD_PER_1M', 'cloud_ref_embed_usd_per_1m', 0.0, 10000.0),
+        ('CLOUD_REF_IMAGE_USD_EACH', 'cloud_ref_image_usd_each', 0.0, 100.0),
+        ('CLOUD_REF_FX_RATE', 'cloud_ref_fx_rate', 0.0001, 1000000.0),
     ):
         val = _env_float(env_key, lo, hi)
         if val is not None:
@@ -1618,12 +1733,15 @@ def compute_energy_analytics(
     all_job_ids = {jid for m in model_acc.values() for jid in m['job_ids']}
     job_tokens: dict[str, int] = {}
     if all_job_ids:
-        for j in db.scalars(select(Job).where(Job.id.in_(all_job_ids))).all():
-            toks = None
-            if isinstance(j.result, dict):
-                toks = j.result.get('tokens_generated')
-            if isinstance(toks, (int, float)) and toks > 0:
-                job_tokens[j.id] = int(toks)
+        # Only the one key: full Job rows carry whole prompts in parameters.
+        token_rows = db.execute(
+            select(Job.id, Job.result['tokens_generated']).where(
+                Job.id.in_(all_job_ids), func.json_typeof(Job.result) == 'object',
+            )
+        )
+        for job_id, toks in token_rows:
+            if isinstance(toks, (int, float)) and not isinstance(toks, bool) and toks > 0:
+                job_tokens[job_id] = int(toks)
 
     # Statistical distribution of total power
     sorted_pw = sorted(power_values)

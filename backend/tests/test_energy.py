@@ -432,6 +432,11 @@ def test_cloud_savings_roi_analytics(client):
         'tax_rate_pct': 0.0,
         'pue_factor': 1.0,
         'base_host_watts': 0.0,
+        'cloud_ref_preset': 'custom',
+        'cloud_ref_input_usd_per_1m': 2.5,
+        'cloud_ref_output_usd_per_1m': 10.0,
+        'cloud_ref_embed_usd_per_1m': 0.13,
+        'cloud_ref_image_usd_each': 0.04,
     })
 
     # 1 hour @ 500W = 0.5 kWh -> $0.10 electricity
@@ -493,3 +498,29 @@ def test_cloud_savings_roi_analytics(client):
     assert cs['net_savings'] == pytest.approx(1.60, abs=0.01)
     assert cs['roi_multiple'] == pytest.approx(17.0, abs=0.2)
     assert cs['estimated'] is True
+    assert cs['reference_preset'] == 'custom'
+    assert cs['fx_rate_auto'] is True
+
+
+def test_cloud_reference_preset_fills_rates_and_custom_edit_is_labelled(client):
+    presets = client.get('/api/energy/presets').json()['cloud_presets']
+    flash = next(p for p in presets if p['id'] == 'google_flash')
+    assert flash['checked']
+
+    saved = client.put('/api/energy/tariff', json={'cloud_ref_preset': 'google_flash'}).json()
+    assert saved['cloud_ref_output_usd_per_1m'] == flash['output_usd_per_1m']
+    assert saved['cloud_ref_image_usd_each'] == flash['image_usd_each']
+    cs = client.get('/api/energy/analytics?range=24h').json()['cloud_savings']
+    assert cs['reference_preset'] == 'google_flash'
+    assert cs['reference_rates_usd']['llm_input_per_1m'] == flash['input_usd_per_1m']
+
+    # Changing one rate under a preset name reports custom rates, never the preset's name.
+    client.put('/api/energy/tariff', json={'cloud_ref_output_usd_per_1m': 99.0, 'cloud_ref_fx_rate': 30.5})
+    cs = client.get('/api/energy/analytics?range=24h').json()['cloud_savings']
+    assert cs['reference_preset'] == 'custom'
+    assert cs['reference_rates_usd']['llm_output_per_1m'] == 99.0
+    assert cs['fx_rate_per_usd'] == 30.5
+    assert cs['fx_rate_auto'] is False
+
+    assert client.put('/api/energy/tariff', json={'cloud_ref_preset': 'nope'}).status_code == 422
+    assert client.put('/api/energy/tariff', json={'cloud_ref_image_usd_each': -1}).status_code == 422
