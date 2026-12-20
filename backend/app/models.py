@@ -39,6 +39,10 @@ class Job(Base):
             postgresql_where=text('idempotency_key IS NOT NULL'),
             sqlite_where=text('idempotency_key IS NOT NULL'),
         ),
+        Index('ix_jobs_status_finished_at', 'status', 'finished_at'),
+        Index('ix_jobs_node_status', 'node_id', 'status'),
+        Index('ix_jobs_status_lease_until', 'status', 'lease_until'),
+        Index('ix_jobs_created_at', 'created_at'),
     )
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
     name: Mapped[str] = mapped_column(String(120))
@@ -65,7 +69,7 @@ class Job(Base):
 class Event(Base):
     __tablename__ = 'events'
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    job_id: Mapped[str] = mapped_column(ForeignKey('jobs.id'), index=True)
+    job_id: Mapped[str] = mapped_column(ForeignKey('jobs.id', ondelete='CASCADE'), index=True)
     message: Mapped[str] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
@@ -75,7 +79,7 @@ class PowerSample(Base):
     __table_args__ = (
         Index('ix_power_samples_node_recorded', 'node_id', 'recorded_at'),
     )
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(BigInteger().with_variant(Integer, 'sqlite'), primary_key=True, autoincrement=True)
     node_id: Mapped[str] = mapped_column(String(100), index=True)
     node_name: Mapped[str] = mapped_column(String(100))
     recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, index=True)
@@ -191,7 +195,7 @@ class HardwareSample(Base):
     __table_args__ = (
         Index('ix_hardware_samples_node_recorded', 'node_id', 'recorded_at'),
     )
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(BigInteger().with_variant(Integer, 'sqlite'), primary_key=True, autoincrement=True)
     node_id: Mapped[str] = mapped_column(String(100), index=True)
     node_name: Mapped[str] = mapped_column(String(100))
     recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, index=True)
@@ -211,6 +215,7 @@ class HardwareSample(Base):
     avg_gpu_temp_c: Mapped[float | None] = mapped_column(Float, nullable=True)
     max_gpu_temp_c: Mapped[float | None] = mapped_column(Float, nullable=True)
     total_power_w: Mapped[float | None] = mapped_column(Float, nullable=True)
+    sensor_temps: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     per_gpu: Mapped[list] = mapped_column(JSON, default=list, server_default='[]')
     runtimes_online: Mapped[dict] = mapped_column(JSON, default=dict, server_default='{}')
     active_job_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
@@ -269,7 +274,7 @@ class SchedulerDecision(Base):
         Index('ix_scheduler_decisions_recorded', 'recorded_at'),
         Index('ix_scheduler_decisions_source_recorded', 'source', 'recorded_at'),
     )
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(BigInteger().with_variant(Integer, 'sqlite'), primary_key=True, autoincrement=True)
     recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     action: Mapped[str] = mapped_column(String(32), index=True)
     job_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
@@ -300,3 +305,29 @@ class JobArtifact(Base):
     sha256: Mapped[str] = mapped_column(String(64), nullable=False)
     storage_path: Mapped[str] = mapped_column(String(500), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, nullable=False)
+
+
+class ModelVramRecord(Base):
+    """The latest measured VRAM a model used on a host, kept after it unloads.
+
+    method 'runtime': the runtime reported the model's own memory (per-model telemetry).
+    method 'delta': the host's total GPU memory after the load minus before it.
+    """
+    __tablename__ = 'model_vram_records'
+    node_id: Mapped[str] = mapped_column(ForeignKey('nodes.id', ondelete='CASCADE'), primary_key=True)
+    model_id: Mapped[str] = mapped_column(String(300), primary_key=True)
+    measured_mb: Mapped[float] = mapped_column(Float)
+    method: Mapped[str] = mapped_column(String(16))
+    job_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    measured_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class ModelVramBaseline(Base):
+    """Host GPU memory in use when a load job was claimed; consumed once the load is measured."""
+    __tablename__ = 'model_vram_baselines'
+    job_id: Mapped[str] = mapped_column(ForeignKey('jobs.id', ondelete='CASCADE'), primary_key=True)
+    node_id: Mapped[str] = mapped_column(String(100), index=True)
+    model_id: Mapped[str] = mapped_column(String(300))
+    baseline_mb: Mapped[float] = mapped_column(Float)
+    baseline_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    captured_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
