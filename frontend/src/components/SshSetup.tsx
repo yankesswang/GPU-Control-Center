@@ -1,10 +1,11 @@
 import {HardwareSummary, RuntimeModels, type HardwareSample} from './RemoteInventory';
 import type {Node,Job} from '../api';
 import {useEffect, useRef, useState} from 'react';
-import {ArrowClockwise, CircleNotch, ArrowRight, Eye, EyeSlash, Fingerprint, CheckCircle, WarningCircle} from '@phosphor-icons/react';
+import {ArrowClockwise, CircleNotch, Eye, EyeSlash, Fingerprint, CheckCircle, WarningCircle} from '@phosphor-icons/react';
 type DiscoveryResult = {ok:boolean;services?:{provider:string}[];checks?:{provider:string;reason?:string}[]};
 import {api, ApiError} from '../api';
 import {useI18n} from '../i18n';
+import {HostUnlockDialog} from './HostAuthDialogs';
 
 type Unit = {id:string; name:string; scope:'user'|'system'|'app'; canStart?:boolean; canStop?:boolean; state:string};
 type Inventory = {hardware?:HardwareSample;other_models?:Record<string,string[]>;local?:string[];models?:string[]; system:string; units:Unit[]; partial?:boolean; unsupported?:boolean};
@@ -32,7 +33,18 @@ export function SshSetup({onAdded, onCancel, host}: Props) {
   const [error,setError] = useState('');
   const feedback = useRef<HTMLDivElement>(null);
   const mounted = useRef(false);
-  useEffect(() => {mounted.current = true; return () => {mounted.current = false;};}, []);
+  const inFlight = useRef(false);
+  const actionInFlight = useRef(false);
+  const [unlockTarget, setUnlockTarget] = useState<{node:Node; pendingAction?:{label:string; run:()=>Promise<void>}} | null>(null);
+  const [guardBlocked, setGuardBlocked] = useState(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      setPassword('');
+      setVisible(false);
+    };
+  }, []);
   useEffect(() => {feedback.current?.scrollIntoView({block:'nearest'});}, [key,inventory,error,registration]);
   const ip = address.trim();
   const [live,setLive]=useState<Node>();
@@ -44,65 +56,100 @@ export function SshSetup({onAdded, onCancel, host}: Props) {
     async function refresh() {
       try {
         const nodes=await api<Node[]>('/nodes');
-        if(!closed) {
+        if(!closed && mounted.current) {
           const node=nodes.find(n=>n.connection_host===ip);
           setLive(node);
-          const services=(['lmstudio','ollama','comfyui','vllm','llamacpp'] as const)
+          const services=(['lmstudio','ollama','comfyui','vllm','llamacpp','mlx'] as const)
             .filter(k=>node?.metrics[k]?.status==='online').map(provider=>({provider}));
           setDiscovery({ok:services.length>0,services});
         }
-      } catch { if(!closed) setLive(undefined); }
+      } catch { if(!closed && mounted.current) setLive(undefined); }
     }
     void refresh();
     const timer=window.setInterval(refresh,2000);
     return ()=>{closed=true;window.clearInterval(timer);};
   },[registration,ip]);
   async function modelAction(model:string,action:'load'|'unload') {
-    if(!live || busy) return;
-    setPending(true);setError('');
-    setProgress(action==='load'?t('載入中…','Loading…'):t('卸載中…','Unloading…'));
-    try {
-      const job=await api<Job>('/nodes/'+encodeURIComponent(live.id)+'/model-actions','POST',{model,action});
-      for(let i=0;i<120 && mounted.current;i++){
-        await new Promise(resolve=>setTimeout(resolve,1000));
-        const state=await api<Job>('/jobs/'+job.id);
-        if(state.status==='completed') {await onAdded();return;}
-        if(['failed','unknown','cancelled'].includes(state.status)) throw new Error(state.error || state.status);
+    if(!live || busy || actionInFlight.current) return;
+    const label = `${action === 'load' ? t('載入', 'Load') : t('卸載', 'Unload')} ${model}`;
+    const runAction = async () => {
+      if (!mounted.current || actionInFlight.current) return;
+      actionInFlight.current = true;
+      setPending(true);setError('');
+      setProgress(action==='load'?t('載入中…','Loading…'):t('卸載中…','Unloading…'));
+      try {
+        const job=await api<Job>('/nodes/'+encodeURIComponent(live.id)+'/model-actions','POST',{model,action});
+        for(let i=0;i<120 && mounted.current;i++){
+          await new Promise(resolve=>setTimeout(resolve,1000));
+          if (!mounted.current) return;
+          const state=await api<Job>('/jobs/'+encodeURIComponent(job.id));
+          if (!mounted.current) return;
+          if(state.status==='completed') {await onAdded();return;}
+          if(['failed','unknown','cancelled'].includes(state.status)) throw new Error(state.error || state.status);
+        }
+        if(mounted.current) setError(t('請至任務頁查看最新狀態。','Check the Jobs page for updates.'));
+      }catch(e){
+        if (!mounted.current) return;
+        if (e instanceof ApiError && e.webAuthRequired) return;
+        if (e instanceof ApiError && e.authRequired) {
+          setUnlockTarget({node: live, pendingAction: {label, run: runAction}});
+          return;
+        }
+        setError(e instanceof Error?translateApiText(e.message):t('操作失敗','Action failed'));
       }
-      if(mounted.current) setError(t('請至任務頁查看最新狀態。','Check the Jobs page for updates.'));
-    }catch(e){setError(e instanceof Error?translateApiText(e.message):t('操作失敗','Action failed'));}
-    finally{setPending(false);setProgress('');}
+      finally{
+        actionInFlight.current = false;
+        if (mounted.current) {setPending(false);setProgress('');}
+      }
+    };
+    if (live.auth_required && !live.auth_unlocked) {
+      setUnlockTarget({node: live, pendingAction: {label, run: runAction}});
+      return;
+    }
+    await runAction();
   }
   const secure = window.isSecureContext;
   const valid = /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(ip)
     && ip.split('.').length === 4 && ip.split('.').every(v=>/^(0|[1-9]\d{0,2})$/.test(v) && Number(v)<256);
   useEffect(()=>{
     let closed=false;
-    setCanSave(false);setSaved(false);setRemember(false);
+    setCanSave(false);setSaved(false);setRemember(false);setGuardBlocked(false);
     if(!secure || !valid) return;
     const timer=window.setTimeout(async()=>{
       try {
         const result=await api<{available:boolean;saved:boolean;error?:string}>('/connections/ssh/saved','POST',{ip});
-        if(closed) return;
+        if(closed || !mounted.current) return;
         setCanSave(result.available);setRemember(result.available);
         if(result.saved && host){
           setSaved(true);
           if(result.error) setError(result.error);
           else void check(undefined,undefined,true);
         }
-      } catch { /* Hosts without Keychain support keep one-time login. */ }
+      } catch (e) {
+        if (closed || !mounted.current) return;
+        if (e instanceof ApiError && e.status === 403 && !e.authRequired && !e.webAuthRequired) {
+          setGuardBlocked(true);
+        }
+      }
     },200);
     return ()=>{closed=true;window.clearTimeout(timer);};
   },[ip,secure,valid,host?.ip]);
   async function forget() {
-    if(!window.confirm(t('移除已儲存的密碼並中斷 SSH 連線？','Remove saved password and disconnect SSH?'))) return;
+    if(actionInFlight.current || !window.confirm(t('移除已儲存的密碼並中斷 SSH 連線？','Remove saved password and disconnect SSH?'))) return;
+    actionInFlight.current = true;
     setPending(true);
     try {
       await api('/connections/ssh/forget','POST',{ip});
+      if (!mounted.current) return;
       setSaved(false);setKey('');setPassword('');setRegistration(undefined);
       setInventory(undefined);setLive(undefined);setError('');setDiscovery(undefined);
-    } catch(e){setError(e instanceof Error?e.message:t('移除失敗','Could not remove password'));}
-    finally{setPending(false);}
+    } catch(e){
+      if (mounted.current) setError(e instanceof Error?translateApiText(e.message):t('移除失敗','Could not remove password'));
+    }
+    finally{
+      actionInFlight.current = false;
+      if (mounted.current) setPending(false);
+    }
   }
   const userValid = /^[a-zA-Z_][a-zA-Z0-9_.-]{0,63}$/.test(username.trim());
   const states:Record<string,string> = {
@@ -113,7 +160,8 @@ export function SshSetup({onAdded, onCancel, host}: Props) {
   };
   function reset() {setKey(''); setError('');}
   async function check(start?:string, stop?:string, useSaved=saved) {
-    if (!secure || !mounted.current) return;
+    if (!secure || !mounted.current || inFlight.current) return;
+    inFlight.current = true;
     setError('');
     try {
       if (!key && !useSaved) {
@@ -122,15 +170,24 @@ export function SshSetup({onAdded, onCancel, host}: Props) {
         if (mounted.current) {setVisible(false); setKey(result.fingerprint);}
         return;
       }
-      const credentials = {ip, username:username.trim(), password, fingerprint:key};
+      const submittedPassword = password;
+      if (!useSaved && !submittedPassword) {
+        setError(t('請輸入 SSH 密碼以繼續操作。','Enter your SSH password to continue.'));
+        return;
+      }
+      const credentials = {ip, username:username.trim(), password:submittedPassword, fingerprint:key};
+      // Clear plaintext password from React state immediately once captured for this submission.
+      setPassword('');
+      setVisible(false);
 
       if (!host && !registration) {
         setProgress(t('正在驗證並新增主機…','Verifying and adding host…'));
-        const saved = await api<{created:boolean;name:string}>('/connections/ssh/register','POST',{...credentials,name:name.trim() || ip});
-        void onAdded();
+        const savedReg = await api<{created:boolean;name:string}>('/connections/ssh/register','POST',{...credentials,name:name.trim() || ip});
         if (!mounted.current) return;
-        setRegistration(saved);
+        void onAdded();
+        setRegistration(savedReg);
       }
+      if (!mounted.current) return;
       setDiscovery(undefined);
       setProgress(stop ? t('正在停止服務…','Stopping…') : start ? t('正在啟動服務…','Starting service…') : t('正在辨識系統與服務…','Detecting OS and services…'));
       const scan=()=>api<Inventory>('/connections/ssh/resume','POST',{ip});
@@ -138,7 +195,7 @@ export function SshSetup({onAdded, onCancel, host}: Props) {
         ...credentials, start, stop, link:true, remember,
       });
       if (!mounted.current) return;
-      if(remember || useSaved){setSaved(true);setPassword('');setVisible(false);}
+      if(remember || useSaved){setSaved(true);}
       if (host && !registration) setRegistration({created:false,name:host.name});
       setInventory(detected);
       if (start || stop) {
@@ -160,7 +217,7 @@ export function SshSetup({onAdded, onCancel, host}: Props) {
         const current=nodes.find(n=>n.connection_host===ip);
         if (!mounted.current) return;
         setLive(current);
-        const services=(['lmstudio','ollama','comfyui','vllm','llamacpp'] as const)
+        const services=(['lmstudio','ollama','comfyui','vllm','llamacpp','mlx'] as const)
           .filter(k=>current?.metrics[k]?.status==='online').map(provider=>({provider}));
         setDiscovery({ok:services.length>0,services});
         const target=start?.split('/').pop()?.replace(/\.service$/,'').toLowerCase();
@@ -168,25 +225,42 @@ export function SshSetup({onAdded, onCancel, host}: Props) {
         await new Promise(resolve=>setTimeout(resolve,1500));
         if(i===3 && mounted.current){
           const updated=useSaved || remember ? await scan() : await api<Inventory>('/connections/ssh/services','POST',{...credentials,link:true});
-          setInventory(updated);
+          if (mounted.current) setInventory(updated);
         }
       }
       if(mounted.current) void onAdded();
     } catch (e) {
-      setError(e instanceof ApiError && e.status === 404
-        ? t('控制台找不到 SSH 功能，請更新並重新啟動中央 API。','SSH setup is unavailable. Update and restart the central API.')
-        : e instanceof Error ? translateApiText(e.message) : t('連線失敗','Connection failed'));
-    } finally {setProgress('');}
+      if (!mounted.current) return;
+      if (e instanceof ApiError && e.webAuthRequired) return;
+      if (e instanceof ApiError && e.status === 404) {
+        setError(t('控制台找不到 SSH 功能，請更新並重新啟動中央 API。','SSH setup is unavailable. Update and restart the central API.'));
+      } else if (e instanceof ApiError && e.status === 403 && !e.authRequired) {
+        const isGuardMsg = /HTTPS|本機控制台|控制台操作|控制台登入/.test(e.message);
+        setError(
+          isGuardMsg
+            ? t(
+                'SSH 設定需透過本機 localhost，或於啟用 HTTPS 與控制台登入後使用；若在 Docker HTTP 環境部署，請改用「HTTP 連線」分頁新增主機。',
+                'SSH Setup requires localhost, or HTTPS with Web Login enabled. For HTTP Docker deployments, switch to the HTTP Connection tab or enable HTTPS + Web Login.',
+              )
+            : translateApiText(e.message),
+        );
+      } else {
+        setError(e instanceof Error ? translateApiText(e.message) : t('連線失敗','Connection failed'));
+      }
+    } finally {
+      inFlight.current = false;
+      if (mounted.current) setProgress('');
+    }
   }
   const canSubmit = secure && valid && userValid && !!password && !busy && !registration;
   return <form autoComplete="off" className="gcc-ssh-form" onSubmit={event=>{event.preventDefault(); if (canSubmit) void check();}}>
     <div className="gcc-create-body">
       {saved && <div className="gcc-remember">
-        <span>{t('已儲存密碼 · 自動重連','Password saved · Auto reconnect')}</span>
+        <span>{t('已儲存密碼　自動重連','Password saved　Auto reconnect')}</span>
         <button type="button" className="gcc-button gcc-btn-sm" disabled={busy} onClick={()=>void forget()}>{t('忘記密碼','Forget password')}</button>
       </div>}
       {registration ? <div className="gcc-ssh-target">
-        <CheckCircle size={20} weight="fill"/><strong>{registration.name===ip ? ip : registration.name+' · '+ip}</strong>
+        <CheckCircle size={20} weight="fill"/><strong>{registration.name===ip ? ip : registration.name+'　'+ip}</strong>
         <span>{registration.created ? t('主機已新增','Host added') : t('主機已存在','Already registered')}</span>
       </div> : saved ? <p role="status">{progress || ip}</p> : <>
         <label className="gcc-field">
@@ -201,7 +275,7 @@ export function SshSetup({onAdded, onCancel, host}: Props) {
             <input readOnly={!!host} value={address} disabled={busy} inputMode="decimal" spellCheck={false}
               autoComplete="off" placeholder={t('輸入區網 IPv4 位址','Enter a private IPv4 address')}
               onChange={e=>{setAddress(e.target.value);reset();}}/>
-            <span>SSH · 22</span>
+            <span>SSH　22</span>
           </div>
           {address && !valid && <small className="gcc-field-help is-error">{t('請輸入有效的區網 IPv4 位址。','Enter a valid private IPv4 address.')}</small>}
         </label>
@@ -234,13 +308,13 @@ export function SshSetup({onAdded, onCancel, host}: Props) {
       </>}
       <div ref={feedback}>
         {registration && progress && <p className="gcc-ssh-note" role="status">{progress}</p>}
-        {registration && discovery?.ok && <p className="gcc-ssh-note">{t('模型服務已連線','Connected services')} · {discovery.services?.map(s=>s.provider).join(', ')}</p>}
+        {registration && discovery?.ok && <p className="gcc-ssh-note">{t('模型服務已連線','Connected services')}　{discovery.services?.map(s=>s.provider).join(', ')}</p>}
         {inventory && <section className="gcc-ssh-units">
           <header><span>{t('作業系統','Operating system')}</span><strong>{inventory.system}</strong></header>
           {inventory.hardware && <HardwareSummary sample={inventory.hardware}/>}
           {live && <RuntimeModels node={live} busy={busy} onAction={modelAction}/>}
           {!live?.metrics.lmstudio_snapshot && inventory.models && <details open className="gcc-snapshot">
-            <summary>LM Studio · {t('磁碟模型','On disk')} ({inventory.models.length})</summary>
+            <summary>LM Studio　{t('磁碟模型','On disk')} ({inventory.models.length})</summary>
             <ul>{inventory.models.map(m=><li key={m}>{m}</li>)}</ul>
           </details>}
           {!inventory.units.length && !discovery?.ok && !busy && !error && <article role="status">
@@ -251,9 +325,9 @@ export function SshSetup({onAdded, onCancel, host}: Props) {
           </article>}
           <header><strong>{t('已安裝應用與服務','Installed apps and services')}</strong></header>
           {inventory.units.map(unit=><div key={unit.id}>
-            <span>{unit.name}<small>{unit.scope==='app' ? t('獨立安裝','Standalone') : unit.scope==='user' ? t('使用者','User') : t('系統','System')} · {states[unit.state] || unit.state}</small></span>
-            {(unit.canStart ?? ['inactive','failed'].includes(unit.state)) && <button type="button" className="gcc-button" disabled={busy} onClick={()=>void check(unit.id)}>{t('啟動','Start')}</button>}
-            {(unit.canStop ?? (inventory.system.startsWith('Linux') && unit.state==='active')) && <button type="button" className="gcc-button" disabled={busy} onClick={()=>{
+            <span>{unit.name}<small>{unit.scope==='app' ? t('獨立安裝','Standalone') : unit.scope==='user' ? t('使用者','User') : t('系統','System')}　{states[unit.state] || unit.state}</small></span>
+            {(unit.canStart ?? ['inactive','failed'].includes(unit.state)) && <button type="button" className="gcc-button" disabled={busy || !saved} title={!saved ? t('請先儲存登入以啟停遠端服務', 'Save login to start/stop remote services') : undefined} onClick={()=>void check(unit.id)}>{t('啟動','Start')}</button>}
+            {(unit.canStop ?? (inventory.system.startsWith('Linux') && unit.state==='active')) && <button type="button" className="gcc-button" disabled={busy || !saved} title={!saved ? t('請先儲存登入以啟停遠端服務', 'Save login to start/stop remote services') : undefined} onClick={()=>{
               if (window.confirm(t(`停止 ${unit.name} 可能中斷現有工作，確定停止？`,`Stop ${unit.name}? This can interrupt active work.`))) void check(undefined,unit.id);
             }}>{t('停止','Stop')}</button>}
             {unit.scope==='app' && !unit.canStart && !unit.canStop && <small>{t('需設定啟動服務','Service setup needed')}</small>}
@@ -269,6 +343,12 @@ export function SshSetup({onAdded, onCancel, host}: Props) {
             </details>}
           </>}
         </section>}
+        {guardBlocked && !error && <p className="gcc-host-test-result is-error" role="status">
+          <WarningCircle size={19}/>{t(
+            '目前連線環境不允許 SSH 設定（需為本機 localhost，或於 HTTPS + 控制台登入下使用）。建議改用「HTTP 連線」分頁新增主機。',
+            'SSH Setup is unavailable in this HTTP environment (requires localhost, or HTTPS + Web Login). Use the HTTP Connection tab instead.',
+          )}
+        </p>}
         {(error || !secure) && <p className="gcc-host-test-result is-error" role="alert">
           <WarningCircle size={19}/>{error || t('請用 localhost 或 HTTPS 開啟控制台。','Open the console via localhost or HTTPS.')}
         </p>}
@@ -287,9 +367,13 @@ export function SshSetup({onAdded, onCancel, host}: Props) {
       <button type="submit" className="gcc-button gcc-button--primary" disabled={!canSubmit} aria-live="polite">
         {busy && <CircleNotch size={16} className="gcc-spin"/>}
         {progress || (!key ? t('建立連線','Connect') : host ? t('確認並偵測應用','Confirm and detect apps') : t('確認並新增主機','Confirm and add host'))}
-        {!busy && <ArrowRight size={16}/>}
       </button>
       </>}
     </div>
+    {unlockTarget && <HostUnlockDialog node={unlockTarget.node} pendingLabel={unlockTarget.pendingAction?.label} onClose={() => setUnlockTarget(null)} onUnlocked={async () => {
+      const pendingUnlock = unlockTarget.pendingAction;
+      setUnlockTarget(null);
+      if (pendingUnlock) await pendingUnlock.run();
+    }}/>}
   </form>;
 }

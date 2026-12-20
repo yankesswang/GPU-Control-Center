@@ -1,0 +1,345 @@
+/* Hallmark · shape: app screen · redesign: full · scope: whole console (5 destinations, 8 views) · theme: design.md (locked, dark console, green) · type: Barlow (Latin) with PingFang TC (CJK), IBM Plex Mono for identifiers only
+ * Hallmark · pre-emit critique: P4 H5 E4 S4 R5 V4 · weakest: P, a calm console rather than an argument; one rule per idea: one surface per region, hairlines inside it, accent only for selection and state
+ * Hallmark · dismissed 47a: .gcc-mcp-url-pills are the two base-URL preset buttons, not a drawn browser bar
+ * Hallmark · out of scope 56: the sidebar and topbar are sticky in separate grid columns and never overlap · 49a: long model ids in the jobs table wrap on phones, a table layout change left to the owner */
+
+/* ------------------------------------------------------------------ */
+/* 1. Type: sans for words and figures, mono only for identifiers      */
+/* ------------------------------------------------------------------ */
+
+.gcc-brand { font-weight: 600; }
+.gcc-brand-name { text-transform: none; letter-spacing: 0; font: 500 var(--text-caption)/1.3 var(--font-body); color: var(--color-muted); }
+.gcc-page-eyebrow,
+.gcc-nav-label,
+.gcc-sidebar-resource > span,
+.gcc-clean-group-label,
+.gcc-mcp-role,
+.gcc-http-method,
+.gcc-sev-pill,
+.gcc-bill-table th,
+.gcc-desktop-table th { text-transform: none; letter-spacing: 0; font-family: var(--font-body); }
+
+/* Figures, units, chips and small labels leave mono for the body face, with tabular figures */
+.gcc-load-ring strong > small,
+.gcc-memory-readout > strong > small,
+.gcc-device-vitals strong small,
+.gcc-system-resource strong small,
+.gcc-host-vital-chip strong,
+.gcc-pulse-item strong,
+.gcc-subtab-badge,
+.gcc-range-btn,
+.gcc-month-chip,
+.gcc-kpi-val span,
+.gcc-calc-row small,
+.gcc-calc-row strong,
+.gcc-tariff-box small,
+.gcc-heatmap-day-label,
+.gcc-heatmap-summary-chips b,
+.gcc-dialog-section-label,
+.gcc-prop-item small,
+.gcc-verdict-chip,
+.gcc-hw-band-head > small,
+.gcc-donut-legend li small,
+.gcc-vram-tag,
+.gcc-usage-badge,
+.gcc-param-chip,
+.gcc-param-badge,
+.gcc-gpu-pill small,
+.gcc-model-type-tag,
+.gcc-placement-chip,
+.gcc-resident-chip b,
+.gcc-sched-pill,
+.gcc-memory-pct,
+.gcc-footer time,
+.gcc-sidebar-fleet strong { font-family: var(--font-body); letter-spacing: 0; font-variant-numeric: tabular-nums; }
+
+/* Three weights in use: 400, 500, 600 */
+.gcc-stat strong,
+.gcc-kpi-val strong,
+.gcc-device-head h4,
+.gcc-load-ring strong,
+.gcc-memory-readout > strong,
+.gcc-system-resource strong,
+.gcc-sidebar-resource strong,
+.gcc-calc-row strong,
+.gcc-donut-center strong,
+.gcc-tariff-box strong,
+.gcc-stats-matrix strong,
+.gcc-prop-total,
+.gcc-compare-row-top strong,
+.gcc-bill-summary-strip strong,
+.gcc-sev-pill,
+.gcc-http-method { font-weight: 600; letter-spacing: -.005em; }
+:where(.gcc) :is(h2, h3) { text-wrap: balance; }
+
+/* Identifiers stay mono but drop the cyan: they are data, not links */
+.gcc-model-name,
+.gcc-jobs td code,
+.gcc-jobs td .gcc-model-name { color: var(--color-ink-2); }
+
+/* ------------------------------------------------------------------ */
+/* 2. Surfaces: one containment layer per region                       */
+/* ------------------------------------------------------------------ */
+
+/* Stat rows: one surface split by hairlines, not four floating cards with icon tiles */
+.gcc-summary,
+.gcc-energy-kpis { gap: var(--rule-fine); padding: 0; background: var(--color-rule); border: var(--rule-fine) solid var(--color-rule); border-radius: var(--radius-card); overflow: clip; }
+.gcc-summary > .gcc-stat,
+.gcc-energy-kpis > .gcc-kpi-card,
+.gcc-energy-kpis > .gcc-kpi-card.is-hero { padding: var(--space-md); background: var(--color-paper-2); border: 0; border-radius: 0; box-shadow: none; }
+.gcc-stat-icon { width: auto; height: auto; background: var(--color-transparent); color: var(--color-muted); border-radius: 0; }
+.gcc-stat > span,
+.gcc-kpi-head,
+.gcc-kpi-head > span:first-child { font-weight: 400; letter-spacing: 0; font-size: var(--text-sm); color: var(--color-muted); }
+.gcc-kpi-head svg { color: var(--color-muted); }
+.gcc-stat.is-highlighted strong,
+.gcc-kpi-card.is-hero .gcc-kpi-val strong { color: var(--color-ink); }
+.gcc-kpi-head code { padding: 0; background: var(--color-transparent); font-family: var(--font-body); }
+
+/* Disclosures: a list of rows with hairlines; what opens inside is content, not another card */
+.gcc-accordion { background: var(--color-transparent); border: 0; border-block-start: var(--rule-fine) solid var(--color-rule); border-radius: 0; overflow: visible; }
+.gcc-accordion:last-of-type { border-block-end: var(--rule-fine) solid var(--color-rule); }
+.gcc-accordion + .gcc-accordion { margin-block-start: 0; }
+.gcc-accordion > summary { padding-inline: 0; font-weight: 600; }
+.gcc-accordion-title > svg { color: var(--color-muted); }
+.gcc-accordion-meta { font-weight: 400; color: var(--color-muted); }
+.gcc-accordion :is(.gcc-panel, .gcc-mcp-card, .gcc-energy-card) { background: var(--color-transparent); border: 0; border-radius: 0; box-shadow: none; padding-inline: 0; }
+.gcc-accordion .gcc-panel-head { padding-inline: 0; }
+
+/* Rows inside a card divide by hairlines */
+.gcc-mcp-tool-item,
+.gcc-calc-row,
+.gcc-tariff-subcard,
+.gcc-sched-node-card,
+.gcc-compare-row { background: var(--color-transparent); border: 0; border-block-start: var(--rule-fine) solid var(--color-rule); border-radius: 0; padding-inline: 0; }
+.gcc-calc-row.is-accent { background: var(--color-transparent); border-color: var(--color-rule); }
+.gcc-mcp-card :is(.gcc-sched-slider, .gcc-sched-checkbox, .gcc-mcp-role-filter),
+.gcc-gpu-scorecard > div { background: var(--color-transparent); border-color: var(--color-transparent); }
+.gcc-energy-toolbar { padding: 0; background: var(--color-transparent); border: 0; border-radius: 0; }
+.gcc-chart-empty,
+.gcc-gpu-models-empty { background: var(--color-transparent); border: 0; }
+.gcc-empty-icon { border: 0; width: auto; height: auto; }
+.gcc-device-vitals > div { padding: 0; background: var(--color-transparent); border: 0; border-radius: 0; }
+
+/* The sidebar summary is a quiet line of facts, not a stats card in the nav */
+.gcc-sidebar-fleet { background: var(--color-transparent); border: 0; border-block-start: var(--rule-fine) solid var(--color-rule); border-radius: 0; padding-inline: var(--space-2xs); }
+
+/* No side stripes; a resident model says so in words */
+.gcc-model-item.is-resident { background: var(--color-transparent); border-inline-start-width: var(--rule-fine); border-color: var(--color-rule); }
+
+/* Models page: the green unload button indicates residency */
+.gcc-clean-row.is-resident,
+.gcc-clean-row.is-resident:hover { background: var(--color-transparent); box-shadow: none; }
+.gcc-clean-group-label { background: var(--color-transparent); }
+.gcc-clean-row-sub { font-family: var(--font-body); }
+.gcc-clean-row-sub:empty { display: none; }
+.gcc-quiet-more { background: var(--color-transparent); border: 0; border-block: var(--rule-fine) solid var(--color-rule); border-radius: 0; }
+.gcc-quiet-more > summary { padding-inline: 0; font-size: var(--text-sm); }
+.gcc-quiet-more-body { padding-inline: 0; }
+
+/* Host names stand alone; the icon is not set in a tile */
+.gcc-host-symbol { width: auto; height: auto; background: var(--color-transparent); border: 0; border-radius: 0; color: var(--color-muted); }
+/* The icon's colour is the host's state: online green, paused amber, offline red; anything else stays muted */
+.gcc-host-symbol.is-online { color: var(--color-success); }
+.gcc-host-symbol.is-maintenance { color: var(--color-warning); }
+.gcc-host-symbol.is-offline { color: var(--color-error); }
+
+/* ------------------------------------------------------------------ */
+/* 3. Controls: underline tabs, neutral segments, quiet repeat actions */
+/* ------------------------------------------------------------------ */
+
+.gcc-subtabs-bar { padding-block-end: 0; border-block-end: var(--rule-fine) solid var(--color-rule); }
+.gcc-subtabs { gap: var(--space-lg); padding: 0; background: var(--color-transparent); border: 0; border-radius: 0; }
+.gcc-subtab { min-height: 2.75rem; padding: 0; border-radius: 0; background: var(--color-transparent); color: var(--color-muted); font-weight: 500; box-shadow: none; }
+.gcc-subtab:hover:not(.is-active) { background: var(--color-transparent); color: var(--color-ink); }
+.gcc-subtab.is-active { background: var(--color-transparent); color: var(--color-ink); box-shadow: inset 0 -2px 0 var(--color-accent); }
+.gcc-subtab:focus-visible { outline-offset: 0; }
+.gcc-subtab svg { color: currentColor; }
+.gcc-subtab-badge,
+.gcc-subtab-badge.is-accent,
+.gcc-subtab-badge.is-warning,
+.gcc-subtab-badge.is-error { min-width: 0; height: auto; padding: 0; background: var(--color-transparent); font-size: var(--text-sm); font-weight: 400; color: var(--color-muted); }
+.gcc-subtab-badge.is-accent { color: var(--color-accent); }
+.gcc-subtab-badge.is-warning { color: var(--color-warning); }
+.gcc-subtab-badge.is-error { color: var(--color-error); }
+.gcc-section-tabs { margin-block-end: var(--space-lg); }
+
+/* Range and view switches: a neutral segment, the selection in ink, never green */
+.gcc-range-group,
+.gcc-chart-mode-switch { background: var(--color-transparent); }
+.gcc-range-btn.is-active { background: var(--color-paper-3); color: var(--color-ink); }
+.gcc-month-chip { transition: background-color var(--dur-short) var(--ease-out), color var(--dur-short) var(--ease-out); }
+
+/* A long list of the same action reads as one quiet column; the one-off action keeps its weight */
+.gcc-btn-load-clean,
+.gcc-button--load { background: var(--color-transparent); border-color: var(--color-transparent); color: var(--color-ink-2); font-weight: 500; }
+@media (hover: hover) {
+  .gcc-btn-load-clean:hover:not(:disabled),
+  .gcc-button--load:hover:not(:disabled) { background: var(--color-paper-3); border-color: var(--color-rule-2); color: var(--color-accent); }
+}
+.gcc-btn-load-clean:active:not(:disabled),
+.gcc-button--load:active:not(:disabled) { background: var(--color-paper); }
+
+/* Disabled: fill, ink and cursor, not opacity alone */
+.gcc-gpu-seg-btn.is-active:disabled,
+.gcc-add-host-dialog .gcc-button--primary:disabled,
+.gcc-rename-btn:disabled { cursor: not-allowed; background: var(--color-paper-3); color: var(--color-muted); border-color: var(--color-rule); }
+.gcc-gpu-quickload-bar { transition: border-color var(--dur-short) var(--ease-out); }
+
+/* Meters change instantly; no animated widths */
+.gcc-budget-bar > span,
+.gcc-live-split-bar > span,
+.gcc-prop-track > span,
+.gcc-compare-track > span,
+.gcc-stacked-bar > span,
+.gcc-model-vram-fill,
+.gcc-model-progress { transition: none; }
+@keyframes gcc-model-sweep { from { transform: translateX(-100%); } to { transform: translateX(250%); } }
+
+/* ------------------------------------------------------------------ */
+/* 4. Tags and dots: state in words, no pill soup                      */
+/* ------------------------------------------------------------------ */
+
+.gcc-model-type-tag,
+.gcc-vram-tag,
+.gcc-usage-badge,
+.gcc-sched-pill,
+.gcc-sev-pill,
+.gcc-gpu-section-tag,
+.gcc-param-chip,
+.gcc-placement-chip,
+.gcc-vram-est,
+.gcc-vram-est.is-observed,
+.gcc-vram-est.is-recorded,
+.gcc-model-card-count,
+.gcc-model-card-count.is-active,
+.gcc-model-vram-gpu code,
+.gcc-kpi-head code { padding: 0; background: var(--color-transparent); border: 0; border-radius: 0; font-size: var(--text-sm); font-weight: 400; color: var(--color-muted); }
+.gcc-sched-pill.is-dispatch,
+.gcc-sev-pill { background: var(--color-transparent); }
+.gcc-vram-est { font-family: var(--font-body); }
+.gcc-vram-est > svg,
+.gcc-vram-est.is-observed > svg { color: var(--color-muted); }
+.gcc-vram-est.is-observed,
+.gcc-model-card-count.is-active { color: var(--color-accent); }
+.gcc-vram-est.is-tight { background: var(--color-transparent); border: 0; padding: 0; color: var(--color-warning); }
+.gcc-kpi-head code.is-over { background: var(--color-transparent); color: var(--color-error); }
+.gcc-model-vram-gpu code { font-family: var(--font-body); color: var(--color-muted); }
+/* Status badges stay (a live state), without the filled capsule */
+.gcc .gcc-badge { padding-inline: 0; background: var(--color-transparent); border-color: var(--color-transparent); }
+
+.gcc-keyline,
+.gcc-vram-tag > i,
+.gcc-model-dot,
+.gcc-runtime-dot,
+.gcc-gpu-resident-dot { display: none; }
+
+/* Host management page: CPU and RAM read as figures in ink */
+.gcc-system-resource strong,
+.gcc-system-resource--ram strong { color: var(--color-ink); }
+
+/* The page title already names the page; the top bar does not repeat it */
+.gcc-breadcrumb strong { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+/* ------------------------------------------------------------------ */
+/* 5. Structure proposals, applied 2026-12-20                          */
+/* ------------------------------------------------------------------ */
+
+/* (1) Scheduler presets: a radio list, not five cards inside a card */
+.gcc-sched-presets { display: flex; flex-direction: column; gap: 0; border-block: var(--rule-fine) solid var(--color-rule); }
+.gcc-sched-preset { display: grid; grid-template-columns: 1.25rem minmax(0, 12rem) minmax(0, 1fr); align-items: baseline; gap: var(--space-2xs) var(--space-sm); width: 100%; min-height: var(--size-control); padding: var(--space-xs) 0; background: var(--color-transparent); border: 0; border-radius: 0; text-align: start; }
+.gcc-sched-preset + .gcc-sched-preset { border-block-start: var(--rule-fine) solid var(--color-rule); }
+.gcc-sched-preset:hover,
+.gcc-sched-preset.is-active { background: var(--color-transparent); border-color: var(--color-rule); }
+.gcc-sched-preset strong { font-size: var(--text-sm); font-weight: 600; }
+.gcc-sched-preset.is-active strong { color: var(--color-ink); }
+.gcc-sched-preset span { font-size: var(--text-sm); }
+.gcc-sched-radio { align-self: center; width: 1rem; height: 1rem; border-radius: 50%; border: 1.5px solid var(--color-rule-2); }
+.gcc-sched-preset.is-active .gcc-sched-radio { border-color: var(--color-accent); box-shadow: inset 0 0 0 3px var(--color-paper-2), inset 0 0 0 8px var(--color-accent); }
+@media (hover: hover) { .gcc-sched-preset:hover:not(:disabled) .gcc-sched-radio { border-color: var(--color-ink-2); } }
+.gcc-sched-preset:disabled { cursor: not-allowed; color: var(--color-muted); }
+@media (max-width: 40rem) { .gcc-sched-preset { grid-template-columns: 1.25rem minmax(0, 1fr); } .gcc-sched-preset span { grid-column: 2; } }
+
+/* (2) The alerts table sits under its disclosure row; the filters align right, no second title */
+.gcc-panel-head--actions { justify-content: flex-end; padding-block-start: 0; }
+
+/* (3) Models page: one surface per host; header, tabs and list share it */
+.gcc-model-host.is-single-gpu { max-width: none; }
+.gcc-model-workspace .gcc-model-host { gap: var(--space-md); padding: var(--space-lg); background: var(--color-paper-2); border: var(--rule-fine) solid var(--color-rule); border-radius: var(--radius-card); }
+.gcc-model-workspace .gcc-model-host + .gcc-model-host { padding-block-start: var(--space-lg); border-block-start: var(--rule-fine) solid var(--color-rule); }
+.gcc-model-hero { padding: 0; background: var(--color-transparent); border: 0; border-radius: 0; }
+.gcc-model-hero .gcc-host-name h2 { font: 600 var(--text-xl)/1.25 var(--font-body); }
+.gcc-model-host .gcc-model-card,
+.gcc-model-host .gcc-comfy,
+.gcc-model-host .gcc-host-vram-card { padding-inline: 0; background: var(--color-transparent); border: 0; border-radius: 0; }
+.gcc-model-host .gcc-model-card-bar { padding-inline: 0; }
+.gcc-model-host :is(.gcc-clean-row, .gcc-clean-group-label) { padding-inline: 0; }
+.gcc-model-host .gcc-comfy-extras .gcc-disclosure { padding-inline: 0; }
+.gcc-model-host .gcc-comfy-empty-pad { padding-inline: 0; }
+@media (min-width: 52rem) { .gcc-model-host .gcc-model-host-aside { padding-inline-start: var(--space-lg); border-inline-start: var(--rule-fine) solid var(--color-rule); } }
+
+/* (4) Host management: CPU and RAM are one line of figures, chip glyphs kept small (DESIGN.md) */
+.gcc-system-resources { display: flex; flex-wrap: wrap; gap: var(--space-sm) var(--space-xl); padding-block: var(--space-sm); border-block-start: var(--rule-fine) solid var(--color-rule); }
+.gcc-system-resource { padding: 0; background: var(--color-transparent); border: 0; border-radius: 0; }
+.gcc-system-resource > div > span { font-size: var(--text-sm); font-weight: 400; letter-spacing: 0; }
+.gcc-system-resource strong { font-size: var(--text-lg); }
+.gcc-system-resource .gcc-chip-visual > svg { width: 1.5rem; height: 1.5rem; color: var(--color-muted); }
+.gcc-system-resource .gcc-chip-visual,
+.gcc-system-resource .gcc-ram-visual { color: var(--color-muted); }
+.gcc-system-resource .gcc-chip-visual i.is-filled,
+.gcc-system-resource .gcc-ram-visual i.is-filled { background: var(--color-ink-2); }
+.gcc-system-resource .gcc-ram-visual { border-color: var(--color-rule-2); }
+
+/* (6) Chart thresholds: words in the body face */
+.gcc-chart-ref-label { font: 500 11px/1 var(--font-body); }
+.gcc-chart-ref-label:not(.is-warn) { fill: var(--color-error); }
+
+/* (7) Protocol switch: the same underline tabs; base-URL presets select in ink, not green */
+.gcc-hub-proto-switch { gap: var(--space-lg); padding: 0; background: var(--color-transparent); border: 0; border-block-end: var(--rule-fine) solid var(--color-rule); border-radius: 0; display: flex; }
+.gcc-hub-proto-switch button { min-height: 2.75rem; padding: 0; border-radius: 0; color: var(--color-muted); font-weight: 500; }
+.gcc-hub-proto-switch button.is-active { background: var(--color-transparent); color: var(--color-ink); box-shadow: inset 0 -2px 0 var(--color-accent); }
+.gcc-hub-proto-switch button:focus-visible { outline-offset: 0; }
+.gcc-mcp-url-pills .is-selected { background: var(--color-paper-3); border-color: var(--color-rule-2); color: var(--color-ink); }
+
+/* VRAM size beside a model: the figure, then an icon for its source (ruler measured, calculator estimated) */
+.gcc-vram-est { display: inline-flex; align-items: center; gap: var(--space-3xs); white-space: nowrap; }
+.gcc-vram-est b { font-weight: 500; color: var(--color-ink); font-variant-numeric: tabular-nums; }
+.gcc-vram-est:has(.gcc-vram-source:is(.is-file, .is-heuristic)) b { color: var(--color-muted); font-weight: 400; }
+.gcc-vram-source { display: inline-flex; color: var(--color-muted); cursor: help; }
+.gcc-vram-source.is-observed { color: var(--color-accent); }
+.gcc-vram-source.is-tight { color: var(--color-warning); }
+
+/* Stat icons are wayfinding, not a colour code: all muted */
+.gcc-kpi-card:is(.is-warn, .is-info, .is-purple, .is-accent) .gcc-kpi-head svg,
+.gcc-kpi-card:is(.is-warn, .is-info, .is-purple, .is-accent) .gcc-kpi-head > span:first-child > svg { color: var(--color-muted); }
+
+@media (prefers-reduced-motion: reduce) {
+  .gcc-month-chip,
+  .gcc-gpu-quickload-bar,
+  .gcc-btn-load-clean,
+  .gcc-button--load { transition: none; }
+  .gcc-model-progress,
+  .gcc-model-progress::after { animation: none; }
+}
+
+/* Sidebar foot: what is running now, and each host's VRAM, visible from every page */
+.gcc-sidebar-fleet-power { min-height: 44px; }
+.gcc-sidebar-fleet { container-type: inline-size; border-radius: 0; padding-inline: 12px; gap: clamp(16px, 2.6dvh, 32px); padding-block: clamp(16px, 2.6dvh, 32px) var(--space-2xs); }
+.gcc-sidebar-block { display: flex; flex-direction: column; gap: var(--space-3xs); min-width: 0; }
+.gcc-sidebar-label { font-size: var(--text-caption); color: var(--color-muted); margin-block-end: var(--space-3xs); }
+.gcc-sidebar-idle { font-size: var(--text-sm); color: var(--color-ink-2); }
+.gcc-sidebar-job { display: flex; align-items: baseline; gap: var(--space-2xs); width: 100%; min-height: 2rem; padding: 0; background: var(--color-transparent); border: 0; color: var(--color-ink); font-size: var(--text-sm); text-align: start; cursor: pointer; }
+.gcc-sidebar-job > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gcc-sidebar-job > strong { font-weight: 500; color: var(--color-accent); font-variant-numeric: tabular-nums; }
+@media (hover: hover) { .gcc-sidebar-job:hover > span { text-decoration: underline; text-underline-offset: 3px; } }
+.gcc-sidebar-host { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; column-gap: var(--space-2xs); row-gap: var(--space-3xs); font-size: var(--text-sm); }
+.gcc-sidebar-host + .gcc-sidebar-host { margin-block-start: clamp(8px, 1.5dvh, 18px); }
+.gcc-sidebar-host > span:not(.gcc-host-symbol) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--color-ink-2); }
+.gcc-sidebar-host > strong { font-weight: 500; color: var(--color-ink); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.gcc-sidebar-meter { grid-column: 1 / -1; display: block; height: 3px; border-radius: 2px; background: var(--color-rule); overflow: hidden; }
+.gcc-sidebar-meter > b { display: block; height: 100%; background: var(--color-info); transform-origin: left; }
+
+@container (width < 225px) {
+  .gcc-sidebar-host { grid-template-columns: auto minmax(0, 1fr); }
+  .gcc-sidebar-host > strong { grid-column: 2; font-size: var(--text-xs); }
+}

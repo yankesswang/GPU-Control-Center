@@ -62,7 +62,7 @@ export function HostAuthControl({
           onClick={() => onUnlock(node)}
         >
           <LockSimple size={14} />
-          {t('已鎖定 · 解鎖', 'Locked · Unlock')}
+          {t('已鎖定　解鎖', 'Locked　Unlock')}
         </button>
         <button
           type="button"
@@ -89,7 +89,7 @@ export function HostAuthControl({
         onClick={() => onLock(node)}
       >
         <LockSimpleOpen size={14} />
-        <span>{mins != null ? t(`已解鎖 · ${mins} 分`, `Unlocked · ${mins}m`) : t('已解鎖', 'Unlocked')}</span>
+        <span>{mins != null ? t(`已解鎖　${mins} 分`, `Unlocked　${mins}m`) : t('已解鎖', 'Unlocked')}</span>
         <span className="gcc-auth-lock-verb">{t('立即鎖定', 'Lock')}</span>
       </button>
       <button
@@ -137,7 +137,7 @@ export function HostUnlockDialog({
     setSubmitting(true);
     setError('');
     try {
-      await api(`/nodes/${node.id}/auth/unlock`, 'POST', { password });
+      await api(`/nodes/${encodeURIComponent(node.id)}/auth/unlock`, 'POST', { password });
       await onUnlocked();
     } catch (err) {
       setError(err instanceof Error ? translateApiText(err.message) : t('密碼驗證失敗', 'Password verification failed'));
@@ -283,7 +283,7 @@ export function HostPasswordSettingsDialog({
     setSaving(true);
     setError('');
     try {
-      await api<Node>(`/nodes/${node.id}/auth/password`, 'PATCH', {
+      await api<Node>(`/nodes/${encodeURIComponent(node.id)}/auth/password`, 'PATCH', {
         current_password: hasExisting ? currentPassword : null,
         new_password: newPassword,
       });
@@ -300,7 +300,7 @@ export function HostPasswordSettingsDialog({
     setSaving(true);
     setError('');
     try {
-      await api<Node>(`/nodes/${node.id}/auth/password`, 'PATCH', {
+      await api<Node>(`/nodes/${encodeURIComponent(node.id)}/auth/password`, 'PATCH', {
         current_password: currentPassword,
         new_password: '',
       });

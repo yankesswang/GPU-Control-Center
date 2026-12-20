@@ -12,7 +12,7 @@ const proxy = {
   '/v1': api,
   '^/docs$': api,
   '^/openapi.json$': api,
-  '^/mcp$': { target: mcp, changeOrigin: true, xfwd: true },
+  '^/mcp$': { target: mcp, xfwd: true },
 };
 
 export default defineConfig({

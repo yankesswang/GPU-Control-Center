@@ -144,6 +144,7 @@ const BACKEND_EXACT_EN: Record<string, string> = {
   '模擬主機不支援操作密碼設定。': 'Simulated hosts do not support operation passwords.',
   '此主機已啟用操作密碼保護，請先驗證密碼以解鎖模型操作。': 'This host requires password verification before running model operations.',
   '密碼嘗試次數過多，請稍後再試。': 'Too many failed password attempts. Please try again shortly.',
+  '任務租約已逾時且狀態未確認（unknown），請確認遠端程序已停止後使用「強制結案」釋放主機工作槽。': 'Job lease expired with unconfirmed state (unknown). Confirm the remote process has stopped and use Force Resolve to free the host slot.',
 };
 
 function translateBackendString(text: string, locale: Locale): string {
@@ -200,6 +201,9 @@ export function I18nProvider({ children }: { children: React.ReactNode }) {
         if (category === 'comfyui') return 'ComfyUI';
         if (category === 'lmstudio') return 'LM Studio';
         if (category === 'ollama') return 'Ollama';
+        if (category === 'vllm') return 'vLLM';
+        if (category === 'llamacpp') return 'llama.cpp';
+        if (category === 'mlx') return 'MLX';
         return isZh ? '外部程序' : 'External';
       },
       translateApiText: (text: string) => translateBackendString(text, locale),

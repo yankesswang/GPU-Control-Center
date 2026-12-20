@@ -1,5 +1,5 @@
 import { useState, type ComponentType, type ReactNode } from 'react';
-import { Check, CheckCircle, CircleNotch, Clock, PauseCircle, PencilSimple, Question, WarningCircle, X, XCircle } from '@phosphor-icons/react';
+import { Calculator, Check, CheckCircle, CircleNotch, Clock, DesktopTower, PauseCircle, PencilSimple, Question, Ruler, WarningCircle, X, XCircle } from '@phosphor-icons/react';
 import { useI18n } from '../i18n';
 
 const statusIcons: Record<string, ComponentType<{ size?: number; weight?: 'regular' }>> = {
@@ -7,6 +7,30 @@ const statusIcons: Record<string, ComponentType<{ size?: number; weight?: 'regul
   failed: WarningCircle, cancelled: XCircle, cancelling: PauseCircle,
   maintenance: PauseCircle, unknown: Question, offline: XCircle,
 };
+
+/** A host's online state, shown by the colour of its computer icon; the state is also text for screen readers and on hover. */
+export function HostStatusIcon({ status, maintenance = false, size = 20 }: { status: string; maintenance?: boolean; size?: number }) {
+  const { statusLabel } = useI18n();
+  const state = maintenance ? 'maintenance' : status;
+  const label = statusLabel(state);
+  return <span className={`gcc-host-symbol is-${state}`} role="img" aria-label={label} title={label}>
+    <DesktopTower size={size} aria-hidden="true" />
+  </span>;
+}
+
+/** Where a model's VRAM figure comes from, as an icon: ruler for measured (green while in use), calculator for estimated. */
+export function VramSourceIcon({ source, tight = false }: { source: 'observed' | 'recorded' | 'file' | 'heuristic'; tight?: boolean }) {
+  const { t } = useI18n();
+  const label = tight ? t('顯存不足', 'Not enough free VRAM')
+    : source === 'observed' ? t('使用中，即時讀數', 'In use, live reading')
+    : source === 'recorded' ? t('上次載入時的實際用量', 'Measured on the last load')
+    : t('尚未載入過，依檔案大小推算', 'Not loaded yet, estimated from file size');
+  const Icon = tight ? WarningCircle : source === 'observed' || source === 'recorded' ? Ruler : Calculator;
+  return <span className={`gcc-vram-source is-${tight ? 'tight' : source}`} title={label}>
+    <Icon size={14} aria-hidden="true" />
+    <span className="sr-only">{label}</span>
+  </span>;
+}
 
 export function Badge({ value }: { value: string }) {
   const { statusLabel } = useI18n();

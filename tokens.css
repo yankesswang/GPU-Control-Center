@@ -36,14 +36,23 @@
   --color-purple: oklch(76.5% 0.125 288);
   --color-purple-soft: oklch(23% 0.036 288);
 
+  /* Vendor marks on the GPU illustration (indicator LED and fan hub only) */
+  --color-brand-nvidia: oklch(82% 0.17 128);
+  --color-brand-amd: oklch(70% 0.19 25);
+  --color-fan-blade: oklch(41% 0.012 215);
+
   --color-overlay: oklch(7% 0.009 215 / 0.80);
   --color-transparent: transparent;
 
   /* Shared UI typography, with native Traditional Chinese on Apple devices. */
+  /* Latin and Chinese are set in separate faces: the Latin face comes first and carries letters,
+     figures and punctuation it has; every Chinese glyph falls through to the CJK face. */
+  --font-latin: 'Barlow';
+  --font-latin-mono: 'IBM Plex Mono';
   --font-cjk: 'PingFang TC', 'Noto Sans TC Variable', 'Noto Sans TC', 'Noto Sans CJK TC', 'Microsoft JhengHei';
-  --font-body: 'Geist Variable', var(--font-cjk), system-ui, sans-serif;
+  --font-body: var(--font-latin), var(--font-cjk), system-ui, sans-serif;
   --font-display: var(--font-body);
-  --font-mono: 'JetBrains Mono Variable', 'JetBrains Mono', var(--font-cjk), ui-monospace, SFMono-Regular, monospace;
+  --font-mono: var(--font-latin-mono), var(--font-cjk), ui-monospace, SFMono-Regular, monospace;
   --font-outlier: var(--font-mono);
 
   /* 4px Spacing & Type Scale (Density 7/10 — disciplined dashboard rhythm) */
@@ -55,13 +64,13 @@
   --space-lg: 1.75rem;
   --space-xl: 2.5rem;
   --space-2xl: 3.5rem;
-  --text-caption: 0.75rem;
-  --text-xs: 0.8125rem;
-  --text-sm: 0.875rem;
-  --text-base: 0.9375rem;
-  --text-lg: 1.0625rem;
-  --text-xl: 1.375rem;
-  --text-2xl: 1.85rem;
+  --text-caption: 0.875rem;
+  --text-xs: 0.9375rem;
+  --text-sm: 1rem;
+  --text-base: 1.0625rem;
+  --text-lg: 1.1875rem;
+  --text-xl: 1.5rem;
+  --text-2xl: 2rem;
 
   /* Context-aware Motion */
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);

@@ -1,15 +1,19 @@
 import React, {useCallback, useEffect, useRef, useState} from 'react';
 import {createRoot} from 'react-dom/client';
 import {
-  Pulse, IconContext, ArrowClockwise, ArrowRight, ArrowSquareOut, BookOpen, Check, CircleNotch, Copy, Cpu,
+  Pulse, IconContext, ArrowClockwise, ArrowSquareOut, CloudCheck, CloudSlash, Check, CircleNotch, Copy, Cpu,
   DesktopTower, DownloadSimple, FlowArrow, Gauge, GitBranch, Image, Info, Lightning, ListBullets, PlugsConnected, Plus,
-  Queue, SignOut, SlidersHorizontal, Stack, WarningCircle, X,
+  Queue, SidebarSimple, SignOut, SlidersHorizontal, Stack, WarningCircle, X,
 } from '@phosphor-icons/react';
-import '@fontsource-variable/geist';
-import '@fontsource-variable/jetbrains-mono';
+import '@fontsource/barlow/400.css';
+import '@fontsource/barlow/500.css';
+import '@fontsource/barlow/600.css';
+import '@fontsource/ibm-plex-mono/400.css';
+import '@fontsource/ibm-plex-mono/500.css';
 import '@fontsource-variable/noto-sans-tc';
 import {
-  api, ApiError, fetchWebAuthStatus, formatBytes, logoutWebAuth, modelDisplayName, recordModelUsage, syncModelObservations,
+  api, ApiError, fetchWebAuthStatus, formatBytes, isLlmModel, logoutWebAuth, modelDisplayName, recordModelUsage,
+  resolveJob, resolveSafeImageSrc, splitModelRef, syncModelObservations,
   WEB_AUTH_REQUIRED_EVENT,
   type ComfyLoadOptions, type GeneratedImageArtifact, type Job, type LmStudioLoadConfig, type Model, type Node, type Overview, type Explanation, type WebAuthStatus,
 } from './api';
@@ -28,16 +32,105 @@ import {formatLoadConfigSummary} from './components/LmStudioLoadDialog';
 import {HostAuthControl, HostPasswordSettingsDialog, HostUnlockDialog} from './components/HostAuthDialogs';
 import {JobsPanel, Progress} from './components/JobsPanel';
 import {WebAuthGate} from './components/WebAuthGate';
-import {Badge, Empty, Skeleton, SubTabs} from './components/ui';
+import {Badge, Empty, HostStatusIcon, Skeleton, SubTabs} from './components/ui';
 import './style.css';
 import '../../tokens.css';
 import './console.css';
+import './system.css';
+import './overview.css';
+
+/** Total GPU memory used and installed on a host, from the agent's GPU list or the SSH hardware probe. */
+function hostVram(node: Node): {used: number; total: number} | null {
+  const gpus = node.metrics.gpus?.length ? node.metrics.gpus : (node.metrics.ssh_inventory?.hardware?.gpus || []);
+  let used = 0, total = 0;
+  for (const g of gpus) {
+    if (g.memory_used_mb == null || g.memory_total_mb == null || !Number.isFinite(g.memory_used_mb) || !Number.isFinite(g.memory_total_mb)) return null;
+    used += g.memory_used_mb; total += g.memory_total_mb;
+  }
+  return total > 0 ? {used, total} : null;
+}
+
+class ErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  { hasError: boolean; message: string }
+> {
+  constructor(props: { children: React.ReactNode }) {
+    super(props);
+    this.state = { hasError: false, message: '' };
+  }
+
+  static getDerivedStateFromError(error: Error) {
+    return { hasError: true, message: error?.message || 'Unexpected rendering error' };
+  }
+
+  componentDidCatch(error: Error, info: React.ErrorInfo) {
+    console.error('Console UI error:', error, info);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="gcc gcc-error-boundary" role="alert">
+          <div className="gcc-panel gcc-error-boundary-card">
+            <div className="gcc-alert" style={{ marginBottom: 16 }}>
+              <WarningCircle size={22} />
+              <div>
+                <strong>控制台畫面發生未預期錯誤 / Unexpected Console UI Error</strong>
+                <p>{this.state.message}</p>
+              </div>
+            </div>
+            <div className="gcc-error-boundary-actions">
+              <button
+                type="button"
+                className="gcc-button"
+                onClick={() => this.setState({ hasError: false, message: '' })}
+              >
+                <ArrowClockwise size={16} />
+                重試渲染 / Retry
+              </button>
+              <button
+                type="button"
+                className="gcc-button gcc-button--primary"
+                onClick={() => window.location.reload()}
+              >
+                重新整理頁面 / Reload Page
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+const minSidebar = 192;
+const maxSidebar = 360;
+const clampSidebar = (width: number) => Math.max(minSidebar, Math.min(maxSidebar, Math.round(width)));
 
 function App() {
+  const [sidebarOpen, setSidebarOpen] = useState(() => localStorage.getItem('gcc.sidebar.open') !== 'false');
+  const [sidebarWidth, setSidebarWidth] = useState(() => {
+    const width = localStorage.getItem('gcc.sidebar.width.v2');
+    if (width) return clampSidebar(Number(width) || 240);
+    const saved = Number(localStorage.getItem('gcc.sidebar.width'));
+    // Earlier versions also saved the untouched 216px default.
+    return saved && saved !== 216 ? clampSidebar(saved) : 240;
+  });
+  const dragOffset = useRef(0);
+  useEffect(() => {
+    localStorage.setItem('gcc.sidebar.open', String(sidebarOpen));
+  }, [sidebarOpen]);
+  useEffect(() => {
+    const timer = window.setTimeout(() => localStorage.setItem('gcc.sidebar.width.v2', String(sidebarWidth)), 150);
+    return () => window.clearTimeout(timer);
+  }, [sidebarWidth]);
   const { locale, setLocale, t, formatTime, formatNowClock, blockerLabel, translateApiText } = useI18n();
   const [webAuth, setWebAuth] = useState<WebAuthStatus | null>(null);
+  const [authCheckError, setAuthCheckError] = useState('');
   const [signingOut, setSigningOut] = useState(false);
   const [page, setPage] = useState('overview');
+  const [connectTab, setConnectTab] = useState<'hosts' | 'mcp'>('hosts');
   const [data, setData] = useState<{nodes:Node[]; jobs:Job[]; models:Model[]; overview:Overview} | null>(null);
   const [error,setError] = useState('');
   const [actionError,setActionError] = useState('');
@@ -52,27 +145,38 @@ function App() {
   const [filter,setFilter] = useState('all');
   const [query,setQuery] = useState('');
   const [busy,setBusy] = useState(false);
-  const [manualRefresh,setManualRefresh] = useState(false);
   const [modelTabByNode, setModelTabByNode] = useState<Record<string, 'lmstudio' | 'ollama' | 'comfyui' | 'vllm' | 'llamacpp' | 'mlx'>>({});
   const [jobsTab, setJobsTab] = useState<'queue' | 'scheduler'>('queue');
   const [monitorTab, setMonitorTab] = useState<'history' | 'energy'>('history');
-  const [connectTab, setConnectTab] = useState<'hosts' | 'mcp'>('hosts');
   const refreshing = useRef(false);
 
-  const isAuthed = webAuth !== null && (!webAuth.enabled || webAuth.authenticated);
+  const isAuthed = webAuth !== null && !authCheckError && (!webAuth.enabled || webAuth.authenticated);
+
+  const checkWebAuth = useCallback(async (isActive?: () => boolean) => {
+    setAuthCheckError('');
+    try {
+      const status = await fetchWebAuthStatus();
+      if (!isActive || isActive()) {
+        setWebAuth(status);
+        setAuthCheckError('');
+      }
+    } catch (e) {
+      if (!isActive || isActive()) {
+        setWebAuth({ enabled: true, authenticated: false, username: null });
+        setAuthCheckError(
+          e instanceof Error
+            ? translateApiText(e.message)
+            : t('無法確認控制台驗證狀態，請重試連線。', 'Unable to verify console authentication status. Please retry.'),
+        );
+      }
+    }
+  }, [t, translateApiText]);
 
   useEffect(() => {
     let active = true;
-    void (async () => {
-      try {
-        const status = await fetchWebAuthStatus();
-        if (active) setWebAuth(status);
-      } catch {
-        if (active) setWebAuth({ enabled: false, authenticated: true, username: null });
-      }
-    })();
+    void checkWebAuth(() => active);
     return () => { active = false; };
-  }, []);
+  }, [checkWebAuth]);
 
   useEffect(() => {
     const onAuthRequired = () => {
@@ -122,7 +226,8 @@ function App() {
     setDetail(null); setExplanation(null);
     const load=async () => {
       try {
-        const [result,why]=await Promise.all([api<Job>(`/jobs/${selected}`),api<Explanation>(`/jobs/${selected}/explain`)]);
+        const encodedId = encodeURIComponent(selected);
+        const [result,why]=await Promise.all([api<Job>(`/jobs/${encodedId}`),api<Explanation>(`/jobs/${encodedId}/explain`)]);
         if(current) {setDetail(result);setExplanation(why);}
       } catch(e) {
         if (e instanceof ApiError && e.webAuthRequired) return;
@@ -136,8 +241,11 @@ function App() {
     setBusy(true);setActionError('');
     try {
       const result=await api<Job>(path,method,body);await refresh();
+      const encodedSelected = selected ? encodeURIComponent(selected) : '';
       if(path.endsWith('/retry')) setSelected(result.id);
-      else if(selected && path.startsWith(`/jobs/${selected}/`)) setDetail(await api<Job>(`/jobs/${selected}`));
+      else if(selected && (path.startsWith(`/jobs/${selected}/`) || path.startsWith(`/jobs/${encodedSelected}/`))) {
+        setDetail(await api<Job>(`/jobs/${encodedSelected}`));
+      }
     } catch(e) {
       if (e instanceof ApiError && e.webAuthRequired) return;
       setActionError(e instanceof Error ? translateApiText(e.message) : t('操作失敗', 'Action failed'));
@@ -173,19 +281,50 @@ function App() {
     if (model === 'comfyui:*' && operation === 'unload') {
       return t('釋放 ComfyUI 顯存快取', 'Clear ComfyUI VRAM cache');
     }
-    const rawShort = model.includes(':') ? model.split(':', 2)[1] : model;
+    const rawShort = splitModelRef(model).name;
     const display = modelDisplayName(node, model, rawShort);
     const gpuSuffix = gpuIndices?.length
       ? ` (${gpuIndices.map(i => `GPU ${String(i).padStart(2, '0')}`).join(', ')})`
       : '';
-    const ctxSuffix = loadConfig?.context_length ? ` · ctx ${loadConfig.context_length}` : '';
-    const comfySuffix = comfyOpts?.weight_dtype && comfyOpts.weight_dtype !== 'default' ? ` · ${comfyOpts.weight_dtype}` : '';
+    const ctxSuffix = loadConfig?.context_length ? `　ctx ${loadConfig.context_length}` : '';
+    const comfySuffix = comfyOpts?.weight_dtype && comfyOpts.weight_dtype !== 'default' ? `　${comfyOpts.weight_dtype}` : '';
     if (operation === 'unload') return t(`卸載 ${display}`, `Unload ${display}`);
     if (replace) return t(`切換載入 ${display}${gpuSuffix}${ctxSuffix}${comfySuffix}`, `Reload ${display}${gpuSuffix}${ctxSuffix}${comfySuffix}`);
     return t(`載入 ${display}${gpuSuffix}${ctxSuffix}${comfySuffix}`, `Load ${display}${gpuSuffix}${ctxSuffix}${comfySuffix}`);
   };
   const lockHost = (node:Node) => {
-    void action(`/nodes/${node.id}/auth/lock`, 'POST');
+    void action(`/nodes/${encodeURIComponent(node.id)}/auth/lock`, 'POST');
+  };
+  const runHostProtectedAction = (
+    node: Node,
+    label: string,
+    path: string,
+    method: string,
+    body?: unknown,
+    preCheckLock = true,
+  ) => {
+    const runProtected = async () => {
+      setBusy(true);
+      setActionError('');
+      try {
+        await api(path, method, body);
+        await refresh();
+      } catch (e) {
+        if (e instanceof ApiError && e.webAuthRequired) return;
+        if (e instanceof ApiError && e.authRequired) {
+          setUnlockTarget({ node, pendingAction: { label, run: runProtected } });
+          return;
+        }
+        setActionError(e instanceof Error ? translateApiText(e.message) : t('操作失敗', 'Action failed'));
+      } finally {
+        setBusy(false);
+      }
+    };
+    if (preCheckLock && node.auth_required && !node.auth_unlocked) {
+      setUnlockTarget({ node, pendingAction: { label, run: runProtected } });
+      return;
+    }
+    void runProtected();
   };
   const triggerModelAction = (node:Node, model:string, operation:'load'|'unload', gpuIndices?:number[]|null, replace?:boolean, loadConfig?:LmStudioLoadConfig|null, comfyOpts?:ComfyLoadOptions|null) => {
     const payload: Record<string, unknown> = {model, action: operation};
@@ -199,7 +338,7 @@ function App() {
     const runAction = async () => {
       setBusy(true); setActionError('');
       try {
-        const createdJob = await api<Job>(`/nodes/${node.id}/model-actions`, 'POST', payload);
+        const createdJob = await api<Job>(`/nodes/${encodeURIComponent(node.id)}/model-actions`, 'POST', payload);
         if (operation === 'load') recordModelUsage(node.id, model, createdJob.id);
         await refresh();
       } catch (e) {
@@ -220,10 +359,83 @@ function App() {
     void runAction();
   };
   const renameModel = (node:Node, model:string, alias:string) => {
-    void action(`/nodes/${node.id}/model-aliases`, 'PATCH', {model, alias});
+    runHostProtectedAction(
+      node,
+      t(`重新命名模型 ${splitModelRef(model).name}`, `Rename model ${splitModelRef(model).name}`),
+      `/nodes/${encodeURIComponent(node.id)}/model-aliases`,
+      'PATCH',
+      {model, alias},
+    );
   };
   const updateHiddenModels = (node:Node, hide:string[], unhide:string[]) => {
-    void action(`/nodes/${node.id}/hidden-models`, 'PATCH', {hide, unhide});
+    runHostProtectedAction(
+      node,
+      t(`更新 ${node.name} 隱藏模型清單`, `Update hidden models on ${node.name}`),
+      `/nodes/${encodeURIComponent(node.id)}/hidden-models`,
+      'PATCH',
+      {hide, unhide},
+    );
+  };
+  const toggleMaintenance = (node:Node) => {
+    runHostProtectedAction(
+      node,
+      node.maintenance ? t(`恢復 ${node.name} 接單`, `Resume scheduling on ${node.name}`) : t(`暫停 ${node.name} 接單`, `Pause scheduling on ${node.name}`),
+      `/nodes/${encodeURIComponent(node.id)}/maintenance`,
+      'PATCH',
+      {enabled: !node.maintenance},
+    );
+  };
+  const setDefaultRuntime = (node:Node, runtime:string, preCheckLock = true) => {
+    runHostProtectedAction(
+      node,
+      t(`切換 ${node.name} 預設執行器為 ${runtime}`, `Switch ${node.name} default runtime to ${runtime}`),
+      `/nodes/${encodeURIComponent(node.id)}/default-runtime`,
+      'PATCH',
+      {runtime},
+      preCheckLock,
+    );
+  };
+  const triggerResolveJob = async (job: Job, resolution: 'failed' | 'cancelled', reason?: string): Promise<boolean> => {
+    const label = resolution === 'cancelled'
+      ? t(`強制結案並取消 ${job.name}`, `Force resolve (cancelled): ${job.name}`)
+      : t(`強制結案並標記失敗 ${job.name}`, `Force resolve (failed): ${job.name}`);
+    const runResolve = async (): Promise<boolean> => {
+      setBusy(true);
+      setActionError('');
+      try {
+        const updated = await resolveJob(job.id, resolution, reason);
+        await refresh();
+        if (selected === job.id) setDetail(updated);
+        return true;
+      } catch (e) {
+        if (e instanceof ApiError && e.webAuthRequired) return false;
+        if (e instanceof ApiError && e.authRequired) {
+          const targetNode = data?.nodes.find(n => n.id === job.node_id)
+            || (job.node_id ? {
+              id: job.node_id,
+              name: job.node_id,
+              mode: 'host',
+              default_runtime: 'lmstudio',
+              status: 'online',
+              maintenance: false,
+              last_seen: '',
+              capabilities: [],
+              metrics: {},
+              auth_required: true,
+              auth_unlocked: false,
+            } as Node : null);
+          if (targetNode) {
+            setUnlockTarget({ node: targetNode, pendingAction: { label, run: async () => { await runResolve(); } } });
+            return false;
+          }
+        }
+        setActionError(e instanceof Error ? translateApiText(e.message) : t('強制結案失敗', 'Failed to resolve job'));
+        return false;
+      } finally {
+        setBusy(false);
+      }
+    };
+    return runResolve();
   };
   const jobProps={jobs:data?.jobs || [],filter,query,setFilter,setQuery,onOpen:openJob,onAll:() => {setJobsTab('queue');navigate('jobs');},onCreate:() => setCreating(true)};
   const runningCount = (counts.running || 0) + (counts.cancelling || 0);
@@ -245,6 +457,33 @@ function App() {
     );
   }
 
+  if (authCheckError) {
+    return (
+      <div className="gcc gcc-auth-gate" data-locale={locale}>
+        <section className="gcc-auth-card" role="alert">
+          <div className="gcc-auth-head">
+            <span className="gcc-brand-symbol"><Cpu size={22} weight="regular" /></span>
+            <div>
+              <strong>GPU Control Center</strong>
+              <span>{t('控制台認證檢查失敗', 'Authentication Check Failed')}</span>
+            </div>
+          </div>
+          <div className="gcc-alert" style={{ marginBlock: 16 }}>
+            <WarningCircle size={20} />
+            <div>
+              <strong>{t('無法驗證登入狀態', 'Unable to verify authentication status')}</strong>
+              <p>{authCheckError}</p>
+            </div>
+          </div>
+          <button type="button" className="gcc-button gcc-button--primary" onClick={() => void checkWebAuth()}>
+            <ArrowClockwise size={16} />
+            {t('重新檢查', 'Retry')}
+          </button>
+        </section>
+      </div>
+    );
+  }
+
   if (webAuth.enabled && !webAuth.authenticated) {
     return (
       <WebAuthGate
@@ -258,9 +497,13 @@ function App() {
     );
   }
 
-  return <ModelDragProvider jobs={data?.jobs || []} busy={busy} onModelAction={triggerModelAction}><div className="gcc gcc-shell" data-locale={locale}>
+  const syncLabel = error ? t('連線中斷', 'Offline') : data ? t('同步中', 'Live') : t('連線中', 'Connecting');
+  const SyncIcon = error ? CloudSlash : data ? CloudCheck : CircleNotch;
+  const sidebarLabel = sidebarOpen ? t('收合側邊欄', 'Collapse sidebar') : t('展開側邊欄', 'Expand sidebar');
+  return <ModelDragProvider jobs={data?.jobs || []} busy={busy} onModelAction={triggerModelAction}><div className="gcc gcc-shell" data-locale={locale} data-sidebar-open={sidebarOpen}
+    style={{'--sidebar-width': sidebarWidth + 'px'} as React.CSSProperties}>
     <a className="gcc-skip" href="#main-content">{t('跳至主要內容', 'Skip to main content')}</a>
-    <aside className="gcc-sidebar">
+    <aside id="gcc-sidebar" className="gcc-sidebar" hidden={!sidebarOpen}>
       <a className="gcc-brand" href="#" onClick={e => {e.preventDefault();navigate('overview');}} aria-label={t('GPU Control Center 首頁', 'GPU Control Center Home')}><span className="gcc-brand-symbol"><Cpu size={22} weight="regular" /></span><span>GPU<span className="gcc-brand-name">Control Center</span></span></a>
       <nav className="gcc-nav" aria-label={t('主導覽', 'Primary navigation')}>
         {pages.map(p => (
@@ -273,31 +516,71 @@ function App() {
         ))}
       </nav>
       <div className="gcc-sidebar-fleet">
-        <div className="gcc-sidebar-fleet-row">
-          <span>{t('連線裝置', 'Fleet')}</span>
-          <strong>{data ? `${gpuCount} GPU · ${data.nodes.length} ${t('主機', 'host')}` : '—'}</strong>
-        </div>
-        <div className="gcc-sidebar-fleet-row">
-          <span>{t('可用模型', 'Models')}</span>
-          <strong>{data ? availableModels : '—'}</strong>
-        </div>
+        <section className="gcc-sidebar-block" aria-label={t('執行中的任務', 'Running jobs')}>
+          <span className="gcc-sidebar-label">{t('執行中', 'Running')}</span>
+          {activeJobs.length ? activeJobs.slice(0, 2).map(j => (
+            <button type="button" key={j.id} className="gcc-sidebar-job" onClick={() => openJob(j.id)}>
+              <span title={j.name}>{j.name}</span>
+              {j.progress > 0 && <strong>{Math.round(j.progress)}%</strong>}
+            </button>
+          )) : <p className="gcc-sidebar-idle">{data ? t('待命', 'Idle') : '—'}</p>}
+          {activeJobs.length > 2 && <p className="gcc-sidebar-idle">{t(`另有 ${activeJobs.length - 2} 個`, `${activeJobs.length - 2} more`)}</p>}
+          {(counts.queued || 0) > 0 && <p className="gcc-sidebar-idle">{t(`排隊 ${counts.queued}`, `${counts.queued} queued`)}</p>}
+        </section>
+        <section className="gcc-sidebar-block" aria-label={t('各主機顯存', 'VRAM by host')}>
+          <span className="gcc-sidebar-label">{t('顯存', 'VRAM')}</span>
+          {(data?.nodes || []).filter(n => n.mode !== 'demo').map(n => {
+            const v = hostVram(n);
+            return <div key={n.id} className="gcc-sidebar-host">
+              <HostStatusIcon status={n.status} maintenance={n.maintenance} size={14}/>
+              <span title={n.name}>{n.name.replace(/\.local$/i, '')}</span>
+              <strong>{v ? `${(v.used / 1024).toFixed(1)} / ${Math.round(v.total / 1024)} GB` : '—'}</strong>
+              {v && <i className="gcc-sidebar-meter" aria-hidden="true"><b style={{transform: `scaleX(${Math.min(1, v.used / v.total)})`}}/></i>}
+            </div>;
+          })}
+        </section>
         {liveGpuWatts > 0 && <button type="button" className="gcc-sidebar-fleet-power" onClick={() => {setMonitorTab('energy');navigate('monitor');}}>
           <span><Lightning size={13} style={{verticalAlign:'-2px',marginInlineEnd:4}}/>{t('即時功耗', 'Power')}</span>
           <strong>{liveGpuWatts.toFixed(0)} W</strong>
         </button>}
       </div>
     </aside>
+    {sidebarOpen && <div className="gcc-sidebar-resize" role="separator" tabIndex={0}
+      aria-label={t('調整側邊欄寬度', 'Resize sidebar')} aria-controls="gcc-sidebar" aria-orientation="vertical"
+      aria-valuemin={minSidebar} aria-valuemax={maxSidebar} aria-valuenow={sidebarWidth}
+      onPointerDown={e => {
+        if (!e.isPrimary || e.button !== 0) return;
+        dragOffset.current = e.clientX - sidebarWidth;
+        e.currentTarget.setPointerCapture(e.pointerId);
+      }}
+      onPointerMove={e => {
+        if (e.currentTarget.hasPointerCapture(e.pointerId)) setSidebarWidth(clampSidebar(e.clientX - dragOffset.current));
+      }}
+      onKeyDown={e => {
+        if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+        e.preventDefault();
+        setSidebarWidth(clampSidebar(sidebarWidth + (e.key === 'ArrowLeft' ? -8 : 8)));
+      }}
+    />}
     <div className="gcc-work-area">
       <header className="gcc-topbar">
-        <div className="gcc-breadcrumb"><strong>{currentPage.title}</strong></div>
+        <div className="gcc-breadcrumb">
+          <button type="button" className="gcc-icon-button" aria-controls="gcc-sidebar" aria-expanded={sidebarOpen}
+            aria-label={sidebarLabel} title={sidebarLabel} onClick={() => setSidebarOpen(open => !open)}>
+            <SidebarSimple size={20} weight={sidebarOpen ? 'duotone' : 'regular'} />
+          </button>
+          <strong>{currentPage.title}</strong>
+        </div>
         <div className="gcc-topbar-actions">
-          <div className="gcc-lang-switch" role="group" aria-label={t('切換顯示語言', 'Switch display language')}>
-            <button type="button" className={`gcc-lang-btn${locale === 'zh-TW' ? ' is-active' : ''}`} aria-pressed={locale === 'zh-TW'} onClick={() => setLocale('zh-TW')}>繁中</button>
-            <button type="button" className={`gcc-lang-btn${locale === 'en' ? ' is-active' : ''}`} aria-pressed={locale === 'en'} onClick={() => setLocale('en')}>EN</button>
+          <span role="status" title={syncLabel} className={`gcc-live${error ? ' is-offline' : data ? ' is-live' : ''}`}>
+            <SyncIcon size={20} aria-hidden="true" className={!data && !error ? 'gcc-spin' : undefined} />
+            <span className="sr-only">{syncLabel}</span>
+          </span>
+          <div className="gcc-lang-switch" role="group" aria-label={t('顯示語言', 'Display language')}>
+            <button type="button" lang="zh-TW" className="gcc-lang-btn" aria-pressed={locale === 'zh-TW'} onClick={() => setLocale('zh-TW')}>繁中</button>
+            <span aria-hidden="true">/</span>
+            <button type="button" lang="en" className="gcc-lang-btn" aria-pressed={locale === 'en'} onClick={() => setLocale('en')}>EN</button>
           </div>
-          <span className={`gcc-live${error ? ' is-offline' : ''}`}><span aria-hidden="true" />{error ? t('連線中斷', 'Offline') : data ? t('即時同步', 'Live') : t('連線中', 'Syncing')}</span>
-          <button className="gcc-icon-button" aria-label={t('重新整理資料', 'Refresh data')} title={t('重新整理', 'Refresh')} disabled={manualRefresh} onClick={async () => {setManualRefresh(true);await refresh();setManualRefresh(false);}}><ArrowClockwise size={18} className={manualRefresh ? 'gcc-spin' : ''} /></button>
-          <a className="gcc-doc-link" href="/docs" target="_blank" rel="noreferrer"><BookOpen size={17} /><span>{t('API 文件', 'API Docs')}</span></a>
           {webAuth.enabled && webAuth.authenticated && (
             <button
               type="button"
@@ -339,7 +622,7 @@ function App() {
                 <DesktopTower size={16}/>
                 <strong>{connectedNodes}</strong>
                 <span>{t('台主機已連線', connectedNodes === 1 ? 'host connected' : 'hosts connected')}</span>
-                {maintenanceNodes > 0 && <span className="gcc-pulse-warn">· {maintenanceNodes} {t('維護中', 'paused')}</span>}
+                {maintenanceNodes > 0 && <span className="gcc-pulse-warn">{maintenanceNodes} {t('維護中', 'paused')}</span>}
               </span>
               <span className="gcc-pulse-sep" aria-hidden="true"/>
               <span className="gcc-pulse-item">
@@ -360,7 +643,7 @@ function App() {
                 ) : (
                   <span>{t('目前待命中', 'Idle & ready')}</span>
                 )}
-                {(counts.queued || 0) > 0 && <span>· {counts.queued} {t('排隊', 'queued')}</span>}
+                {(counts.queued || 0) > 0 && <span>{counts.queued} {t('排隊', 'queued')}</span>}
               </span>
             </section>
             {!!counts.unknown && <div className="gcc-alert" role="alert"><WarningCircle size={20} /><p>{t(`${counts.unknown} 個任務尚未確認停止，已保留原主機工作槽。`, `${counts.unknown} job(s) have unconfirmed termination; host execution slot remains reserved.`)}</p><button className="gcc-button gcc-button--quiet" onClick={() => {setJobsTab('queue');navigate('jobs');setFilter('unknown');}}>{t('查看任務', 'Inspect Jobs')}</button></div>}
@@ -369,17 +652,19 @@ function App() {
                 <CircleNotch size={18} className="gcc-spin"/>
                 <div>
                   <strong>{t('正在執行推論', 'Running Inference')}: {activeJobs[0].name}</strong>
-                  <div><span>{activeJobs[0].model.replace(/^(ollama|lmstudio|comfyui|vllm|llamacpp|mlx):/,'')}</span></div>
+                  <div><span>{splitModelRef(activeJobs[0].model).name}</span></div>
                 </div>
               </div>
-              <button type="button" className="gcc-button gcc-btn-sm" onClick={() => openJob(activeJobs[0].id)}>{t('查看輸出', 'Inspect')}<ArrowRight size={13}/></button>
+              <button type="button" className="gcc-button gcc-btn-sm" onClick={() => openJob(activeJobs[0].id)}>{t('查看輸出', 'Inspect')}</button>
             </div>}
-            <HardwarePanel overviewMode nodes={data.nodes} jobs={data.jobs} onModelAction={triggerModelAction} onRename={renameModel} onHiddenChange={updateHiddenModels} onManageModels={(tab) => { if (tab && data.nodes[0]) setModelTabByNode(prev => ({ ...prev, [data.nodes[0].id]: tab === 'comfyui' ? 'comfyui' : (data.nodes[0].default_runtime || 'lmstudio') })); navigate('models'); }} onUnlockHost={node => setUnlockTarget({node})} onLockHost={lockHost} onManageHostPassword={node => setPasswordTarget(node)} busy={busy} onMaintenance={node => void action(`/nodes/${node.id}/maintenance`,'PATCH',{enabled:!node.maintenance})} />
+            <HardwarePanel overviewMode nodes={data.nodes} jobs={data.jobs} onModelAction={triggerModelAction} onRename={renameModel} onHiddenChange={updateHiddenModels} onManageModels={(targetNode, tab) => { if (tab) setModelTabByNode(prev => ({ ...prev, [targetNode.id]: tab === 'comfyui' ? 'comfyui' : (targetNode.default_runtime || 'lmstudio') })); navigate('models'); }} onUnlockHost={node => setUnlockTarget({node})} onLockHost={lockHost} onManageHostPassword={node => setPasswordTarget(node)} onRefresh={refresh} busy={busy} onMaintenance={toggleMaintenance} />
             <JobsPanel {...jobProps} compact />
           </>}
           {page==='models' && <section className="gcc-model-workspace" aria-label={t('各主機模型與服務', 'Host models and services')}>
             {data.nodes.length ? data.nodes.map(node => {
-              const gpus = node.metrics.gpus || [];
+              // SSH hosts report hardware through their inventory scan instead of an agent.
+              const gpus = node.metrics.gpus?.length ? node.metrics.gpus : (node.metrics.ssh_inventory?.hardware?.gpus || []);
+              const isUnified = gpus.some(g => g.unified_memory);
               const isMultiGpu = gpus.length > 1;
               const primaryGpu = gpus[0];
               const totalVramMb = gpus.reduce((s,g)=>s+(g.memory_total_mb ?? 0),0);
@@ -397,20 +682,27 @@ function App() {
               const hasMlx = node.metrics.mlx?.status === 'online' || (node.model_catalog || []).some(m => m.runtime === 'mlx');
               const hasLlamacpp = node.metrics.llamacpp?.status === 'online' || (node.model_catalog || []).some(m => m.runtime === 'llamacpp');
               const comfyActive = node.metrics.comfyui?.active_models || [];
-              const comfyActiveCount = comfyActive.length + (node.metrics.comfyui?.running?.length || 0);
               const defaultRt = (['ollama', 'lmstudio', 'vllm', 'llamacpp', 'mlx'].includes(node.default_runtime) ? node.default_runtime : 'lmstudio') as 'lmstudio' | 'ollama' | 'vllm' | 'llamacpp' | 'mlx';
               const activeRuntimeTab = modelTabByNode[node.id] || defaultRt;
               const handleRuntimeTab = (next: 'lmstudio' | 'ollama' | 'comfyui' | 'vllm' | 'llamacpp' | 'mlx') => {
                 setModelTabByNode(prev => ({ ...prev, [node.id]: next }));
                 if (next !== 'comfyui' && node.default_runtime !== next) {
-                  void action(`/nodes/${node.id}/default-runtime`, 'PATCH', { runtime: next });
+                  setDefaultRuntime(node, next, false);
                 }
               };
               const runtimePanel = activeRuntimeTab === 'comfyui' && node.mode !== 'demo' ? (
                 <ComfyPanel node={node} jobs={data.jobs} busy={busy} onAction={triggerModelAction} onRename={renameModel} onHiddenChange={updateHiddenModels}/>
               ) : (
-                <ModelControls node={node} providerOverride={activeRuntimeTab === 'comfyui' ? defaultRt : activeRuntimeTab} hideRuntimeSwitch jobs={data.jobs} busy={busy} onAction={triggerModelAction} onPreference={(n,runtime)=>void action(`/nodes/${n.id}/default-runtime`,'PATCH',{runtime})} onRename={renameModel} onHiddenChange={updateHiddenModels} onUnlockHost={n => setUnlockTarget({node: n})}/>
+                <ModelControls node={node} providerOverride={activeRuntimeTab === 'comfyui' ? defaultRt : activeRuntimeTab} hideRuntimeSwitch jobs={data.jobs} busy={busy} onAction={triggerModelAction} onPreference={(n,runtime)=>setDefaultRuntime(n, runtime)} onRename={renameModel} onHiddenChange={updateHiddenModels} onUnlockHost={n => setUnlockTarget({node: n})} onRefresh={refresh}/>
               );
+              // Tab badges match the overview: loaded/total, the model count, or Off when the runtime is down.
+              const runtimeBadge = (provider: 'lmstudio' | 'ollama' | 'vllm' | 'llamacpp' | 'mlx' | 'comfyui') => {
+                const online = node.status !== 'offline' && node.metrics[provider]?.status === 'online';
+                const total = (node.model_catalog || []).filter(m => m.runtime === provider && !node.hidden_models?.includes(m.id)).length;
+                const loaded = provider === 'comfyui' ? comfyActive.length : (node.metrics[provider]?.loaded_models?.length || 0);
+                if (!online) return {badge: t('離線', 'Off'), badgeTone: 'warning' as const};
+                return {badge: loaded ? `${loaded}/${total}` : total, badgeTone: loaded ? 'accent' as const : 'default' as const};
+              };
               const runtimeTabs = node.mode !== 'demo' ? (
                 <SubTabs
                   ariaLabel={t(`${node.name} 執行器`, `${node.name} runtime`)}
@@ -421,45 +713,37 @@ function App() {
                       id: 'lmstudio',
                       label: 'LM Studio',
                       icon: <Stack size={15} />,
-                      badge: lmsModels.length > 0 ? lmsModels.length : null,
-                      badgeTone: 'accent',
+                      ...runtimeBadge('lmstudio'),
                     },
                     {
                       id: 'ollama',
                       label: 'Ollama',
                       icon: <Stack size={15} />,
-                      badge: ollamaModels.length > 0 ? ollamaModels.length : null,
-                      badgeTone: 'accent',
+                      ...runtimeBadge('ollama'),
                     },
                     ...(hasVllm ? [{
                       id: 'vllm' as const,
                       label: 'vLLM',
                       icon: <Stack size={15} />,
-                      badge: vllmModels.length > 0 ? vllmModels.length : (node.metrics.vllm?.status === 'online' ? t('在線', 'ON') : null),
-                      badgeTone: 'accent' as const,
+                      ...runtimeBadge('vllm'),
                     }] : []),
                     ...(hasMlx ? [{
                       id: 'mlx' as const,
                       label: 'MLX',
                       icon: <Stack size={15} />,
-                      badge: mlxModels.length > 0 ? mlxModels.length : (node.metrics.mlx?.status === 'online' ? t('在線', 'ON') : null),
-                      badgeTone: 'accent' as const,
+                      ...runtimeBadge('mlx'),
                     }] : []),
                     ...(hasLlamacpp ? [{
                       id: 'llamacpp' as const,
                       label: 'llama.cpp',
                       icon: <Stack size={15} />,
-                      badge: llamacppModels.length > 0 ? llamacppModels.length : (node.metrics.llamacpp?.status === 'online' ? t('在線', 'ON') : null),
-                      badgeTone: 'accent' as const,
+                      ...runtimeBadge('llamacpp'),
                     }] : []),
                     {
                       id: 'comfyui',
                       label: 'ComfyUI',
                       icon: <FlowArrow size={15} />,
-                      badge: node.metrics.comfyui?.status === 'online'
-                        ? (comfyActiveCount > 0 ? comfyActiveCount : t('在線', 'ON'))
-                        : null,
-                      badgeTone: (node.metrics.comfyui?.running?.length || 0) > 0 ? 'warning' : 'accent',
+                      ...runtimeBadge('comfyui'),
                     },
                   ]}
                 />
@@ -469,16 +753,14 @@ function App() {
                 <header className="gcc-model-hero">
                   <div className="gcc-model-hero-top">
                     <div className="gcc-host-name">
-                      <span className="gcc-host-symbol"><DesktopTower size={20}/></span>
+                      <HostStatusIcon status={node.status} maintenance={node.maintenance}/>
                       <div>
                         <h2>{node.name}</h2>
-                        <p>{gpus.length} {t('張顯示卡', gpus.length === 1 ? 'GPU' : 'GPUs')}{primaryGpu && !isMultiGpu ? ` · ${primaryGpu.name.replace(/^NVIDIA\s+(GeForce\s+)?/i, '')}` : ''}</p>
+                        <p>{gpus.length} {t('張顯示卡', gpus.length === 1 ? 'GPU' : 'GPUs')}{primaryGpu && !isMultiGpu ? `　${primaryGpu.name.replace(/^NVIDIA\s+(GeForce\s+)?/i, '')}` : ''}</p>
                       </div>
                     </div>
                     <div className="gcc-model-host-stats">
                       <HostAuthControl node={node} busy={busy} onUnlock={n => setUnlockTarget({node: n})} onLock={lockHost} onManagePassword={n => setPasswordTarget(n)} />
-                      {node.maintenance && <Badge value="maintenance"/>}
-                      <Badge value={node.status}/>
                     </div>
                   </div>
                   {!isMultiGpu && primaryGpu && totalVramGb !== null && (
@@ -486,7 +768,7 @@ function App() {
                       <div className="gcc-model-vram-meta">
                         <span className="gcc-model-vram-gpu">
                           <code>GPU {String(primaryGpu.index ?? 0).padStart(2, '0')}</code>
-                          <span>{t('顯存容量', 'VRAM')}</span>
+                          <span>{isUnified ? t('統一記憶體', 'Unified memory') : t('顯存容量', 'VRAM')}</span>
                         </span>
                         <span className="gcc-model-vram-nums">
                           <strong>{usedVramGb} / {totalVramGb} GB</strong>
@@ -496,11 +778,14 @@ function App() {
                       <div className="gcc-model-vram-track" role="meter" aria-label={t('顯存使用率', 'VRAM usage')} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(vramPct)}>
                         <span className={`gcc-model-vram-fill${vramPct > 90 ? ' is-high' : ''}`} style={{ width: `${vramPct}%` }} />
                       </div>
-                      {(lmsModels.length > 0 || ollamaModels.length > 0 || comfyActive.length > 0) && (
+                      {(lmsModels.length > 0 || ollamaModels.length > 0 || vllmModels.length > 0 || llamacppModels.length > 0 || mlxModels.length > 0 || comfyActive.length > 0) && (
                         <div className="gcc-model-vram-occupants">
                           <span>{t('目前佔用：', 'In VRAM:')}</span>
                           {lmsModels.map((m, i) => <span className="gcc-vram-tag" key={`lms-${i}`}><i/><span>{modelDisplayName(node, `lmstudio:${m.name}`, m.name)}</span></span>)}
                           {ollamaModels.map((m, i) => <span className="gcc-vram-tag" key={`oll-${i}`}><i/><span>{modelDisplayName(node, `ollama:${m.name}`, m.name)}</span></span>)}
+                          {vllmModels.map((m, i) => <span className="gcc-vram-tag" key={`vllm-${i}`}><i/><span>{modelDisplayName(node, `vllm:${m.name}`, m.name)}</span></span>)}
+                          {llamacppModels.map((m, i) => <span className="gcc-vram-tag" key={`llama-${i}`}><i/><span>{modelDisplayName(node, `llamacpp:${m.name}`, m.name)}</span></span>)}
+                          {mlxModels.map((m, i) => <span className="gcc-vram-tag" key={`mlx-${i}`}><i/><span>{modelDisplayName(node, `mlx:${m.name}`, m.name)}</span></span>)}
                           {comfyActive.slice(0, 2).map((m, i) => <span className="gcc-vram-tag is-comfy" key={`cfy-${i}`}><i/><span>{modelDisplayName(node, `comfyui:${m.name}`, m.name)}</span></span>)}
                           {comfyActive.length > 2 && <span className="gcc-vram-tag is-other">+{comfyActive.length - 2}</span>}
                         </div>
@@ -567,13 +852,13 @@ function App() {
                 ]}
               />
             </div>
-            {connectTab === 'hosts' ? <HardwarePanel nodes={data.nodes} jobs={data.jobs} onModelAction={triggerModelAction} onRename={renameModel} onHiddenChange={updateHiddenModels} onManageModels={(tab) => { if (tab && data.nodes[0]) setModelTabByNode(prev => ({ ...prev, [data.nodes[0].id]: tab === 'comfyui' ? 'comfyui' : (data.nodes[0].default_runtime || 'lmstudio') })); navigate('models'); }} onUnlockHost={node => setUnlockTarget({node})} onLockHost={lockHost} onManageHostPassword={node => setPasswordTarget(node)} busy={busy} onMaintenance={node => void action(`/nodes/${node.id}/maintenance`,'PATCH',{enabled:!node.maintenance})} /> : <McpPanel />}
+            {connectTab === 'hosts' ? <HardwarePanel nodes={data.nodes} jobs={data.jobs} onModelAction={triggerModelAction} onRename={renameModel} onHiddenChange={updateHiddenModels} onManageModels={(targetNode, tab) => { if (tab) setModelTabByNode(prev => ({ ...prev, [targetNode.id]: tab === 'comfyui' ? 'comfyui' : (targetNode.default_runtime || 'lmstudio') })); navigate('models'); }} onUnlockHost={node => setUnlockTarget({node})} onLockHost={lockHost} onManageHostPassword={node => setPasswordTarget(node)} onRefresh={refresh} busy={busy} onMaintenance={toggleMaintenance} /> : <McpPanel />}
           </>}
-          <footer className="gcc-footer"><span><span className="gcc-keyline" />{t('中央排程 · 原生 Agent', 'Central Scheduler · Native Agent')}</span><span>{error ? t('最後成功同步', 'Last sync') : t('最後同步', 'Synced')} <time>{updated}</time></span></footer>
+          <footer className="gcc-footer"><span>{t('中央排程，原生 Agent', 'Central scheduler, native agent')}</span><span>{error ? t('最後成功同步', 'Last sync') : t('最後同步', 'Synced')} <time>{updated}</time></span></footer>
         </>}
       </main>
     </div>
-    {addingHost && <AddHost onAdded={refresh} onClose={() => setAddingHost(false)}/>}
+    {addingHost && <AddHost nodes={data?.nodes || []} onAdded={refresh} onClose={() => setAddingHost(false)}/>}
     {unlockTarget && <HostUnlockDialog node={unlockTarget.node} pendingLabel={unlockTarget.pendingAction?.label} onClose={() => setUnlockTarget(null)} onUnlocked={async () => {const pending = unlockTarget.pendingAction; setUnlockTarget(null); await refresh(); if (pending) await pending.run();}}/>}
     {passwordTarget && <HostPasswordSettingsDialog node={passwordTarget} onClose={() => setPasswordTarget(null)} onUpdated={refresh}/>}
     {creating && (() => {
@@ -600,7 +885,7 @@ function App() {
       }
       return <CreateJobDialog nodes={data?.nodes || []} models={selectableModels} onClose={() => setCreating(false)} onCreated={async id => {setCreating(false);openJob(id);await refresh();}} onModelAction={triggerModelAction} />;
     })()}
-    {selected && <DetailPanel onClose={() => setSelected(null)}><div className="gcc-dialog-head"><span>{t('任務詳情', 'Job Details')}</span><button className="gcc-icon-button" aria-label={t('關閉任務詳情', 'Close job details')} onClick={() => setSelected(null)}><X size={21} /></button></div>{detail ? <JobDetails detail={detail} explanation={explanation} busy={busy} error={actionError} onAction={path => void action(path)} /> : actionError ? <div className="gcc-dialog-loading gcc-alert" role="alert">{actionError}</div> : <Skeleton rows={4} />}</DetailPanel>}
+    {selected && <DetailPanel onClose={() => setSelected(null)}><div className="gcc-dialog-head"><span>{t('任務詳情', 'Job Details')}</span><button className="gcc-icon-button" aria-label={t('關閉任務詳情', 'Close job details')} onClick={() => setSelected(null)}><X size={21} /></button></div>{detail ? <JobDetails detail={detail} explanation={explanation} busy={busy} error={actionError} onAction={path => void action(path)} onResolveUnknown={triggerResolveJob} /> : actionError ? <div className="gcc-dialog-loading gcc-alert" role="alert">{actionError}</div> : <Skeleton rows={4} />}</DetailPanel>}
   </div></ModelDragProvider>;
 }
 
@@ -612,15 +897,23 @@ function CopyButton({text,label}:{text:string;label?:string}) {
   return <button className="gcc-button gcc-button--quiet" onClick={async () => {try {await navigator.clipboard.writeText(text);setCopied(true);setFailed(false);} catch {setFailed(true);}}}>{copied ? <Check size={16} /> : <Copy size={16} />}{copied ? t('已複製', 'Copied') : failed ? t('複製失敗，請手動選取', 'Copy failed — select manually') : (label || t('複製內容', 'Copy Output'))}</button>;
 }
 
-function JobDetails({detail,explanation,busy,error,onAction}:{detail:Job;explanation:Explanation|null;busy:boolean;error:string;onAction:(path:string)=>void}) {
+function JobDetails({detail,explanation,busy,error,onAction,onResolveUnknown}:{detail:Job;explanation:Explanation|null;busy:boolean;error:string;onAction:(path:string)=>void;onResolveUnknown:(job:Job,resolution:'failed'|'cancelled',reason?:string)=>Promise<boolean>}) {
   const { t, formatTime, blockerLabel, translateApiText } = useI18n();
+  const [resolveChoice, setResolveChoice] = useState<'failed' | 'cancelled' | null>(null);
+  const [resolveConfirmed, setResolveConfirmed] = useState(false);
+  const [resolveReason, setResolveReason] = useState('');
+  useEffect(() => {
+    setResolveChoice(null);
+    setResolveConfirmed(false);
+    setResolveReason('');
+  }, [detail.id, detail.status]);
   const control=!!detail.parameters.model_action;
   const isImageJob = !control && (
     detail.model.startsWith('comfyui:')
     || detail.parameters.task_type === 'image_generate'
     || detail.parameters.task_type === 'comfy_workflow'
   );
-  const real=!control && !isImageJob && (detail.model.startsWith('ollama:') || detail.model.startsWith('lmstudio:'));
+  const real=!control && !isImageJob && isLlmModel(detail.model);
   const output=detail.runtime_state.text || (typeof detail.result?.text==='string' ? detail.result.text : '');
   const thinking=detail.runtime_state.thinking || (typeof detail.result?.thinking==='string' ? detail.result.thinking : '');
   const generatedImages: GeneratedImageArtifact[] = isImageJob && Array.isArray(detail.result?.images)
@@ -692,7 +985,7 @@ function JobDetails({detail,explanation,busy,error,onAction}:{detail:Job;explana
           {generatedImages.length > 0 ? (
             <div className="gcc-image-grid">
               {generatedImages.map((img, idx) => {
-                const src = img.url || (img.b64_json ? `data:${img.mime_type || 'image/png'};base64,${img.b64_json}` : '');
+                const src = resolveSafeImageSrc(img);
                 const dims = img.width && img.height ? `${img.width} × ${img.height}` : null;
                 return (
                   <figure className="gcc-image-card" key={img.artifact_id || `${img.filename}-${idx}`}>
@@ -707,7 +1000,7 @@ function JobDetails({detail,explanation,busy,error,onAction}:{detail:Job;explana
                       <div className="gcc-image-meta-info">
                         <strong title={img.filename}>{img.filename}</strong>
                         <span>
-                          {[dims, img.size_bytes ? formatBytes(img.size_bytes) : null].filter(Boolean).join(' · ') || img.mime_type}
+                          {[dims, img.size_bytes ? formatBytes(img.size_bytes) : null].filter(Boolean).join('　') || img.mime_type}
                         </span>
                       </div>
                       {src && (
@@ -758,13 +1051,98 @@ function JobDetails({detail,explanation,busy,error,onAction}:{detail:Job;explana
       </>}
       {control && <div className="gcc-inline-note"><Stack size={22}/><div><h3>{t('模型操作', 'Model Control Operation')}</h3><p>{detail.name}</p><Progress job={detail}/><p>{t('由指定主機執行，不會產生文字內容。操作送出後需等待執行器確認。', 'Executed on the target host without text generation. Awaiting runtime confirmation.')}</p></div></div>}
       {!real && !control && !isImageJob && <div className="gcc-inline-note"><Info size={18} /><p>{t('這是模擬工作，沒有執行 AI 推論。', 'This is a simulated job — no AI inference was executed.')}</p></div>}
-      <details className="gcc-disclosure" open={['queued','unknown','cancelling','failed'].includes(detail.status)}><summary><ListBullets size={18} />{t('排程說明', 'Scheduling Explanation')}</summary><div>{explanation ? <><p>{explanation.summary}</p>{explanation.queue_rank !== null && <p className="gcc-muted">{t(`目前排序 ${explanation.queue_rank} / ${explanation.queue_size} · 策略 ${explanation.policy_mode || 'dynamic'} · SLA ${explanation.sla_class || 'standard'}`, `Queue rank ${explanation.queue_rank} / ${explanation.queue_size} · Policy ${explanation.policy_mode || 'dynamic'} · SLA ${explanation.sla_class || 'standard'}`)}</p>}{detail.status==='queued' && explanation.candidates.map(n => <div className="gcc-candidate" key={n.node_id}><div className="gcc-sched-cand-head"><strong>{n.name}</strong>{n.recommended && <span className="gcc-sched-pill is-dispatch">{t('推薦主機', 'Recommended')}</span>}{n.warm_hit && <span className="gcc-sched-pill is-yield">{t('熱命中', 'Warm')}</span>}{n.score !== undefined && <code className="gcc-muted">Score {n.score.toFixed(2)}</code>}</div><p>{n.ready ? t('可接單，等待 Agent 輪詢', 'Ready — awaiting agent poll') : n.blockers.map(b => blockerLabel(b)).join(t('、', ', '))}</p>{n.score_breakdown && <div className="gcc-sched-breakdown">{Object.entries(n.score_breakdown).filter(([k,v])=>k!=='total' && Math.abs(v)>=0.05).map(([k,v])=><span key={k}>{k}: {v>=0?`+${v.toFixed(1)}`:v.toFixed(1)}</span>)}</div>}{n.holders.map(h => <p className="gcc-muted" key={h.id}>{t(`目前持有者：${h.source} · ${h.name}`, `Current holder: ${h.source} · ${h.name}`)}</p>)}</div>)}</> : <p className="gcc-muted">{t('正在讀取排程狀態…', 'Loading scheduler state…')}</p>}</div></details>
+      <details className="gcc-disclosure" open={['queued','unknown','cancelling','failed'].includes(detail.status)}><summary><ListBullets size={18} />{t('排程說明', 'Scheduling Explanation')}</summary><div>{explanation ? <><p>{explanation.summary}</p>{explanation.queue_rank !== null && <p className="gcc-muted">{t(`目前排序 ${explanation.queue_rank} / ${explanation.queue_size}　策略 ${explanation.policy_mode || 'dynamic'}　SLA ${explanation.sla_class || 'standard'}`, `Queue rank ${explanation.queue_rank} / ${explanation.queue_size}　Policy ${explanation.policy_mode || 'dynamic'}　SLA ${explanation.sla_class || 'standard'}`)}</p>}{detail.status==='queued' && explanation.candidates.map(n => <div className="gcc-candidate" key={n.node_id}><div className="gcc-sched-cand-head"><strong>{n.name}</strong>{n.recommended && <span className="gcc-sched-pill is-dispatch">{t('推薦主機', 'Recommended')}</span>}{n.warm_hit && <span className="gcc-sched-pill is-yield">{t('熱命中', 'Warm')}</span>}{n.score !== undefined && <code className="gcc-muted">Score {n.score.toFixed(2)}</code>}</div><p>{n.ready ? t('可接單，等待 Agent 輪詢', 'Ready — awaiting agent poll') : n.blockers.map(b => blockerLabel(b)).join(t('、', ', '))}</p>{n.score_breakdown && <div className="gcc-sched-breakdown">{Object.entries(n.score_breakdown).filter(([k,v])=>k!=='total' && Math.abs(v)>=0.05).map(([k,v])=><span key={k}>{k}: {v>=0?`+${v.toFixed(1)}`:v.toFixed(1)}</span>)}</div>}{n.holders.map(h => <p className="gcc-muted" key={h.id}>{t(`目前持有者：${h.source}　${h.name}`, `Current holder: ${h.source}　${h.name}`)}</p>)}</div>)}</> : <p className="gcc-muted">{t('正在讀取排程狀態…', 'Loading scheduler state…')}</p>}</div></details>
       <details className="gcc-disclosure"><summary><Pulse size={18} />{t('執行紀錄', 'Execution Timeline')} <span>{detail.events?.length || 0}</span></summary><ol className="gcc-timeline">{detail.events?.map(e => <li key={e.id}><time dateTime={e.created_at}>{formatTime(e.created_at)}</time><p>{translateApiText(e.message)}</p></li>)}</ol></details>
       {detail.result && <details className="gcc-disclosure gcc-raw"><summary><GitBranch size={18} />{t('原始回應', 'Raw Response')}</summary><pre>{JSON.stringify(detail.result,null,2)}</pre></details>}
-    </div><aside className="gcc-detail-aside"><h3>{t('執行資訊', 'Execution Info')}</h3><dl><dt>{t('模型', 'Model')}</dt><dd>{detail.model.replace(/^(ollama|lmstudio|comfyui):/,'')}</dd>{detail.parameters.original_model && <><dt>{t('原請求模型', 'Original Model')}</dt><dd>{detail.parameters.original_model.replace(/^(ollama|lmstudio|comfyui):/,'')}</dd></>}<dt>{t('來源應用', 'Source')}</dt><dd>{detail.source}</dd>{detail.parameters.sla_class && <><dt>SLA</dt><dd>{detail.parameters.sla_class}</dd></>}<dt>{t('執行主機', 'Host')}</dt><dd>{detail.node_id || t('等待分配', 'Pending assignment')}</dd>{detail.parameters.gpu_indices?.length ? <><dt>{t('指定 GPU', 'Target GPU')}</dt><dd>{detail.parameters.gpu_indices.map(i=>`GPU ${String(i).padStart(2,'0')}`).join(', ')}</dd></> : null}{inferenceParamTags.length > 0 && <><dt>{t('推論參數', 'Parameters')}</dt><dd className="gcc-param-pills">{inferenceParamTags.map(tag => <code key={tag}>{tag}</code>)}</dd></>}{loadConfigTags.length > 0 && <><dt>{t('載入參數', 'Load Config')}</dt><dd className="gcc-param-pills">{loadConfigTags.map(tag => <code key={tag}>{tag}</code>)}</dd></>}<dt>{t('優先級', 'Priority')}</dt><dd>{detail.priority}</dd>{detail.parameters.deadline_seconds ? <><dt>{t('截止秒數', 'Deadline')}</dt><dd>{detail.parameters.deadline_seconds}s</dd></> : null}<dt>{t('建立時間', 'Created')}</dt><dd>{formatTime(detail.created_at)}</dd>{detail.finished_at && <><dt>{t('完成時間', 'Finished')}</dt><dd>{formatTime(detail.finished_at)}</dd></>}</dl>
+    </div><aside className="gcc-detail-aside"><h3>{t('執行資訊', 'Execution Info')}</h3><dl><dt>{t('模型', 'Model')}</dt><dd>{splitModelRef(detail.model).name}</dd>{detail.parameters.original_model && <><dt>{t('原請求模型', 'Original Model')}</dt><dd>{splitModelRef(detail.parameters.original_model).name}</dd></>}<dt>{t('來源應用', 'Source')}</dt><dd>{detail.source}</dd>{detail.parameters.sla_class && <><dt>SLA</dt><dd>{detail.parameters.sla_class}</dd></>}<dt>{t('執行主機', 'Host')}</dt><dd>{detail.node_id || t('等待分配', 'Pending assignment')}</dd>{detail.parameters.gpu_indices?.length ? <><dt>{t('指定 GPU', 'Target GPU')}</dt><dd>{detail.parameters.gpu_indices.map(i=>`GPU ${String(i).padStart(2,'0')}`).join(', ')}</dd></> : null}{inferenceParamTags.length > 0 && <><dt>{t('推論參數', 'Parameters')}</dt><dd className="gcc-param-pills">{inferenceParamTags.map(tag => <code key={tag}>{tag}</code>)}</dd></>}{loadConfigTags.length > 0 && <><dt>{t('載入參數', 'Load Config')}</dt><dd className="gcc-param-pills">{loadConfigTags.map(tag => <code key={tag}>{tag}</code>)}</dd></>}<dt>{t('優先級', 'Priority')}</dt><dd>{detail.priority}</dd>{detail.parameters.deadline_seconds ? <><dt>{t('截止秒數', 'Deadline')}</dt><dd>{detail.parameters.deadline_seconds}s</dd></> : null}<dt>{t('建立時間', 'Created')}</dt><dd>{formatTime(detail.created_at)}</dd>{detail.finished_at && <><dt>{t('完成時間', 'Finished')}</dt><dd>{formatTime(detail.finished_at)}</dd></>}</dl>
       {detail.error && <div className="gcc-alert"><WarningCircle size={18} /><p>{translateApiText(detail.error)}</p></div>}
-      {(['queued','running','unknown'].includes(detail.status) && (!control || detail.status==='queued')) && <button className="gcc-button gcc-button--danger" disabled={busy} onClick={() => onAction(`/jobs/${detail.id}/cancel`)}>{busy ? <CircleNotch size={17} className="gcc-spin" /> : <X size={17} />}{t('取消任務', 'Cancel Job')}</button>}
-      {!control && ['failed','cancelled'].includes(detail.status) && <button className="gcc-button" disabled={busy} onClick={() => onAction(`/jobs/${detail.id}/retry`)}><ArrowClockwise size={17} />{t('建立重試任務', 'Retry Job')}</button>}
+      {(['queued','running'].includes(detail.status) && (!control || detail.status==='queued')) && <button className="gcc-button gcc-button--danger" disabled={busy} onClick={() => onAction(`/jobs/${encodeURIComponent(detail.id)}/cancel`)}>{busy ? <CircleNotch size={17} className="gcc-spin" /> : <X size={17} />}{t('取消任務', 'Cancel Job')}</button>}
+      {detail.status === 'unknown' && (
+        <section className="gcc-resolve-box" aria-label={t('強制結案並釋放工作槽', 'Resolve and release slot')}>
+          <strong>{t('狀態未確認，強制結案', 'Unconfirmed state, force resolve')}</strong>
+          <p className="gcc-muted">
+            {t(
+              '此任務租約已逾時且狀態未確認，目前仍佔用主機工作槽。請先確認遠端程序已停止，再選擇結案狀態以釋放槽位。',
+              'Job lease expired with unconfirmed status and is still holding the host execution slot. Confirm the remote process is stopped before resolving.',
+            )}
+          </p>
+          {resolveChoice === null ? (
+            <div className="gcc-resolve-actions">
+              <button
+                type="button"
+                className="gcc-button gcc-button--danger"
+                disabled={busy}
+                onClick={() => { setResolveChoice('failed'); setResolveConfirmed(false); }}
+              >
+                {t('標記失敗並釋放槽位', 'Mark Failed & Release')}
+              </button>
+              <button
+                type="button"
+                className="gcc-button"
+                disabled={busy}
+                onClick={() => { setResolveChoice('cancelled'); setResolveConfirmed(false); }}
+              >
+                {t('標記取消並釋放槽位', 'Mark Cancelled & Release')}
+              </button>
+            </div>
+          ) : (
+            <div className="gcc-resolve-confirm">
+              <p className="gcc-resolve-confirm-title">
+                {resolveChoice === 'failed'
+                  ? t('二次確認：強制標記為「失敗」並釋放工作槽', 'Secondary Confirmation: Mark as Failed & Release Slot')
+                  : t('二次確認：強制標記為「已取消」並釋放工作槽', 'Secondary Confirmation: Mark as Cancelled & Release Slot')}
+              </p>
+              <label className="gcc-resolve-check">
+                <input
+                  type="checkbox"
+                  checked={resolveConfirmed}
+                  disabled={busy}
+                  onChange={e => setResolveConfirmed(e.target.checked)}
+                />
+                <span>{t('我已確認遠端主機上的該程序已停止或不再執行', 'I confirm the remote process for this job has stopped')}</span>
+              </label>
+              <label className="gcc-field" style={{ marginBlock: 8 }}>
+                <span>{t('結案備註（選填）', 'Resolution Reason (Optional)')}</span>
+                <input
+                  type="text"
+                  maxLength={500}
+                  disabled={busy}
+                  value={resolveReason}
+                  onChange={e => setResolveReason(e.target.value)}
+                  placeholder={t('例如：遠端 worker 重啟，已確認程序結束', 'e.g. Verified worker exited on host')}
+                />
+              </label>
+              <div className="gcc-resolve-actions">
+                <button
+                  type="button"
+                  className="gcc-button gcc-button--quiet"
+                  disabled={busy}
+                  onClick={() => { setResolveChoice(null); setResolveConfirmed(false); }}
+                >
+                  {t('返回', 'Back')}
+                </button>
+                <button
+                  type="button"
+                  className="gcc-button gcc-button--danger"
+                  disabled={busy || !resolveConfirmed}
+                  onClick={async () => {
+                    const ok = await onResolveUnknown(detail, resolveChoice, resolveReason);
+                    if (ok) {
+                      setResolveChoice(null);
+                      setResolveConfirmed(false);
+                      setResolveReason('');
+                    }
+                  }}
+                >
+                  {busy && <CircleNotch size={16} className="gcc-spin" />}
+                  {t('確認強制結案', 'Confirm Force Resolve')}
+                </button>
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+      {!control && ['failed','cancelled'].includes(detail.status) && <button className="gcc-button" disabled={busy} onClick={() => onAction(`/jobs/${encodeURIComponent(detail.id)}/retry`)}><ArrowClockwise size={17} />{t('建立重試任務', 'Retry Job')}</button>}
       {detail.status==='cancelling' && <p className="gcc-cancel-note" role="status">{t('已請求取消，等待本次生成結束並確認停止。', 'Cancellation requested — awaiting confirmation of stop.')}</p>}
       {real && <p className="gcc-detail-note"><Info size={16} />{t('生成長度不固定。完成後會回報實際 token 數。', 'Output length varies by model; actual token count is reported upon completion.')}</p>}
     </aside></div>
@@ -777,4 +1155,4 @@ function DetailPanel({onClose,children}:{onClose:()=>void;children:React.ReactNo
   return <dialog ref={ref} className="gcc-dialog gcc-detail-dialog" aria-labelledby="detail-title" onCancel={onClose} onClick={e => {if(e.target===e.currentTarget) {const box=e.currentTarget.getBoundingClientRect();if(e.clientX<box.left || e.clientX>box.right || e.clientY<box.top || e.clientY>box.bottom) onClose();}}}>{children}</dialog>;
 }
 
-createRoot(document.getElementById('root')!).render(<React.StrictMode><I18nProvider><IconContext.Provider value={{weight:"regular", "aria-hidden":true}}><App/></IconContext.Provider></I18nProvider></React.StrictMode>);
+createRoot(document.getElementById('root')!).render(<React.StrictMode><ErrorBoundary><I18nProvider><IconContext.Provider value={{weight:"regular", "aria-hidden":true}}><App/></IconContext.Provider></I18nProvider></ErrorBoundary></React.StrictMode>);

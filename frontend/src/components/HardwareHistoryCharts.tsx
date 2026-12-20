@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import {
   type HardwareGpuSeriesMeta,
+  type SensorSeriesMeta,
   type HardwareThermalCurveBin,
   type HardwareTimeseriesPoint,
 } from '../api';
@@ -15,11 +16,12 @@ const GPU_COLORS = [
   'var(--color-ink-2)',
 ];
 
-export type TelemetryChartMode = 'thermal' | 'compute' | 'system';
+export type TelemetryChartMode = 'devices' | 'thermal' | 'compute' | 'system';
 
 interface TelemetryChartProps {
   points: HardwareTimeseriesPoint[];
   gpuMeta: HardwareGpuSeriesMeta[];
+  sensorMeta?: SensorSeriesMeta[];
   mode: TelemetryChartMode;
   tempWarnC: number;
   tempCritC: number;
@@ -28,6 +30,7 @@ interface TelemetryChartProps {
 export function HardwareTelemetryChart({
   points,
   gpuMeta,
+  sensorMeta = [],
   mode,
   tempWarnC,
   tempCritC,
@@ -35,6 +38,20 @@ export function HardwareTelemetryChart({
   const { t } = useI18n();
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
 
+  const thermal = mode === 'devices' || mode === 'thermal';
+  const devices = mode === 'devices' ? [
+    ...gpuMeta.filter(gpu => !sensorMeta.some(s => s.node_id === gpu.node_id) ||
+      points.some(p => p.per_gpu_temp[gpu.key] != null)).map(gpu => ({
+      ...gpu, read: (p: HardwareTimeseriesPoint) => p.per_gpu_temp[gpu.key],
+    })),
+    ...sensorMeta.map(sensor => ({
+      ...sensor, read: (p: HardwareTimeseriesPoint) => p.sensor_temps?.[sensor.key],
+    })),
+  ].map((device, index) => ({
+    ...device,
+    color: GPU_COLORS[index] ?? `hsl(${(index * 137.508) % 360} 72% 60%)`,
+    available: points.some(p => device.read(p) != null),
+  })) : [];
   const W = 820;
   const H = 268;
   const pad = { top: 20, right: 20, bottom: 34, left: 52 };
@@ -46,8 +63,8 @@ export function HardwareTelemetryChart({
       <div className="gcc-chart-empty">
         <p>
           {t(
-            '目前區間尚無硬體歷史遙測紀錄，主機 Agent 連線後每 4 秒自動寫入。',
-            'No hardware history samples in this range yet. Samples are recorded every 4 seconds once an agent connects.',
+            '目前區間尚無硬體歷史遙測紀錄，請確認 SSH 或主機 Agent 已連線。',
+            'No hardware history samples in this range yet. Check the SSH or host agent connection.',
           )}
         </p>
       </div>
@@ -55,8 +72,8 @@ export function HardwareTelemetryChart({
   }
 
   const n = points.length;
-  const maxY = mode === 'thermal' ? 100 : 100;
-  const ticks = mode === 'thermal' ? [0, 25, 50, 75, 100] : [0, 25, 50, 75, 100];
+  const maxY = 100;
+  const ticks = [0, 25, 50, 75, 100];
   const xFor = (i: number) => (n === 1 ? pad.left + plotW / 2 : pad.left + (i / (n - 1)) * plotW);
   const yFor = (val: number) => pad.top + plotH - Math.min(1, Math.max(0, val / maxY)) * plotH;
 
@@ -76,7 +93,7 @@ export function HardwareTelemetryChart({
   };
 
   const labelStride = Math.max(1, Math.ceil(n / 6));
-  const step = plotW / Math.max(1, n);
+  const step = plotW / Math.max(1, n - 1);
   const hovered = hoverIdx !== null && points[hoverIdx] ? points[hoverIdx] : null;
   const hoveredX = hoverIdx !== null ? xFor(hoverIdx) : 0;
 
@@ -96,26 +113,26 @@ export function HardwareTelemetryChart({
             <g key={tv}>
               <line x1={pad.left} x2={W - pad.right} y1={y} y2={y} className="gcc-chart-grid" />
               <text x={pad.left - 8} y={y + 4} textAnchor="end" className="gcc-chart-axis-text">
-                {mode === 'thermal' ? `${tv}°C` : `${tv}%`}
+                {thermal ? `${tv}°C` : `${tv}%`}
               </text>
             </g>
           );
         })}
 
         {/* Thermal mode: per-GPU temperature curves + fan % + thresholds */}
-        {mode === 'thermal' && (
+        {thermal && (
           <>
             <line x1={pad.left} x2={W - pad.right} y1={yFor(tempCritC)} y2={yFor(tempCritC)} stroke="var(--color-error)" strokeWidth="1" strokeDasharray="4 4" opacity="0.7" />
             <text x={W - pad.right - 4} y={yFor(tempCritC) - 4} textAnchor="end" className="gcc-chart-ref-label" style={{ fill: 'var(--color-error)' }}>
-              CRIT {tempCritC}°C
+              {t('GPU 危險', 'GPU Critical')} {tempCritC} °C
             </text>
             <line x1={pad.left} x2={W - pad.right} y1={yFor(tempWarnC)} y2={yFor(tempWarnC)} stroke="var(--color-warning)" strokeWidth="1" strokeDasharray="3 4" opacity="0.7" />
             <text x={W - pad.right - 4} y={yFor(tempWarnC) - 4} textAnchor="end" className="gcc-chart-ref-label is-warn">
-              WARN {tempWarnC}°C
+              {t('GPU 警戒', 'GPU Warning')} {tempWarnC} °C
             </text>
 
             {/* Avg fan speed dashed line */}
-            {n > 1 && (
+            {mode === 'thermal' && n > 1 && (
               <path
                 d={buildPath(p => p.avg_fan_pct)}
                 fill="none"
@@ -126,31 +143,34 @@ export function HardwareTelemetryChart({
               />
             )}
 
-            {/* Multi-GPU lines (or aggregate temp if single/no meta) */}
-            {gpuMeta.length > 0 ? (
-              gpuMeta.map((gm, idx) => {
-                const color = GPU_COLORS[idx % GPU_COLORS.length];
-                const d = buildPath(p => p.per_gpu_temp[gm.key]);
-                if (!d) return null;
-                return n > 1 ? (
-                  <path key={gm.key} d={d} fill="none" stroke={color} strokeWidth="2.2" strokeLinejoin="round" />
-                ) : (
-                  <circle
-                    key={gm.key}
-                    cx={xFor(0)}
-                    cy={yFor(points[0].per_gpu_temp[gm.key] ?? 0)}
-                    r="5"
-                    fill={color}
-                  />
-                );
-              })
-            ) : (
-              n > 1 ? (
-                <path d={buildPath(p => p.avg_temp_c)} fill="none" stroke="var(--color-warning)" strokeWidth="2.2" />
-              ) : (
-                points[0].avg_temp_c != null && <circle cx={xFor(0)} cy={yFor(points[0].avg_temp_c)} r="5" fill="var(--color-warning)" />
-              )
-            )}
+            {devices.filter(device => device.available).map(device => (
+              <g key={device.key}>
+                <title>{device.full_label}</title>
+                <path d={buildPath(device.read)} fill="none"
+                  stroke={device.color} strokeWidth="2.4" strokeLinejoin="round" />
+                {points.map((point, i) => {
+                  const value = device.read(point);
+                  if (value == null || (i !== hoverIdx && (i > 0 && device.read(points[i-1]) != null || i+1 < n && device.read(points[i+1]) != null))) return null;
+                  return <circle key={i} cx={xFor(i)} cy={yFor(value)} r="3" fill={device.color} />;
+                })}
+              </g>
+            ))}
+            {mode === 'thermal' && (['avg_temp_c', 'max_temp_c'] as const).map(key => {
+              const peak = key === 'max_temp_c';
+              const color = peak ? 'var(--color-error)' : 'var(--color-accent)';
+              return (
+                <g key={key}>
+                  <path d={buildPath(p => p[key])} fill="none" stroke={color}
+                    strokeWidth={peak ? 2 : 3} strokeDasharray={peak ? '7 5' : undefined} strokeLinejoin="round" />
+                  {points.map((point, i) => {
+                    const value = point[key];
+                    if (value == null || (i !== hoverIdx && (points[i-1]?.[key] != null || points[i+1]?.[key] != null))) return null;
+                    return <circle key={i} cx={xFor(i)} cy={yFor(value)} r={peak ? 5 : 3}
+                      fill={peak ? 'none' : color} stroke={color} strokeWidth="1.5" />;
+                  })}
+                </g>
+              );
+            })}
           </>
         )}
 
@@ -159,7 +179,7 @@ export function HardwareTelemetryChart({
           <>
             <line x1={pad.left} x2={W - pad.right} y1={yFor(88)} y2={yFor(88)} stroke="var(--color-warning)" strokeWidth="1" strokeDasharray="3 4" opacity="0.65" />
             <text x={W - pad.right - 4} y={yFor(88) - 4} textAnchor="end" className="gcc-chart-ref-label is-warn">
-              VRAM WARN 88%
+              {t('顯存警戒', 'VRAM warning')} 88%
             </text>
             {n > 1 ? (
               <>
@@ -195,9 +215,9 @@ export function HardwareTelemetryChart({
 
         {/* X axis labels */}
         {points.map((p, i) => {
-          if (i % labelStride !== 0 && i !== n - 1) return null;
+          if (i !== n - 1 && (i % labelStride !== 0 || n - 1 - i < labelStride / 2)) return null;
           return (
-            <text key={`x-${i}`} x={xFor(i)} y={H - 10} textAnchor="middle" className="gcc-chart-axis-text">
+            <text key={`x-${i}`} x={xFor(i)} y={H - 10} textAnchor={i === n - 1 && n > 1 ? "end" : "middle"} className="gcc-chart-axis-text">
               {p.label}
             </text>
           );
@@ -223,24 +243,26 @@ export function HardwareTelemetryChart({
             key={`hit-${i}`}
             x={n === 1 ? pad.left : Math.max(pad.left, xFor(i) - step / 2)}
             y={pad.top}
-            width={n === 1 ? plotW : Math.max(4, step)}
+            width={n === 1 ? plotW : i === 0 || i === n - 1 ? step / 2 : step}
             height={plotH}
             fill="transparent"
-            onMouseEnter={() => setHoverIdx(i)}
+            onPointerEnter={() => setHoverIdx(i)}
           />
         ))}
       </svg>
 
       <div className="gcc-chart-footer">
         <div className="gcc-chart-legend">
+          {devices.map(gpu => (
+            <span key={gpu.key}>
+              <i style={{ width: 20, height: 3, background: gpu.available ? gpu.color : 'var(--color-muted)' }} />
+              {gpu.full_label} {gpu.available ? '(°C)' : t('（無溫度資料）', '(No temperature data)')}
+            </span>
+          ))}
           {mode === 'thermal' && (
             <>
-              {gpuMeta.map((gm, idx) => (
-                <span key={gm.key}>
-                  <i style={{ background: GPU_COLORS[idx % GPU_COLORS.length] }} />
-                  {gm.label} (°C)
-                </span>
-              ))}
+              <span><i style={{ width: 22, height: 3, background: 'var(--color-accent)' }} />{t('平均溫度 (°C)', 'Average (°C)')}</span>
+              <span><i style={{ width: 22, height: 0, borderTop: '2px dashed var(--color-error)' }} />{t('最高溫度 (°C)', 'Peak (°C)')}</span>
               <span><i style={{ background: 'var(--color-muted)' }} />{t('平均風扇轉速 (%)', 'Avg Fan (%)')}</span>
             </>
           )}
@@ -261,13 +283,16 @@ export function HardwareTelemetryChart({
         {hovered ? (
           <div className="gcc-chart-tooltip-bar">
             <strong>{hovered.label}</strong>
+            {devices.filter(device => device.available).map(device => {
+              const value = device.read(hovered);
+              return <span key={device.key}>{device.full_label} <b style={{ color: device.color }}>
+                {value != null ? value.toFixed(1) + '°C' : '—'}
+              </b></span>;
+            })}
             {mode === 'thermal' && (
               <>
-                {gpuMeta.map(gm =>
-                  hovered.per_gpu_temp[gm.key] != null ? (
-                    <span key={gm.key}>{gm.label} <b>{hovered.per_gpu_temp[gm.key].toFixed(0)}°C</b></span>
-                  ) : null,
-                )}
+                <span>{t('平均溫度', 'Average')} <b>{hovered.avg_temp_c != null ? hovered.avg_temp_c.toFixed(1) + '°C' : '—'}</b></span>
+                <span>{t('最高溫度', 'Peak')} <b>{hovered.max_temp_c != null ? hovered.max_temp_c.toFixed(1) + '°C' : '—'}</b></span>
                 {hovered.avg_fan_pct != null && <span>{t('風扇', 'Fan')} <b>{hovered.avg_fan_pct.toFixed(0)}%</b></span>}
                 {hovered.avg_clock_mhz != null && <span><b>{Math.round(hovered.avg_clock_mhz)} MHz</b></span>}
               </>

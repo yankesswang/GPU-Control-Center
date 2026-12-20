@@ -190,7 +190,7 @@ export function LmStudioLoadDialog({
               <h2 id="lms-load-title">{displayName}</h2>
               <p className="gcc-create-description" style={{ marginBlockEnd: 0 }}>
                 <code>{node.name}</code>
-                <span> · {resident ? t('已載入（套用後會重新載入實例）', 'Currently loaded (applying will reload instance)') : t('尚未載入（套用後立即載入）', 'Unloaded (applying will load immediately)')}</span>
+                <span>　{resident ? t('已載入（套用後會重新載入實例）', 'Currently loaded (applying will reload instance)') : t('尚未載入（套用後立即載入）', 'Unloaded (applying will load immediately)')}</span>
               </p>
             </div>
             <button type="button" className="gcc-button gcc-button--quiet gcc-btn-sm" onClick={resetDefaults} disabled={busy}>
@@ -295,7 +295,7 @@ export function LmStudioLoadDialog({
                           onClick={() => toggleGpu(g.index)}
                           disabled={busy}
                         >
-                          GPU {g.index}{freeGb !== null ? ` · ${freeGb}G` : ''}
+                          GPU {g.index}{freeGb !== null ? `　${freeGb}G` : ''}
                         </button>
                       );
                     })}

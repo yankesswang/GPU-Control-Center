@@ -58,30 +58,56 @@ export function EnergyPanel({ nodes }: { nodes: Node[] }) {
   const [error, setError] = useState('');
   const [editingTariff, setEditingTariff] = useState(false);
   const loadingRef = useRef(false);
+  const pendingRef = useRef(false);
+  const requestSeqRef = useRef(0);
+  const mountedRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const hasDemoNodes = nodes.some(n => n.mode === 'demo' || n.metrics?.simulated);
   const activeRangeMeta = RANGES.find(r => r.id === range) || RANGES[0];
 
-  const loadAnalytics = useCallback(async () => {
-    if (loadingRef.current) return;
+  const loadAnalytics = useCallback(async (force = false) => {
+    if (loadingRef.current) {
+      if (force) {
+        requestSeqRef.current += 1;
+        pendingRef.current = true;
+      }
+      return;
+    }
     loadingRef.current = true;
+    const seq = ++requestSeqRef.current;
     try {
       const qs = new URLSearchParams({ range });
       if (nodeFilter) qs.set('node_id', nodeFilter);
       if (includeSimulated) qs.set('include_simulated', 'true');
       const res = await api<EnergyAnalytics>(`/energy/analytics?${qs.toString()}`);
+      if (!mountedRef.current || seq !== requestSeqRef.current) return;
       setAnalytics(res);
       setError('');
     } catch (e) {
+      if (!mountedRef.current || seq !== requestSeqRef.current) return;
       setError(e instanceof Error ? e.message : t('無法載入電費資料', 'Failed to load energy data'));
     } finally {
       loadingRef.current = false;
+      if (pendingRef.current && mountedRef.current) {
+        pendingRef.current = false;
+        void loadAnalyticsRef.current(true);
+      }
     }
   }, [range, nodeFilter, includeSimulated, t]);
 
+  const loadAnalyticsRef = useRef(loadAnalytics);
+  loadAnalyticsRef.current = loadAnalytics;
+
   useEffect(() => {
-    void loadAnalytics();
-    const id = setInterval(() => void loadAnalytics(), 5000);
+    void loadAnalytics(true);
+    const id = setInterval(() => void loadAnalytics(false), 5000);
     return () => clearInterval(id);
   }, [loadAnalytics]);
 
@@ -175,7 +201,7 @@ export function EnergyPanel({ nodes }: { nodes: Node[] }) {
           )}
         </div>
         <div className="gcc-energy-toolbar-right">
-          <button type="button" className="gcc-button gcc-button--primary" onClick={() => setEditingTariff(true)}>
+          <button type="button" className="gcc-button" onClick={() => setEditingTariff(true)}>
             <SlidersHorizontal size={16} />
             {t('電價設定', 'Rates')}
           </button>
@@ -186,7 +212,7 @@ export function EnergyPanel({ nodes }: { nodes: Node[] }) {
         <div className="gcc-alert" role="alert">
           <WarningCircle size={19} />
           <p>{error}</p>
-          <button type="button" className="gcc-button gcc-button--quiet" onClick={() => void loadAnalytics()}>
+          <button type="button" className="gcc-button gcc-button--quiet" onClick={() => void loadAnalytics(true)}>
             {t('重試', 'Retry')}
           </button>
         </div>
@@ -229,12 +255,12 @@ export function EnergyPanel({ nodes }: { nodes: Node[] }) {
                     />
                   </div>
                   <small>
-                    {t('大約每天', 'About')} {formatMoney(sum.forecast.daily_avg_cost, cur, 0)} · {t('上限', 'Cap')} {formatMoney(sum.forecast.monthly_budget, cur, 0)}
+                    {t('大約每天', 'About')} {formatMoney(sum.forecast.daily_avg_cost, cur, 0)}　{t('上限', 'Cap')} {formatMoney(sum.forecast.monthly_budget, cur, 0)}
                   </small>
                 </div>
               ) : (
                 <p className="gcc-kpi-sub">
-                  {t('大約每天', 'About')} {formatMoney(sum.forecast.daily_avg_cost, cur, 0)} · {formatKwh(sum.forecast.projected_30d_kwh, isZh)}
+                  {t('大約每天', 'About')} {formatMoney(sum.forecast.daily_avg_cost, cur, 0)}　{formatKwh(sum.forecast.projected_30d_kwh, isZh)}
                 </p>
               )}
             </article>
@@ -366,8 +392,8 @@ export function EnergyPanel({ nodes }: { nodes: Node[] }) {
                                 <strong>{g.gpu_name.replace(/^NVIDIA\s+(GeForce\s+)?/i, '')}</strong>
                                 <small>
                                   {t('平均', 'Avg')} {g.avg_w.toFixed(0)}W
-                                  {g.avg_temperature_c !== null && ` · ${g.avg_temperature_c.toFixed(0)}°C`}
-                                  {g.idle_pct >= 20 && ` · ${t('待機', 'Idle')} ${g.idle_pct.toFixed(0)}%`}
+                                  {g.avg_temperature_c !== null && `　${g.avg_temperature_c.toFixed(0)}°C`}
+                                  {g.idle_pct >= 20 && `　${t('待機', 'Idle')} ${g.idle_pct.toFixed(0)}%`}
                                 </small>
                               </div>
                               <div className="gcc-gpu-cost-right">
@@ -399,8 +425,8 @@ export function EnergyPanel({ nodes }: { nodes: Node[] }) {
                             <div>
                               <strong>{m.is_idle ? t('待機中（未執行模型）', 'Idle (No Active Model)') : m.model}</strong>
                               <small>
-                                {m.hours.toFixed(1)} {t('小時', 'h')} · {m.avg_w.toFixed(0)}W
-                                {m.job_count > 0 && ` · ${m.job_count} ${t('次推論', 'runs')}`}
+                                {m.hours.toFixed(1)} {t('小時', 'h')}　{m.avg_w.toFixed(0)}W
+                                {m.job_count > 0 && `　${m.job_count} ${t('次推論', 'runs')}`}
                               </small>
                             </div>
                             <div className="gcc-gpu-cost-right">
@@ -428,7 +454,7 @@ export function EnergyPanel({ nodes }: { nodes: Node[] }) {
                         <div className="gcc-gpu-cost-head">
                           <div>
                             <strong><Cpu size={13} style={{ verticalAlign: '-2px', marginInlineEnd: 5 }} />{n.node_name}</strong>
-                            <small>{t('平均', 'Avg')} {n.avg_w.toFixed(0)}W · {n.hours.toFixed(1)} {t('小時', 'h')}</small>
+                            <small>{t('平均', 'Avg')} {n.avg_w.toFixed(0)}W　{n.hours.toFixed(1)} {t('小時', 'h')}</small>
                           </div>
                           <div className="gcc-gpu-cost-right">
                             <strong>{formatMoney(n.cost, cur, 2)}</strong>
@@ -478,14 +504,14 @@ export function EnergyPanel({ nodes }: { nodes: Node[] }) {
                           ? t('固定每度電價', 'Flat rate')
                           : tariff.tariff_mode === 'tiered'
                             ? t(
-                                `累進${live.current_tier_index ? `第 ${live.current_tier_index} 級` : ''}${tariff.use_seasonal_rates ? (live.is_summer ? '（夏月）' : '（非夏月）') : ''}${sum.current_cycle_kwh != null ? ` · 本期累計 ${sum.current_cycle_kwh.toFixed(1)} 度` : ''}`,
-                                `Tiered${live.current_tier_index ? ` #${live.current_tier_index}` : ''}${tariff.use_seasonal_rates ? (live.is_summer ? ' (Summer)' : ' (Non-Summer)') : ''}${sum.current_cycle_kwh != null ? ` · ${sum.current_cycle_kwh.toFixed(1)} kWh cycle` : ''}`,
+                                `累進${live.current_tier_index ? `第 ${live.current_tier_index} 級` : ''}${tariff.use_seasonal_rates ? (live.is_summer ? '（夏月）' : '（非夏月）') : ''}${sum.current_cycle_kwh != null ? `　本期累計 ${sum.current_cycle_kwh.toFixed(1)} 度` : ''}`,
+                                `Tiered${live.current_tier_index ? ` #${live.current_tier_index}` : ''}${tariff.use_seasonal_rates ? (live.is_summer ? ' (Summer)' : ' (Non-Summer)') : ''}${sum.current_cycle_kwh != null ? `　${sum.current_cycle_kwh.toFixed(1)} kWh cycle` : ''}`,
                               )
                             : t(
-                                `${tierLabel(live.current_tier)}時段${tariff.use_seasonal_rates ? (live.is_summer ? '（夏月）' : '（非夏月）') : ''} · 每 4 秒採樣`,
-                                `${tierLabel(live.current_tier)} tier${tariff.use_seasonal_rates ? (live.is_summer ? ' (Summer)' : ' (Non-Summer)') : ''} · 4s sampling`,
+                                `${tierLabel(live.current_tier)}時段${tariff.use_seasonal_rates ? (live.is_summer ? '（夏月）' : '（非夏月）') : ''}　每 4 秒採樣`,
+                                `${tierLabel(live.current_tier)} tier${tariff.use_seasonal_rates ? (live.is_summer ? ' (Summer)' : ' (Non-Summer)') : ''}　4s sampling`,
                               )}
-                        {tariff.tax_rate_pct > 0 && ` · +${tariff.tax_rate_pct}% ${t('稅', 'tax')}`}
+                        {tariff.tax_rate_pct > 0 && `　+${tariff.tax_rate_pct}% ${t('稅', 'tax')}`}
                       </small>
                     </div>
                     <strong>{live.current_rate.toFixed(2)} {isZh ? '元/度' : `${cur}/kWh`}</strong>
@@ -507,7 +533,7 @@ export function EnergyPanel({ nodes }: { nodes: Node[] }) {
                       <span>{t('4. 預估月電費', '4. Monthly Est.')}</span>
                       <small>
                         {t('目前日均', 'Daily avg')} {formatMoney(sum.forecast.daily_avg_cost, cur, 1)} × 30 {t('天', 'days')}
-                        {tariff.fixed_monthly_charge > 0 && ` · ${t('含月基本費', 'incl. base')} ${formatMoney(tariff.fixed_monthly_charge, cur, 0)}`}
+                        {tariff.fixed_monthly_charge > 0 && `　${t('含月基本費', 'incl. base')} ${formatMoney(tariff.fixed_monthly_charge, cur, 0)}`}
                       </small>
                     </div>
                     <strong>{formatMoney(sum.forecast.projected_30d_cost, cur, 0)}/{t('月', 'mo')}</strong>
@@ -611,7 +637,7 @@ export function EnergyPanel({ nodes }: { nodes: Node[] }) {
           onClose={() => setEditingTariff(false)}
           onSaved={async () => {
             setEditingTariff(false);
-            await loadAnalytics();
+            await loadAnalytics(true);
           }}
         />
       )}
@@ -689,7 +715,7 @@ function TouDayStrip({ windows }: { windows: TouWindow[] }) {
           <span
             key={h}
             className={`is-${tier}`}
-            title={`${String(h).padStart(2, '0')}:00–${String(h + 1).padStart(2, '0')}:00 · ${label}`}
+            title={`${String(h).padStart(2, '0')}:00–${String(h + 1).padStart(2, '0')}:00　${label}`}
           />
         );
       })}

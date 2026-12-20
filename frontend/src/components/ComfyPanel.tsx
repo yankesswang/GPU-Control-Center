@@ -1,12 +1,12 @@
-import { ModelActivity } from './ModelActivity';
 import {useMemo, useState} from 'react';
 import { CheckSquare, CircleNotch, Cpu, Database, DotsSixVertical, DownloadSimple, Eject, Eye, EyeSlash, FlowArrow, Queue, SlidersHorizontal, Stack, Star, WarningCircle, X } from '@phosphor-icons/react';
-import { estimateModelVram, formatBytes, modelDisplayName, useFavoriteModels, useModelMemory, type Job, type Node } from '../api';
+import { estimateModelVram, formatBytes, measuredVramMb, modelDisplayName, useFavoriteModels, useModelMemory, type Job, type Node } from '../api';
 import { useI18n } from '../i18n';
 import type { ModelActionHandler, ModelHiddenHandler, ModelRenameHandler } from './ModelControls';
 import { ComfyLoadDialog } from './ComfyLoadDialog';
-import { Badge, EditableModelName } from './ui';
+import { Badge, EditableModelName, VramSourceIcon } from './ui';
 import { buildComfyDragPayload, useModelDrag } from './modelDrag';
+import { RuntimeStartBar } from './RemoteInventory';
 
 const NON_MODEL_FOLDERS = new Set(['custom_nodes', 'configs', 'datasets']);
 const LOADABLE_FOLDERS = new Set(['diffusion_models', 'unet_gguf', 'checkpoints', 'text_encoders', 'clip']);
@@ -26,7 +26,7 @@ function formatDeviceName(raw: string): string {
   const match = raw.match(/^cuda:(\d+)\s+(.+?)(?:\s*:\s*(.+))?$/i);
   if (!match) return raw;
   const [, idx, gpuName] = match;
-  return `${gpuLabel(Number(idx))} · ${shortGpuName(gpuName)}`;
+  return `${gpuLabel(Number(idx))}　${shortGpuName(gpuName)}`;
 }
 
 export function ComfyPanel({node,jobs,busy,onAction,onRename,onHiddenChange}:{node:Node;jobs:Job[];busy:boolean;onAction:ModelActionHandler;onRename:ModelRenameHandler;onHiddenChange:ModelHiddenHandler}) {
@@ -154,8 +154,9 @@ export function ComfyPanel({node,jobs,busy,onAction,onRename,onHiddenChange}:{no
   const disabled=busy || !!active || !canControl;
   const isUnloadingAll=active?.model==='comfyui:*' && active.parameters.model_action==='unload';
 
-  const statusBanner = active?.model.startsWith('comfyui:')
-    ? { id: active.id, dismissible: false, tone: 'info' as const, text: active.parameters.model_action ? <ModelActivity key={active.id} job={active} node={node}/> : active.name }
+  // Warm-up and unload progress shows in the model's own row.
+  const statusBanner = active?.model.startsWith('comfyui:') && !active.parameters.model_action
+    ? { id: active.id, dismissible: false, tone: 'info' as const, text: active.name }
     : latest?.status==='failed' && dismissedErrorId !== latest.id
       ? { id: latest.id, dismissible: true, tone: 'error' as const, text: t(`ComfyUI 操作失敗：${latest.error || '請查看任務紀錄。'}`, `ComfyUI operation failed: ${latest.error ? translateApiText(latest.error) : 'see job log.'}`) }
       : null;
@@ -166,17 +167,23 @@ export function ComfyPanel({node,jobs,busy,onAction,onRename,onHiddenChange}:{no
     const kind = folderToComfyKind(folder);
     const isPreloaded = preloadedModel === file;
     const isObservedActive = activeModelNames.has(file);
-    const isLoaded = isPreloaded || isObservedActive;
-    const operation = active?.model === modelId ? active.parameters.model_action : undefined;
+    // Warming only caches the loader; the model counts as loaded once it is seen in VRAM.
+    const isLoaded = isObservedActive;
+    // Keep the row busy until the host reports after the job, so it never flashes its old state.
+    const operation = active?.model === modelId ? active.parameters.model_action
+      : latest?.model === modelId && latest.status === 'completed' && !!latest.finished_at && latest.finished_at > node.last_seen
+        ? latest.parameters.model_action : undefined;
     const activeTargetKey = active?.model === modelId && operation === 'load'
       ? (active.parameters.gpu_indices?.length ? String(active.parameters.gpu_indices[0]) : 'default')
       : null;
     const shouldReplace = Boolean(preloadedModel || activeModels.length);
     const isChecked = activeChecked.includes(modelId);
-    const statusTag = isObservedActive && isQueueRunning
-      ? `${t('執行中', 'Running')}${isPreloaded ? ` · ${formatTargetDevice(preloadedDevice)}` : ''}`
+    const statusTag = operation
+      ? (operation === 'unload' ? t('卸載中…', 'Unloading…') : t('預熱中…', 'Warming up…'))
+      : isObservedActive && isQueueRunning
+      ? `${t('執行中', 'Running')}${isPreloaded ? `　${formatTargetDevice(preloadedDevice)}` : ''}`
       : isPreloaded
-        ? `${t('已預載快取', 'Preloaded')} · ${formatTargetDevice(preloadedDevice)}`
+        ? `${t('已預熱 · 執行時載入顯存', 'Warmed · loads into VRAM when a workflow runs')}　${formatTargetDevice(preloadedDevice)}`
         : isObservedActive
           ? t('已載入快取', 'Cached')
           : null;
@@ -187,7 +194,7 @@ export function ComfyPanel({node,jobs,busy,onAction,onRename,onHiddenChange}:{no
     const starred = isFavorite(node.id, modelId);
     const useCount = getUsageCount(node.id, modelId);
     const activeInfo = activeModelMap.get(file);
-    const recordedMb = getRecordedVramMb(node.id, modelId);
+    const recordedMb = measuredVramMb(node, modelId) ?? getRecordedVramMb(node.id, modelId);
     const vramEst = estimateModelVram({
       name: file,
       runtime: 'comfyui',
@@ -205,8 +212,9 @@ export function ComfyPanel({node,jobs,busy,onAction,onRename,onHiddenChange}:{no
     return <li
       key={file}
       draggable={canDrag}
-      className={`gcc-clean-row${isLoaded ? ' is-resident' : ''}${isChecked ? ' is-checked' : ''}${canDrag ? ' is-draggable-row' : ''}${isSelfDragging ? ' is-dragging' : ''}`}
-      title={canDrag ? t(`拖曳 ${displayName} 至 GPU 卡片以指定裝置預載`, `Drag ${displayName} to a GPU card to preload on that device`) : undefined}
+      data-busy={operation}
+      className={`gcc-clean-row${isLoaded && !operation ? ' is-resident' : ''}${operation ? ' is-busy' : ''}${isChecked ? ' is-checked' : ''}${canDrag ? ' is-draggable-row' : ''}${isSelfDragging ? ' is-dragging' : ''}`}
+      title={canDrag ? t(`拖曳 ${displayName} 至 GPU 卡片以指定裝置預熱`, `Drag ${displayName} to a GPU card to warm it up on that device`) : undefined}
       onDragStart={e => {
         if (!canDrag) return;
         startDrag(e, buildComfyDragPayload(node, file, jobs, sourceGpuIdx));
@@ -226,7 +234,7 @@ export function ComfyPanel({node,jobs,busy,onAction,onRename,onHiddenChange}:{no
           title={starred ? t('取消常用', 'Remove from favorites') : t('設為常用', 'Set as favorite')}
           onClick={e => { e.stopPropagation(); toggleFavorite(node.id, modelId); }}
         ><Star size={15} weight={starred ? 'fill' : 'regular'}/></button>}
-        <span className={`gcc-model-dot${isLoaded ? ' is-loaded' : ''}`} style={{marginBlockStart: 0}} aria-hidden="true"/>
+        <span className={`gcc-model-dot${isLoaded && !operation ? ' is-loaded' : ''}`} style={{marginBlockStart: 0}} aria-hidden="true"/>
         <div className="gcc-clean-row-copy">
           <div className="gcc-clean-row-head">
             <EditableModelName
@@ -237,7 +245,7 @@ export function ComfyPanel({node,jobs,busy,onAction,onRename,onHiddenChange}:{no
             />
             {useCount > 0 && <span className="gcc-usage-badge" title={t(`累計使用 ${useCount} 次`, `Used ${useCount} times`)}>{t(`已用 ${useCount} 次`, `${useCount}×`)}</span>}
           </div>
-          {statusTag && <div className="gcc-clean-row-sub"><span className="is-live">{statusTag}</span></div>}
+          {statusTag && <div className="gcc-clean-row-sub"><span className={operation ? undefined : 'is-live'}>{statusTag}</span></div>}
         </div>
       </div>
       <div className="gcc-clean-row-actions">
@@ -246,9 +254,8 @@ export function ComfyPanel({node,jobs,busy,onAction,onRename,onHiddenChange}:{no
             className={`gcc-vram-est${vramEst.source === 'observed' ? ' is-observed' : isTight ? ' is-tight' : vramEst.source === 'recorded' ? ' is-recorded' : ''}`}
             title={vramEst.source === 'observed' ? t(`ComfyUI 即時實測顯存 ${vramEst.gbText}`, `ComfyUI live VRAM ${vramEst.gbText}`) : vramEst.source === 'recorded' ? t(`來自上次實際載入的真實 VRAM 紀錄${isTight && bestFreeVramMb != null ? `；目前剩餘約 ${(bestFreeVramMb / 1024).toFixed(1)} GB` : ''}`, `Real VRAM recorded from previous load${isTight && bestFreeVramMb != null ? `; ~${(bestFreeVramMb / 1024).toFixed(1)} GB free` : ''}`) : t(`尚未載入過，依檔名規格預估；實際載入後將自動記錄真實顯存${isTight && bestFreeVramMb != null ? `。目前剩餘約 ${(bestFreeVramMb / 1024).toFixed(1)} GB` : ''}`, `Estimated before first load; real VRAM will be recorded once loaded${isTight && bestFreeVramMb != null ? `. ~${(bestFreeVramMb / 1024).toFixed(1)} GB free` : ''}`)}
           >
-            <Database size={12}/>
-            {vramLabel}
-            {isTight && <small>· {t('顯存不足', 'Low VRAM')}</small>}
+            <b>{vramEst.gbText}</b>
+            <VramSourceIcon source={vramEst.source} tight={isTight}/>
           </span>
         )}
         {!hiddenMode && (
@@ -292,7 +299,7 @@ export function ComfyPanel({node,jobs,busy,onAction,onRename,onHiddenChange}:{no
                 className={`gcc-gpu-seg-btn${isCurrent ? ' is-active' : ''}`}
                 aria-pressed={isCurrent}
                 disabled={disabled || isCurrent}
-                title={`${gpuLabel(g.index)} · ${shortGpuName(g.name)}${freeGb!==null ? t(`（空閒約 ${freeGb} GB）`, ` (~${freeGb} GB free)`) : ''}`}
+                title={`${gpuLabel(g.index)}　${shortGpuName(g.name)}${freeGb!==null ? t(`（空閒約 ${freeGb} GB）`, ` (~${freeGb} GB free)`) : ''}`}
                 onClick={()=>onAction(node, modelId, 'load', [g.index], shouldReplace)}
               >
                 {isLoadingThis && <CircleNotch size={12} className="gcc-spin"/>}
@@ -314,11 +321,11 @@ export function ComfyPanel({node,jobs,busy,onAction,onRename,onHiddenChange}:{no
           type="button"
           className={`gcc-button ${isLoaded ? 'gcc-btn-unload-clean' : 'gcc-btn-load-clean'}`}
           disabled={disabled}
-          aria-label={`${isLoaded ? t('卸載', 'Unload') : t('預載', 'Preload')} ${displayName}`}
+          aria-label={`${isLoaded ? t('卸載', 'Unload') : t('預熱', 'Warm up')} ${displayName}`}
           onClick={()=>onAction(node, modelId, isLoaded ? 'unload' : 'load', undefined, !isLoaded && shouldReplace)}
         >
           {operation ? (operation==='load' ? <DownloadSimple size={14}/> : <Eject size={14}/>) : isLoaded ? <Eject size={14}/> : <DownloadSimple size={14}/>}
-          {operation ? (operation==='load' ? t('載入中', 'Loading') : t('卸載中', 'Unloading')) : isLoaded ? t('卸載', 'Unload') : t('預載', 'Preload')}
+          {operation ? (operation==='load' ? t('預熱中', 'Warming up') : t('卸載中', 'Unloading')) : isLoaded ? t('卸載', 'Unload') : t('預熱', 'Warm up')}
         </button>}
       </div>
     </li>;
@@ -343,9 +350,11 @@ export function ComfyPanel({node,jobs,busy,onAction,onRename,onHiddenChange}:{no
       </div>
     </div>
 
+    {node.status!=='offline' && comfy?.status!=='online' && <RuntimeStartBar node={node} provider="comfyui" label="ComfyUI" busy={busy}/>}
+
     {!comfy || (comfy.status!=='online' && !allGroups.length) ? <p className="gcc-comfy-empty-pad">{comfy ? t('無法連接 ComfyUI，且未偵測到磁碟模型目錄。', 'Unable to reach ComfyUI and no disk model directory detected.') : t('等待 Agent 讀取 ComfyUI。', 'Waiting for host agent to inspect ComfyUI.')}</p> : <>
       {statusBanner && <div className="gcc-model-banner-wrap"><div role="status" className={`gcc-model-op-banner gcc-model-op-banner--${statusBanner.tone}`}>
-        {statusBanner.tone==='info' ? (typeof statusBanner.text === 'string' && <CircleNotch size={15} className="gcc-spin"/>) : <WarningCircle size={15}/>}
+        {statusBanner.tone!=='info' && <WarningCircle size={15}/>}
         <span>{statusBanner.text}</span>
         {statusBanner.dismissible && <button type="button" className="gcc-icon-button gcc-banner-close" aria-label={t('關閉訊息', 'Dismiss message')} onClick={()=>setDismissedErrorId(statusBanner.id)}><X size={14}/></button>}
       </div></div>}
@@ -418,14 +427,14 @@ export function ComfyPanel({node,jobs,busy,onAction,onRename,onHiddenChange}:{no
 
       <div className="gcc-comfy-extras">
         {comfy.status==='online' && ((comfy.running?.length || 0)+(comfy.pending?.length || 0)>0) && <details className="gcc-disclosure"><summary><Queue size={16}/>{t('服務佇列', 'Service Queue')}<span>{(comfy.running?.length || 0)+(comfy.pending?.length || 0)}</span></summary><div><ul className="gcc-comfy-queue">{comfy.running?.map(j=><li key={j.id}>{t('執行中', 'Running')} <code>{j.id}</code></li>)}{comfy.pending?.map(j=><li key={j.id}>{t('等待中', 'Pending')} <code>{j.id}</code></li>)}</ul></div></details>}
-        {comfy.models_status!=='unavailable' && (populatedOthers.length>0 || auxGroups.length>0) && <details className="gcc-disclosure"><summary><Stack size={16}/>{t('其他模型分類', 'Other Model Categories')}<span>{t(`${otherModelsCount} 個模型 · ${populatedOthers.length} 分類`, `${otherModelsCount} models · ${populatedOthers.length} folders`)}</span></summary><div>
+        {comfy.models_status!=='unavailable' && (populatedOthers.length>0 || auxGroups.length>0) && <details className="gcc-disclosure"><summary><Stack size={16}/>{t('其他模型分類', 'Other Model Categories')}<span>{t(`${otherModelsCount} 個模型　${populatedOthers.length} 分類`, `${otherModelsCount} models　${populatedOthers.length} folders`)}</span></summary><div>
           {populatedOthers.map(group=>{
             const isLoadable = LOADABLE_FOLDERS.has(group.folder);
             const files = isLoadable ? (group.files || []).filter(f => !hiddenSet.has(`comfyui:${f}`)) : (group.files || []);
             return <details className="gcc-disclosure" key={group.folder}><summary>{group.folder}<span>{group.status==='online' ? (isLoadable ? files.length : group.count) : t('無法讀取', 'Unavailable')}</span></summary><div>{files.length ? (isLoadable ? <ul className="gcc-clean-list">{files.map(f => renderLoadableRow(f, false, false, group.folder))}</ul> : <ul className="gcc-comfy-models">{files.map(file=><li key={file}>{file}</li>)}</ul>) : <p className="gcc-muted">{t('此分類沒有顯示中的模型。', 'No visible models in this category.')}</p>}</div></details>;
           })}
           {emptyModelFolders>0 && <p className="gcc-muted" style={{marginBlockStart:8}}>{t(`已略過 ${emptyModelFolders} 個空資料夾。`, `${emptyModelFolders} empty folder(s) hidden.`)}</p>}
-          {!!auxGroups.length && <details className="gcc-disclosure"><summary>{t('其他 ComfyUI 目錄', 'Other ComfyUI Folders')}<span>{auxGroups.map(g=>`${g.folder} ${g.count}`).join(' · ')}</span></summary><div>{auxGroups.map(group=><details className="gcc-disclosure" key={group.folder}><summary>{group.folder}<span>{group.count}</span></summary><div><ul className="gcc-comfy-models">{group.files.map(file=><li key={file}>{file}</li>)}</ul></div></details>)}</div></details>}
+          {!!auxGroups.length && <details className="gcc-disclosure"><summary>{t('其他 ComfyUI 目錄', 'Other ComfyUI Folders')}<span>{auxGroups.map(g=>`${g.folder} ${g.count}`).join('　')}</span></summary><div>{auxGroups.map(group=><details className="gcc-disclosure" key={group.folder}><summary>{group.folder}<span>{group.count}</span></summary><div><ul className="gcc-comfy-models">{group.files.map(file=><li key={file}>{file}</li>)}</ul></div></details>)}</div></details>}
         </div></details>}
         {!!comfy.devices?.length && <details className="gcc-disclosure"><summary><Cpu size={16}/>{t('ComfyUI 裝置顯存', 'ComfyUI Device VRAM')}<span>{comfy.devices.length}</span></summary><div><div className="gcc-comfy-devices" style={{marginBlock:0,paddingBlockStart:0,borderBlockStart:0}}><ul>{comfy.devices.map((device,i)=><li key={i}><strong>{formatDeviceName(device.name)}</strong><code>{(device.vram_free/1024**3).toFixed(1)} / {(device.vram_total/1024**3).toFixed(1)} GiB {t('可用', 'free')}</code></li>)}</ul></div></div></details>}
       </div>

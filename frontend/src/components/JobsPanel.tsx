@@ -1,5 +1,5 @@
 import { ArrowClockwise, CheckCircle, Clock, MagnifyingGlass, Stack, X } from '@phosphor-icons/react';
-import type { Job } from '../api';
+import { isLlmModel, splitModelRef, type Job } from '../api';
 import { useI18n } from '../i18n';
 import { Badge, Empty, UsageBar } from './ui';
 
@@ -12,10 +12,14 @@ function isComfyImageJob(job: Job): boolean {
 }
 
 function formatJobModel(model: string): string {
-  if (model.startsWith('comfyui:')) {
-    return `ComfyUI · ${model.slice('comfyui:'.length)}`;
+  const { runtime, name } = splitModelRef(model);
+  if (runtime === 'comfyui') {
+    return `ComfyUI　${name}`;
   }
-  return model.replace(/^(ollama|lmstudio):/, '');
+  if (isLlmModel(model)) {
+    return name;
+  }
+  return model;
 }
 
 export function Progress({ job }: { job: Job }) {
@@ -54,9 +58,9 @@ export function Progress({ job }: { job: Job }) {
     }
     return <span className="gcc-muted">{job.status === 'queued' ? t('等待派送', 'Pending dispatch') : job.status === 'cancelled' ? t('已停止', 'Stopped') : job.status === 'cancelling' ? t('等待確認停止', 'Stopping…') : '—'}</span>;
   }
-  if (job.model.startsWith('ollama:') || job.model.startsWith('lmstudio:')) {
+  if (isLlmModel(job.model)) {
     if (job.status === 'completed') return <span className="gcc-progress-value"><CheckCircle size={15} />{job.runtime_state.tokens_generated==null ? t('已完成', 'Completed') : <>{job.runtime_state.tokens_generated}<small>tokens</small></>}</span>;
-    if (job.status === 'running') return <span className="gcc-progress-value">{job.runtime_state.phase === 'loading' ? t('載入模型', 'Loading model') : t(`生成中 · ${job.runtime_state.chunks_received ?? 0} 片段`, `Generating · ${job.runtime_state.chunks_received ?? 0} chunks`)}</span>;
+    if (job.status === 'running') return <span className="gcc-progress-value">{job.runtime_state.phase === 'loading' ? t('載入模型', 'Loading model') : t(`生成中　${job.runtime_state.chunks_received ?? 0} 片段`, `Generating　${job.runtime_state.chunks_received ?? 0} chunks`)}</span>;
     return <span className="gcc-muted">{job.status === 'queued' ? t('等待派送', 'Pending dispatch') : job.status === 'cancelled' ? t('已停止', 'Stopped') : job.status === 'cancelling' ? t('等待確認停止', 'Stopping…') : '—'}</span>;
   }
   return <div className="gcc-demo-progress"><UsageBar value={job.progress} label={t(`${job.name} 模擬進度`, `${job.name} simulated progress`)} /><span>{Math.round(job.progress)}%</span></div>;

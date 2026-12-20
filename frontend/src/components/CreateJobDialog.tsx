@@ -3,7 +3,7 @@ import {
   ArrowCounterClockwise, CircleNotch, FlowArrow, Image, Lightning, Plus, Shuffle, SlidersHorizontal, Sparkle, UploadSimple, WarningCircle, X,
 } from '@phosphor-icons/react';
 import {
-  api, modelDisplayName, recordModelUsage, useFavoriteModels, useModelMemory,
+  api, isLlmModel, LLM_RUNTIMES, modelDisplayName, recordModelUsage, splitModelRef, useFavoriteModels, useModelMemory,
   type ComfyLoadOptions, type Job, type LmStudioLoadConfig, type LoadedModel, type Model, type Node, type SlaClass,
 } from '../api';
 import { useI18n } from '../i18n';
@@ -204,7 +204,7 @@ export function CreateJobDialog({
     return Number(b.available) - Number(a.available);
   }), [getUsageCount, isAnyFavorite, models]);
 
-  const llmModels = useMemo(() => sortedModels.filter(m => m.runtime === 'lmstudio' || m.runtime === 'ollama' || m.runtime === 'mlx' || m.runtime === 'vllm' || m.runtime === 'llamacpp'), [sortedModels]);
+  const llmModels = useMemo(() => sortedModels.filter(m => (LLM_RUNTIMES as readonly string[]).includes(m.runtime) || isLlmModel(m.id)), [sortedModels]);
   const comfyModels = useMemo(() => sortedModels.filter(m => m.runtime === 'comfyui'), [sortedModels]);
   const demoModels = useMemo(() => sortedModels.filter(m => m.runtime === 'demo'), [sortedModels]);
 
@@ -242,9 +242,7 @@ export function CreateJobDialog({
   const demo = model === 'demo.progress';
   const isLmStudio = model.startsWith('lmstudio:');
   const isOllama = model.startsWith('ollama:');
-  const isVllm = model.startsWith('vllm:');
-  const isLlamaCpp = model.startsWith('llamacpp:');
-  const isLlm = isLmStudio || isOllama || model.startsWith('mlx:') || isVllm || isLlamaCpp;
+  const isLlm = isLlmModel(model);
   const isComfy = model.startsWith('comfyui:');
   const isComfyWorkflow = model === 'comfyui:workflow';
   const isComfySplitDiffusion = isComfy && !isComfyWorkflow && (
@@ -252,7 +250,7 @@ export function CreateJobDialog({
     || selectedModelSpec?.model_type === 'diffusion_gguf'
     || model.toLowerCase().endsWith('.gguf')
   );
-  const modelShortName = model.includes(':') ? model.split(':', 2)[1] : model;
+  const modelShortName = splitModelRef(model).name;
 
   const handleRuntimeFilter = (next: 'all' | 'llm' | 'comfyui') => {
     setRuntimeFilter(next);
@@ -528,7 +526,7 @@ export function CreateJobDialog({
         payload.steps = Number(steps);
       } else {
         payload.prompt = prompt;
-        payload.max_tokens = Math.max(1, Math.min(32768, Number(maxTokens) || 512));
+        payload.max_tokens = Math.max(1, Math.min(32768, parseOptionalInt(maxTokens) ?? 512));
         payload.steps = 20;
         if (systemPrompt.trim()) payload.system_prompt = systemPrompt.trim();
         const temp = parseOptionalNumber(sampling.temperature);
@@ -601,7 +599,7 @@ export function CreateJobDialog({
       : '';
     return (
       <option key={m.id} value={m.id}>
-        {isAnyFavorite(m.id) ? '★ ' : ''}{rtLabel} · {m.display_name || m.name}{typeHint}
+        {isAnyFavorite(m.id) ? '★ ' : ''}{rtLabel}　{m.display_name || m.name}{typeHint}
         {uses > 0 ? t(` (${uses}次)`, ` (${uses}×)`) : ''}
         {m.available ? '' : t('（離線，可排隊）', ' (Offline, queueable)')}
       </option>
@@ -679,7 +677,7 @@ export function CreateJobDialog({
                 <div className="gcc-lms-inline-info">
                   <span className={`gcc-model-dot${lmStudioTarget.resident ? ' is-loaded' : ''}`} style={{ marginBlockStart: 0 }} aria-hidden="true" />
                   <span>
-                    <strong>LM Studio</strong> · {lmStudioTarget.node.name} ·{' '}
+                    <strong>LM Studio</strong>　{lmStudioTarget.node.name}　
                     {lmStudioTarget.resident ? t('已載入', 'Loaded') : t('未預載（推論時自動載入）', 'Not preloaded')}
                   </span>
                   {activeLoadTags.length > 0 && (
@@ -701,7 +699,7 @@ export function CreateJobDialog({
                 <div className="gcc-lms-inline-info">
                   <span className={`gcc-model-dot${comfyTarget.isActive ? ' is-loaded' : ''}`} style={{ marginBlockStart: 0 }} aria-hidden="true" />
                   <span>
-                    <strong>ComfyUI</strong> · {comfyTarget.node.name} ·{' '}
+                    <strong>ComfyUI</strong>　{comfyTarget.node.name}　
                     {isComfyWorkflow
                       ? t('自訂工作流模式', 'Custom Workflow Mode')
                       : comfyTarget.isActive
@@ -826,7 +824,7 @@ export function CreateJobDialog({
                         <strong className="gcc-param-val">{comfyGen.steps}</strong>
                       </div>
                       <div className="gcc-range-row">
-                        <input type="range" min={1} max={100} step={1} value={Math.min(100, Math.max(1, Number(comfyGen.steps) || 20))} onChange={e => updateComfy('steps', e.target.value)} disabled={busy} />
+                        <input type="range" min={1} max={100} step={1} value={Math.min(100, Math.max(1, parseOptionalNumber(comfyGen.steps) ?? 20))} onChange={e => updateComfy('steps', e.target.value)} disabled={busy} />
                         <input type="number" min={1} max={150} value={comfyGen.steps} onChange={e => updateComfy('steps', e.target.value)} required disabled={busy} className="gcc-param-num" />
                       </div>
                       <div className="gcc-chip-row">
@@ -842,7 +840,7 @@ export function CreateJobDialog({
                         <strong className="gcc-param-val">{comfyGen.cfg}</strong>
                       </div>
                       <div className="gcc-range-row">
-                        <input type="range" min={0} max={20} step={0.5} value={Math.min(20, Math.max(0, Number(comfyGen.cfg) || 7))} onChange={e => updateComfy('cfg', e.target.value)} disabled={busy} />
+                        <input type="range" min={0} max={20} step={0.5} value={Math.min(20, Math.max(0, parseOptionalNumber(comfyGen.cfg) ?? 7))} onChange={e => updateComfy('cfg', e.target.value)} disabled={busy} />
                         <input type="number" min={0} max={30} step={0.1} value={comfyGen.cfg} onChange={e => updateComfy('cfg', e.target.value)} required disabled={busy} className="gcc-param-num" />
                       </div>
                       <div className="gcc-chip-row">
@@ -919,7 +917,7 @@ export function CreateJobDialog({
 
                   <details className="gcc-disclosure gcc-param-more" open={isComfySplitDiffusion}>
                     <summary>
-                      {t('進階元件與模型設定（CLIP · VAE · LoRA · Weight Dtype · Denoise · 圖生圖）', 'Components & Advanced (CLIP · VAE · LoRA · Weight Dtype · Denoise · img2img)')}
+                      {t('進階元件與模型設定（CLIP、VAE、LoRA、Weight Dtype、Denoise、圖生圖）', 'Components and advanced (CLIP, VAE, LoRA, weight dtype, denoise, img2img)')}
                       {comfyAdvancedCount > 0 && <b className="gcc-param-badge">{comfyAdvancedCount}</b>}
                     </summary>
                     <div className="gcc-param-grid" style={{ paddingBlockStart: 8 }}>
@@ -992,7 +990,7 @@ export function CreateJobDialog({
                               <strong className="gcc-param-val">{comfyGen.loraStrengthModel}</strong>
                             </div>
                             <div className="gcc-range-row">
-                              <input type="range" min={-2} max={3} step={0.05} value={Number(comfyGen.loraStrengthModel) || 0.8} onChange={e => updateComfy('loraStrengthModel', e.target.value)} disabled={busy} />
+                              <input type="range" min={-2} max={3} step={0.05} value={parseOptionalNumber(comfyGen.loraStrengthModel) ?? 0.8} onChange={e => updateComfy('loraStrengthModel', e.target.value)} disabled={busy} />
                               <input type="number" min={-2} max={3} step={0.05} value={comfyGen.loraStrengthModel} onChange={e => updateComfy('loraStrengthModel', e.target.value)} disabled={busy} className="gcc-param-num" />
                             </div>
                           </div>
@@ -1003,7 +1001,7 @@ export function CreateJobDialog({
                               <strong className="gcc-param-val">{comfyGen.loraStrengthClip}</strong>
                             </div>
                             <div className="gcc-range-row">
-                              <input type="range" min={-2} max={3} step={0.05} value={Number(comfyGen.loraStrengthClip) || 0.8} onChange={e => updateComfy('loraStrengthClip', e.target.value)} disabled={busy} />
+                              <input type="range" min={-2} max={3} step={0.05} value={parseOptionalNumber(comfyGen.loraStrengthClip) ?? 0.8} onChange={e => updateComfy('loraStrengthClip', e.target.value)} disabled={busy} />
                               <input type="number" min={-2} max={3} step={0.05} value={comfyGen.loraStrengthClip} onChange={e => updateComfy('loraStrengthClip', e.target.value)} disabled={busy} className="gcc-param-num" />
                             </div>
                           </div>
@@ -1016,7 +1014,7 @@ export function CreateJobDialog({
                           <strong className="gcc-param-val">{comfyGen.denoise}</strong>
                         </div>
                         <div className="gcc-range-row">
-                          <input type="range" min={0.05} max={1} step={0.05} value={Number(comfyGen.denoise) || 1} onChange={e => updateComfy('denoise', e.target.value)} disabled={busy} />
+                          <input type="range" min={0.05} max={1} step={0.05} value={parseOptionalNumber(comfyGen.denoise) ?? 1} onChange={e => updateComfy('denoise', e.target.value)} disabled={busy} />
                           <input type="number" min={0.05} max={1} step={0.05} value={comfyGen.denoise} onChange={e => updateComfy('denoise', e.target.value)} disabled={busy} className="gcc-param-num" />
                         </div>
                       </div>
@@ -1028,7 +1026,7 @@ export function CreateJobDialog({
                           </div>
                           <select value={comfyGen.gpuIndex} onChange={e => updateComfy('gpuIndex', e.target.value)} disabled={busy}>
                             <option value="">{t('ComfyUI 預設裝置', 'ComfyUI Default')}</option>
-                            {comfyTarget.gpus.map(g => <option key={g.index} value={String(g.index)}>GPU {g.index} · {g.name}</option>)}
+                            {comfyTarget.gpus.map(g => <option key={g.index} value={String(g.index)}>GPU {g.index}　{g.name}</option>)}
                           </select>
                         </div>
                       )}
@@ -1096,7 +1094,7 @@ export function CreateJobDialog({
                   <div className="gcc-param-panel-head">
                     <div>
                       <h3><SlidersHorizontal size={15} />{t('模型推論參數', 'Model Parameters')}</h3>
-                      <p>{t('相容 LM Studio / Ollama / vLLM / MLX / llama.cpp 取樣控制，未設定項目使用模型預設值。', 'Sampling controls for LM Studio, Ollama, vLLM, and llama.cpp. Blank fields use runtime defaults.')}</p>
+                      <p>{t('相容 LM Studio / Ollama / vLLM / MLX / llama.cpp 取樣控制，未設定項目使用模型預設值。', 'Sampling controls for LM Studio, Ollama, vLLM, MLX, and llama.cpp. Blank fields use runtime defaults.')}</p>
                     </div>
                     <button type="button" className="gcc-button gcc-button--quiet gcc-btn-sm" onClick={resetLlmParams} disabled={busy}>
                       <ArrowCounterClockwise size={14} />{t('重設', 'Reset')}
@@ -1131,7 +1129,7 @@ export function CreateJobDialog({
                         </span>
                       </div>
                       <div className="gcc-range-row">
-                        <input type="range" min={0} max={2} step={0.05} value={sampling.temperature === '' ? 0.7 : Number(sampling.temperature)} onChange={e => updateSampling('temperature', e.target.value)} disabled={busy} />
+                        <input type="range" min={0} max={2} step={0.05} value={parseOptionalNumber(sampling.temperature) ?? 0.7} onChange={e => updateSampling('temperature', e.target.value)} disabled={busy} />
                         <input type="number" min={0} max={2} step={0.05} placeholder={t('預設', 'Auto')} value={sampling.temperature} onChange={e => updateSampling('temperature', e.target.value)} disabled={busy} className="gcc-param-num" />
                       </div>
                     </div>
@@ -1147,7 +1145,7 @@ export function CreateJobDialog({
                         </span>
                       </div>
                       <div className="gcc-range-row">
-                        <input type="range" min={0} max={1} step={0.01} value={sampling.topP === '' ? 0.95 : Number(sampling.topP)} onChange={e => updateSampling('topP', e.target.value)} disabled={busy} />
+                        <input type="range" min={0} max={1} step={0.01} value={parseOptionalNumber(sampling.topP) ?? 0.95} onChange={e => updateSampling('topP', e.target.value)} disabled={busy} />
                         <input type="number" min={0} max={1} step={0.01} placeholder={t('預設', 'Auto')} value={sampling.topP} onChange={e => updateSampling('topP', e.target.value)} disabled={busy} className="gcc-param-num" />
                       </div>
                     </div>
@@ -1158,7 +1156,7 @@ export function CreateJobDialog({
                         <strong className="gcc-param-val">{maxTokens}</strong>
                       </div>
                       <div className="gcc-range-row">
-                        <input type="range" min={64} max={8192} step={64} value={Math.min(8192, Math.max(64, Number(maxTokens) || 512))} onChange={e => setMaxTokens(e.target.value)} disabled={busy} />
+                        <input type="range" min={64} max={8192} step={64} value={Math.min(8192, Math.max(64, parseOptionalNumber(maxTokens) ?? 512))} onChange={e => setMaxTokens(e.target.value)} disabled={busy} />
                         <input type="number" min={1} max={32768} value={maxTokens} onChange={e => setMaxTokens(e.target.value)} required disabled={busy} className="gcc-param-num" />
                       </div>
                       <div className="gcc-chip-row">
@@ -1211,7 +1209,7 @@ export function CreateJobDialog({
 
                   <details className="gcc-disclosure gcc-param-more">
                     <summary>
-                      {t('進階取樣與上下文參數（Top K · Min P · Penalty · Seed · Stop）', 'Advanced Sampling & Context (Top K · Min P · Penalty · Seed · Stop)')}
+                      {t('進階取樣與上下文參數（Top K、Min P、Penalty、Seed、Stop）', 'Advanced sampling and context (Top K, Min P, penalty, seed, stop)')}
                       {advancedSamplingCount > 0 && <b className="gcc-param-badge">{advancedSamplingCount}</b>}
                     </summary>
                     <div className="gcc-param-grid" style={{ paddingBlockStart: 8 }}>
@@ -1224,7 +1222,7 @@ export function CreateJobDialog({
                           </span>
                         </div>
                         <div className="gcc-range-row">
-                          <input type="range" min={0} max={200} step={1} value={sampling.topK === '' ? 40 : Number(sampling.topK)} onChange={e => updateSampling('topK', e.target.value)} disabled={busy} />
+                          <input type="range" min={0} max={200} step={1} value={parseOptionalNumber(sampling.topK) ?? 40} onChange={e => updateSampling('topK', e.target.value)} disabled={busy} />
                           <input type="number" min={0} max={500} step={1} placeholder={t('預設', 'Auto')} value={sampling.topK} onChange={e => updateSampling('topK', e.target.value)} disabled={busy} className="gcc-param-num" />
                         </div>
                       </div>
@@ -1238,7 +1236,7 @@ export function CreateJobDialog({
                           </span>
                         </div>
                         <div className="gcc-range-row">
-                          <input type="range" min={0} max={1} step={0.01} value={sampling.minP === '' ? 0.05 : Number(sampling.minP)} onChange={e => updateSampling('minP', e.target.value)} disabled={busy} />
+                          <input type="range" min={0} max={1} step={0.01} value={parseOptionalNumber(sampling.minP) ?? 0.05} onChange={e => updateSampling('minP', e.target.value)} disabled={busy} />
                           <input type="number" min={0} max={1} step={0.01} placeholder={t('預設', 'Auto')} value={sampling.minP} onChange={e => updateSampling('minP', e.target.value)} disabled={busy} className="gcc-param-num" />
                         </div>
                       </div>
@@ -1252,7 +1250,7 @@ export function CreateJobDialog({
                           </span>
                         </div>
                         <div className="gcc-range-row">
-                          <input type="range" min={0.5} max={2} step={0.05} value={sampling.repeatPenalty === '' ? 1.1 : Number(sampling.repeatPenalty)} onChange={e => updateSampling('repeatPenalty', e.target.value)} disabled={busy} />
+                          <input type="range" min={0.5} max={2} step={0.05} value={parseOptionalNumber(sampling.repeatPenalty) ?? 1.1} onChange={e => updateSampling('repeatPenalty', e.target.value)} disabled={busy} />
                           <input type="number" min={0.5} max={2.5} step={0.05} placeholder={t('預設', 'Auto')} value={sampling.repeatPenalty} onChange={e => updateSampling('repeatPenalty', e.target.value)} disabled={busy} className="gcc-param-num" />
                         </div>
                       </div>
@@ -1266,7 +1264,7 @@ export function CreateJobDialog({
                           </span>
                         </div>
                         <div className="gcc-range-row">
-                          <input type="range" min={-2} max={2} step={0.05} value={sampling.presencePenalty === '' ? 0 : Number(sampling.presencePenalty)} onChange={e => updateSampling('presencePenalty', e.target.value)} disabled={busy} />
+                          <input type="range" min={-2} max={2} step={0.05} value={parseOptionalNumber(sampling.presencePenalty) ?? 0} onChange={e => updateSampling('presencePenalty', e.target.value)} disabled={busy} />
                           <input type="number" min={-2} max={2} step={0.05} placeholder={t('預設', 'Auto')} value={sampling.presencePenalty} onChange={e => updateSampling('presencePenalty', e.target.value)} disabled={busy} className="gcc-param-num" />
                         </div>
                       </div>
@@ -1280,7 +1278,7 @@ export function CreateJobDialog({
                           </span>
                         </div>
                         <div className="gcc-range-row">
-                          <input type="range" min={-2} max={2} step={0.05} value={sampling.frequencyPenalty === '' ? 0 : Number(sampling.frequencyPenalty)} onChange={e => updateSampling('frequencyPenalty', e.target.value)} disabled={busy} />
+                          <input type="range" min={-2} max={2} step={0.05} value={parseOptionalNumber(sampling.frequencyPenalty) ?? 0} onChange={e => updateSampling('frequencyPenalty', e.target.value)} disabled={busy} />
                           <input type="number" min={-2} max={2} step={0.05} placeholder={t('預設', 'Auto')} value={sampling.frequencyPenalty} onChange={e => updateSampling('frequencyPenalty', e.target.value)} disabled={busy} className="gcc-param-num" />
                         </div>
                       </div>

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   CaretDown,
   Check,
@@ -21,6 +21,7 @@ import {
 } from '@phosphor-icons/react';
 import {
   api,
+  splitModelRef,
   type Model,
   type Node,
   type SchedulerDecisionItem,
@@ -98,6 +99,8 @@ export function SchedulerPanel({
   const [state, setState] = useState<SchedulerState | null>(null);
   const [draft, setDraft] = useState<SchedulerPolicy | null>(null);
   const [dirty, setDirty] = useState(false);
+  const dirtyRef = useRef(false);
+  const draftEpochRef = useRef(0);
   const [saving, setSaving] = useState(false);
   const [savedToast, setSavedToast] = useState('');
   const [error, setError] = useState('');
@@ -129,6 +132,7 @@ export function SchedulerPanel({
   }, [llmModels, simModel]);
 
   const load = useCallback(async () => {
+    const startEpoch = draftEpochRef.current;
     try {
       const qs = actionFilter === 'all' ? '?limit=40' : `?limit=40&action=${encodeURIComponent(actionFilter)}`;
       const [st, decs] = await Promise.all([
@@ -137,12 +141,12 @@ export function SchedulerPanel({
       ]);
       setState(st);
       setDecisions(decs);
-      setDraft(prev => (prev && dirty ? prev : st.policy));
+      setDraft(prev => (prev && (dirtyRef.current || draftEpochRef.current !== startEpoch) ? prev : st.policy));
       setError('');
     } catch (e) {
       setError(e instanceof Error ? translateApiText(e.message) : t('無法載入排程狀態', 'Failed to load scheduler state'));
     }
-  }, [actionFilter, dirty, t, translateApiText]);
+  }, [actionFilter, t, translateApiText]);
 
   useEffect(() => {
     void load();
@@ -183,6 +187,8 @@ export function SchedulerPanel({
         routing_margin: Number(nextPolicy.routing_margin),
       };
       const updated = await api<SchedulerPolicy>('/scheduler/policy', 'PUT', payload);
+      draftEpochRef.current += 1;
+      dirtyRef.current = false;
       setDraft(updated);
       setDirty(false);
       setSavedToast(t('排程策略已即時生效', 'Scheduler policy applied live'));
@@ -195,6 +201,8 @@ export function SchedulerPanel({
   }
 
   function updateDraft(patch: Partial<SchedulerPolicy>) {
+    draftEpochRef.current += 1;
+    dirtyRef.current = true;
     setDraft(prev => (prev ? { ...prev, ...patch } : prev));
     setDirty(true);
   }
@@ -326,7 +334,7 @@ export function SchedulerPanel({
                 type="button"
                 className="gcc-button gcc-button--quiet gcc-btn-sm"
                 disabled={saving}
-                onClick={() => { setDraft(state.policy); setDirty(false); }}
+                onClick={() => { draftEpochRef.current += 1; dirtyRef.current = false; setDraft(state.policy); setDirty(false); }}
               >
                 {t('還原', 'Reset')}
               </button>
@@ -352,10 +360,12 @@ export function SchedulerPanel({
                 key={modeKey}
                 type="button"
                 className={`gcc-sched-preset${active ? ' is-active' : ''}`}
-                aria-pressed={active}
+                role="radio"
+                aria-checked={active}
                 disabled={saving}
                 onClick={() => void savePolicy({ ...draft, mode: modeKey }, true)}
               >
+                <i className="gcc-sched-radio" aria-hidden="true" />
                 <strong>{meta ? (isZh ? meta.label_zh : meta.label_en) : modeKey}</strong>
                 <span>{meta ? (isZh ? meta.description_zh : meta.description_en) : ''}</span>
               </button>
@@ -521,7 +531,7 @@ export function SchedulerPanel({
       <details className="gcc-accordion" open={state.queue_plan.length > 0}>
         <summary>
           <span className="gcc-accordion-title"><DesktopTower size={16} />{t('主機健康與佇列計畫', 'Host Health & Queue Plan')}</span>
-          <span className="gcc-accordion-meta">{state.nodes.length} {t('主機', 'hosts')} · {state.queue_plan.length} {t('排隊', 'queued')}<CaretDown size={15} className="gcc-accordion-chevron" /></span>
+          <span className="gcc-accordion-meta">{state.nodes.length} {t('主機', 'hosts')}　{state.queue_plan.length} {t('排隊', 'queued')}<CaretDown size={15} className="gcc-accordion-chevron" /></span>
         </summary>
         <div className="gcc-accordion-body">
       <div className="gcc-mcp-grid">
@@ -552,14 +562,14 @@ export function SchedulerPanel({
                   {n.warm_models.length > 0 && (
                     <div className="gcc-sched-warm-row">
                       <span className="gcc-sched-warm-label"><Sparkle size={12} /> {t('熱命中常駐', 'Warm')}:</span>
-                      {n.warm_models.map(m => <code key={m}>{m.replace(/^(ollama|lmstudio):/, '')}</code>)}
+                      {n.warm_models.map(m => <code key={m}>{splitModelRef(m).name}</code>)}
                     </div>
                   )}
                   {n.active_holders.length > 0 && (
                     <div className="gcc-sched-holder">
                       {n.active_holders.map(h => (
                         <button type="button" key={h.id} className="gcc-job-link" onClick={() => onOpenJob(h.id)}>
-                          {t('執行中', 'Active')}: {h.source} · {h.name}
+                          {t('執行中', 'Active')}: {h.source}　{h.name}
                         </button>
                       ))}
                     </div>
@@ -641,11 +651,11 @@ export function SchedulerPanel({
                     <td><strong>{item.rank}</strong></td>
                     <td>
                       <button type="button" className="gcc-job-link" onClick={() => onOpenJob(item.job_id)}>{item.name}</button>
-                      <div><code className="gcc-muted">{item.source}</code> · <small>{item.wait_seconds}s</small></div>
+                      <div><code className="gcc-muted">{item.source}</code>　<small>{item.wait_seconds}s</small></div>
                     </td>
                     <td>
-                      <div><code>{item.effective_model.replace(/^(ollama|lmstudio):/, '')}</code>{item.used_fallback && <span className="gcc-sched-pill is-fallback">FB</span>}</div>
-                      <span className="gcc-sched-sla">{item.sla_class} · P{item.priority}</span>
+                      <div><code>{splitModelRef(item.effective_model).name}</code>{item.used_fallback && <span className="gcc-sched-pill is-fallback">FB</span>}</div>
+                      <span className="gcc-sched-sla">{item.sla_class}　P{item.priority}</span>
                     </td>
                     <td>
                       <span className={`gcc-sched-pill ${actionBadgeClass(item.decision_action)}`}>{actionLabel(item.decision_action, t)}</span>
@@ -772,10 +782,10 @@ export function SchedulerPanel({
                           {c.recommended && <span className="gcc-sched-pill is-dispatch">{t('勝出', 'Winner')}</span>}
                           {c.warm_hit && <span className="gcc-sched-pill is-yield">{t('熱命中', 'Warm')}</span>}
                         </td>
-                        <td><code>{c.effective_model.replace(/^(ollama|lmstudio):/, '')}</code></td>
+                        <td><code>{splitModelRef(c.effective_model).name}</code></td>
                         <td>{c.runnable ? t('可立即執行', 'Runnable') : c.blockers.map(b => blockerLabel(b)).join(', ')}</td>
                         <td>
-                          {(c.health_score * 100).toFixed(0)} · {c.max_temp_c != null ? `${c.max_temp_c}°C` : '—'} · {c.vram_used_pct != null ? `${c.vram_used_pct}%` : '—'}
+                          {(c.health_score * 100).toFixed(0)}　{c.max_temp_c != null ? `${c.max_temp_c}°C` : '—'}　{c.vram_used_pct != null ? `${c.vram_used_pct}%` : '—'}
                         </td>
                         <td>
                           <strong className="gcc-sched-score">{c.score.toFixed(2)}</strong>
@@ -840,7 +850,7 @@ export function SchedulerPanel({
                     <td><time dateTime={d.recorded_at}>{formatTime(d.recorded_at)}</time></td>
                     <td><span className={`gcc-sched-pill ${actionBadgeClass(d.action)}`}>{actionLabel(d.action, t)}</span></td>
                     <td>
-                      <div><code>{d.source || '—'}</code>{d.sla_class && <small className="gcc-muted"> · {d.sla_class}</small>}</div>
+                      <div><code>{d.source || '—'}</code>{d.sla_class && <small className="gcc-muted">　{d.sla_class}</small>}</div>
                       {d.job_id ? (
                         <button type="button" className="gcc-job-link" onClick={() => onOpenJob(d.job_id!)}>
                           {d.job_name || d.job_id.slice(0, 8)}
