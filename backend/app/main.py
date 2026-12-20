@@ -1,16 +1,18 @@
 import asyncio
-import base64
-import binascii
 import hmac
+import logging
+import threading
 import os
+import time
 from contextlib import asynccontextmanager, suppress
 from datetime import date, timedelta
 from typing import Literal
 from uuid import uuid4
 
+from .host_telemetry import host_telemetry
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from pydantic import BaseModel, Field, model_validator
-from sqlalchemy import and_, or_, func, inspect, select, text
+from sqlalchemy import and_, or_, func, inspect, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from .db import Session, engine
 from .models import (
@@ -27,7 +29,15 @@ from .models import (
     SchedulerPolicy,
     now,
 )
-from .artifacts import delete_artifact_file, load_artifact_bytes, store_artifact_file
+from .artifacts import (
+    ALLOWED_MIME_TYPES,
+    MAX_ARTIFACT_BASE64_LENGTH,
+    decode_artifact_base64,
+    delete_artifact_file,
+    load_artifact_bytes,
+    safe_content_disposition,
+    store_artifact_file,
+)
 from .webhooks import schedule_webhook_delivery
 from .energy import (
     TARIFF_PRESETS,
@@ -35,9 +45,16 @@ from .energy import (
     export_energy_csv,
     get_or_create_tariff,
     list_tariff_presets,
+    prune_old_power_samples,
     record_power_sample,
 )
-from .hardware_history import compute_hardware_analytics, export_hardware_csv, record_hardware_sample
+from .hardware_history import (
+    compute_hardware_analytics,
+    export_hardware_csv,
+    prune_old_hardware_samples,
+    record_hardware_sample,
+)
+from .node_status import compute_node_status, is_node_online
 from .scheduler import (
     POLICY_PRESETS,
     build_scheduler_state,
@@ -75,10 +92,15 @@ from .host_auth import (
 )
 from .metrics import PROMETHEUS_CONTENT_TYPE, render_prometheus_metrics, verify_metrics_access
 from .remote_connections import supervise_remote_connections
-from . import web_auth, ssh_setup
+from . import web_auth, ssh_setup, vram_records
+from sqlalchemy.orm import object_session
 from sqlalchemy.exc import IntegrityError
 
 ACTIVE = ('running', 'cancelling', 'unknown')
+MAX_ARTIFACTS_PER_JOB = 64
+RETENTION_PRUNE_INTERVAL_SECONDS = 3600.0
+RETENTION_PRUNE_BATCH_SIZE = 5000
+RETENTION_MAX_BATCHES_PER_TICK = 10
 MODELS = [{'id': 'demo.progress', 'name': '排程驗證工作', 'runtime': 'demo',
            'description': '模擬步驟與進度，不執行 AI 推論。', 'capability': 'demo.progress'}]
 
@@ -103,15 +125,26 @@ def public_job_dict(job) -> dict:
 
 def node_dict(node, request: Request | None = None):
     data = encode(node)
+    metrics = data['metrics']
+    live = host_telemetry(metrics)
+    inventory = metrics.get('ssh_inventory') if isinstance(metrics, dict) else None
+    # Older clients also read the nested snapshot. Keep inventory metadata but
+    # never present measurements from a failed or expired probe as live.
+    if node.connection_host and isinstance(inventory, dict) and live is metrics:
+        hardware = inventory.get('hardware') or {}
+        snapshot = dict(inventory, hardware={'cpu': hardware.get('cpu', ''), 'cores': hardware.get('cores'), 'gpus': []},
+                        hardware_error=inventory.get('hardware_error') or 'SSH hardware sample expired')
+        live = dict(metrics, ssh_inventory=snapshot)
+    data['metrics'] = live
     data.pop('auth_password_hash', None)
     data.pop('auth_version', None)
     expires_at = get_node_unlock_expiry(request, node)
     data['auth_required'] = bool(node.auth_password_hash)
     data['auth_unlocked'] = expires_at is not None
     data['auth_unlock_expires_at'] = expires_at
-    data['status'] = 'offline' if node.last_seen < now() - timedelta(seconds=20) else ('maintenance' if node.maintenance else 'online')
-    if node.connection_host and not node.metrics.get('ssh_online') and not any(node.metrics.get(p, {}).get('status') == 'online' for p in ('lmstudio', 'ollama', 'comfyui', 'vllm', 'llamacpp', 'mlx')):
-        data['status'] = 'offline'
+    data['status'] = compute_node_status(node, now() - timedelta(seconds=20))
+    db = object_session(node)
+    data['vram_records'] = vram_records.records_for(db, node.id) if db is not None else {}
     return data
 
 
@@ -121,22 +154,72 @@ def queue_order():
 
 
 def reconcile():
+    webhook_deliveries: list[tuple[dict, str, str | None]] = []
     with Session.begin() as db:
-        jobs = db.scalars(select(Job).where(Job.status.in_(('running', 'cancelling')), Job.lease_until < now()).with_for_update(skip_locked=True)).all()
+        jobs = db.scalars(
+            select(Job)
+            .where(Job.status.in_(('running', 'cancelling')), Job.lease_until < now())
+            .with_for_update(skip_locked=True)
+        ).all()
         for job in jobs:
             job.status = 'unknown'
             job.error = '執行租約逾時，等待 Agent 確認；不會自動重新派送。'
             record(db, job, job.error)
+            if isinstance(job.parameters, dict) and job.parameters.get('webhook_url'):
+                webhook_deliveries.append(
+                    (
+                        public_job_dict(job),
+                        job.parameters.get('webhook_url'),
+                        job.parameters.get('webhook_secret'),
+                    )
+                )
+    for snapshot, webhook_url, webhook_secret in webhook_deliveries:
+        schedule_webhook_delivery(snapshot, webhook_url, webhook_secret)
+
+
+def _telemetry_retention_days() -> int:
+    raw = os.getenv('TELEMETRY_RETENTION_DAYS', '365').strip()
+    if not raw:
+        return 365
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 365
+
+
+def prune_telemetry_once() -> tuple[int, int]:
+    days = _telemetry_retention_days()
+    if days <= 0:
+        return 0, 0
+    total_power = 0
+    total_hw = 0
+    for _ in range(RETENTION_MAX_BATCHES_PER_TICK):
+        with Session.begin() as db:
+            p_del = prune_old_power_samples(db, retention_days=days, limit=RETENTION_PRUNE_BATCH_SIZE)
+            h_del = prune_old_hardware_samples(db, retention_days=days, limit=RETENTION_PRUNE_BATCH_SIZE)
+        total_power += p_del
+        total_hw += h_del
+        if p_del < RETENTION_PRUNE_BATCH_SIZE and h_del < RETENTION_PRUNE_BATCH_SIZE:
+            break
+    return total_power, total_hw
 
 
 async def sweep():
+    logger = logging.getLogger(__name__)
+    last_prune = time.monotonic()
     while True:
         await asyncio.sleep(5)
         try:
             await asyncio.to_thread(reconcile)
         except Exception:
-            import logging
-            logging.getLogger(__name__).exception('Lease reconciliation failed')
+            logger.exception('Lease reconciliation failed')
+        now_mono = time.monotonic()
+        if now_mono - last_prune >= RETENTION_PRUNE_INTERVAL_SECONDS:
+            last_prune = now_mono
+            try:
+                await asyncio.to_thread(prune_telemetry_once)
+            except Exception:
+                logger.exception('Telemetry retention pruning failed')
 
 
 @asynccontextmanager
@@ -160,8 +243,25 @@ app.include_router(ssh_setup.router)
 
 def agent_auth(x_agent_token: str = Header(default='')):
     expected = os.getenv('AGENT_TOKEN', '')
-    if not expected or not hmac.compare_digest(expected, x_agent_token):
+    if not expected or not x_agent_token or not hmac.compare_digest(
+        expected.encode('utf-8'),
+        x_agent_token.encode('utf-8'),
+    ):
         raise HTTPException(401, 'Invalid agent token')
+
+
+def internal_mcp_auth(request: Request):
+    if not web_auth.has_valid_internal_mcp_token(request):
+        raise HTTPException(401, 'Invalid internal MCP token')
+
+
+def _require_host_unlock(request: Request, node: Node, detail: str) -> None:
+    if node.auth_password_hash and get_node_unlock_expiry(request, node) is None:
+        raise HTTPException(
+            403,
+            detail,
+            headers={'X-Host-Auth-Required': 'true'},
+        )
 
 
 class LmStudioLoadConfig(BaseModel):
@@ -351,6 +451,11 @@ class HostPasswordUpdate(BaseModel):
     new_password: str | None = Field(default=None, max_length=128)
 
 
+class ResolveJobInput(BaseModel):
+    resolution: Literal['failed', 'cancelled'] = 'failed'
+    reason: str | None = Field(default=None, max_length=500)
+
+
 class Report(BaseModel):
     node_id: str
     attempt_id: str
@@ -512,7 +617,7 @@ class McpTokenCreate(BaseModel):
 
 
 class McpTokenVerify(BaseModel):
-    token: str = Field(default='', max_length=256)
+    token: str = Field(default='', max_length=4096)
 
 
 class AgentArtifactUpload(BaseModel):
@@ -520,7 +625,7 @@ class AgentArtifactUpload(BaseModel):
     attempt_id: str = Field(min_length=1, max_length=64)
     filename: str = Field(min_length=1, max_length=255)
     mime_type: str = Field(default='image/png', min_length=1, max_length=100)
-    data_base64: str = Field(min_length=1)
+    data_base64: str = Field(min_length=1, max_length=MAX_ARTIFACT_BASE64_LENGTH)
 
 
 class WebAuthLoginInput(BaseModel):
@@ -535,9 +640,8 @@ def health():
     return {'status': 'ok', 'database': 'ok'}
 
 
-@app.get('/metrics')
-def prometheus_metrics(request: Request):
-    verify_metrics_access(request)
+@app.get('/metrics', dependencies=[Depends(verify_metrics_access)])
+def prometheus_metrics():
     with Session() as db:
         body = render_prometheus_metrics(db)
     return Response(content=body, media_type=PROMETHEUS_CONTENT_TYPE)
@@ -576,18 +680,20 @@ def web_auth_logout(request: Request, response: Response):
 def models():
     with Session() as db:
         catalog = {}
+        cutoff = now() - timedelta(seconds=20)
         if os.getenv('ENABLE_DEMO', 'true').lower() == 'true':
             catalog['demo.progress'] = {**MODELS[0], 'available': True, 'nodes': []}
         for node in db.scalars(select(Node)):
             aliases = node.model_aliases or {}
             hidden = set(node.hidden_models or [])
+            online = is_node_online(node, cutoff)
             for spec in node.model_catalog:
                 item = catalog.setdefault(spec['id'], {**spec, 'available': False, 'nodes': [], 'hidden': True})
                 if spec['id'] not in hidden:
                     item['hidden'] = False
                 if aliases.get(spec['id']) and not item.get('display_name'):
                     item['display_name'] = aliases[spec['id']]
-                if not node.maintenance and node.last_seen >= now() - timedelta(seconds=20) and spec['id'] in node.capabilities:
+                if online and spec['id'] in node.capabilities:
                     item['available'] = True
                     item['nodes'].append(node.id)
         return list(catalog.values())
@@ -627,17 +733,13 @@ def register_ssh_host(body: ssh_setup.Registration, request: Request):
         return {'id': node.id, 'name': node.name, 'created': True}
 
 
-@app.post('/api/connections', status_code=201)
-async def add_connection(body: AddConnectionInput, request: Request):
-    discovered = await discover_services(body.url)
-    if not discovered['ok']:
-        raise HTTPException(422, discovered['message'])
-    services = {s['provider']: s['url'] for s in discovered['services']}
+def _persist_connection_node(body: AddConnectionInput, services: dict[str, str], request: Request) -> dict:
+    from urllib.parse import urlsplit
+
     try:
         with Session.begin() as db:
             # The normalized host, independent of an optional explicit port,
             # represents one scheduler slot even if it exposes several services.
-            from urllib.parse import urlsplit
             host = urlsplit(body.url).hostname.lower()
             if db.get(Node, body.name) or db.scalar(select(Node.id).where(Node.connection_host == host)):
                 raise HTTPException(409, '此主機名稱或位址已加入。')
@@ -646,17 +748,33 @@ async def add_connection(body: AddConnectionInput, request: Request):
                 (p for p in ('lmstudio', 'ollama', 'vllm', 'llamacpp', 'mlx') if p in services),
                 'lmstudio',
             )
-            node = Node(id=body.name, name=body.name, mode='host', connection_host=host,
-                        connection_services=services,
-                        auth_password_hash=password_hash,
-                        auth_version=1 if password_hash else 0,
-                        default_runtime=default_rt,
-                        capabilities=[], model_catalog=[], metrics={'remote': True, 'simulated': False, 'gpus': []})
+            node = Node(
+                id=body.name,
+                name=body.name,
+                mode='host',
+                connection_host=host,
+                connection_services=services,
+                auth_password_hash=password_hash,
+                auth_version=1 if password_hash else 0,
+                default_runtime=default_rt,
+                capabilities=[],
+                model_catalog=[],
+                metrics={'remote': True, 'simulated': False, 'gpus': []},
+            )
             db.add(node)
             db.flush()
             return node_dict(node, request)
     except IntegrityError:
         raise HTTPException(409, '此主機名稱或位址已加入。')
+
+
+@app.post('/api/connections', status_code=201)
+async def add_connection(body: AddConnectionInput, request: Request):
+    discovered = await discover_services(body.url)
+    if not discovered['ok']:
+        raise HTTPException(422, discovered['message'])
+    services = {s['provider']: s['url'] for s in discovered['services']}
+    return await asyncio.to_thread(_persist_connection_node, body, services, request)
 
 
 @app.post('/api/nodes/{node_id}/auth/unlock')
@@ -672,7 +790,13 @@ def unlock_node(node_id: str, body: HostUnlockInput, request: Request, response:
             record_auth_failure(request, node_id)
             raise HTTPException(401, '主機操作密碼錯誤。')
         clear_auth_failures(request, node_id)
-        token, expires_at, ttl = issue_unlock(request, response, node.id, node.auth_version)
+        token, expires_at, ttl = issue_unlock(
+            request,
+            response,
+            node.id,
+            node.auth_version,
+            node.auth_password_hash,
+        )
         return {'unlocked': True, 'auth_required': True, 'expires_at': expires_at, 'ttl_seconds': ttl, 'token': token}
 
 
@@ -718,6 +842,11 @@ def maintenance(node_id: str, body: Maintenance, request: Request):
         node = db.get(Node, node_id, with_for_update=True)
         if not node:
             raise HTTPException(404, 'Node not found')
+        _require_host_unlock(
+            request,
+            node,
+            '此主機已啟用操作密碼保護，請先驗證密碼以變更維護模式。',
+        )
         changed = node.maintenance != body.enabled
         node.maintenance = body.enabled
         if changed:
@@ -741,6 +870,11 @@ def default_runtime(node_id: str, body: RuntimePreference, request: Request):
         node = db.get(Node, node_id, with_for_update=True)
         if not node:
             raise HTTPException(404, 'Node not found')
+        _require_host_unlock(
+            request,
+            node,
+            '此主機已啟用操作密碼保護，請先驗證密碼以變更預設執行器。',
+        )
         node.default_runtime = body.runtime
         return node_dict(node, request)
 
@@ -754,6 +888,11 @@ def update_model_alias(node_id: str, body: ModelAliasUpdate, request: Request):
         node = db.get(Node, node_id, with_for_update=True)
         if not node:
             raise HTTPException(404, 'Node not found')
+        _require_host_unlock(
+            request,
+            node,
+            '此主機已啟用操作密碼保護，請先驗證密碼以編輯模型別名。',
+        )
         aliases = dict(node.model_aliases or {})
         cleaned = body.alias.strip()
         if cleaned:
@@ -778,6 +917,11 @@ def update_hidden_models(node_id: str, body: HiddenModelsUpdate, request: Reques
         node = db.get(Node, node_id, with_for_update=True)
         if not node:
             raise HTTPException(404, 'Node not found')
+        _require_host_unlock(
+            request,
+            node,
+            '此主機已啟用操作密碼保護，請先驗證密碼以變更模型顯示設定。',
+        )
         current = set(node.hidden_models or [])
         current.update(body.hide)
         current.difference_update(body.unhide)
@@ -789,10 +933,12 @@ def update_hidden_models(node_id: str, body: HiddenModelsUpdate, request: Reques
 def overview():
     with Session() as db:
         counts = dict(db.execute(select(Job.status, func.count()).group_by(Job.status)).all())
-        online = select(func.count()).select_from(Node).where(Node.last_seen >= now() - timedelta(seconds=20), Node.maintenance.is_(False))
+        cutoff = now() - timedelta(seconds=20)
+        stmt = select(Node)
         if os.getenv('ENABLE_DEMO', 'true').lower() != 'true':
-            online = online.where(Node.mode != 'demo')
-        return {'jobs': counts, 'total': sum(counts.values()), 'online_nodes': db.scalar(online)}
+            stmt = stmt.where(Node.mode != 'demo')
+        online_count = sum(1 for n in db.scalars(stmt) if is_node_online(n, cutoff))
+        return {'jobs': counts, 'total': sum(counts.values()), 'online_nodes': online_count}
 
 
 @app.post('/api/nodes/{node_id}/model-actions', status_code=201)
@@ -871,7 +1017,7 @@ def model_action(node_id: str, body: ModelAction, request: Request):
         gpu_suffix = f"（{'、'.join(f'GPU {i:02d}' for i in normalized_gpus)}）" if normalized_gpus is not None else ('（自動分配）' if body.replace and provider == 'lmstudio' else '')
         ctx_suffix = f" · ctx {cleaned_load_config['context_length']}" if cleaned_load_config.get('context_length') else ''
         comfy_suffix = f" · {body.weight_dtype}" if (provider == 'comfyui' and body.weight_dtype and body.weight_dtype != 'default') else ''
-        job_title = f"{'切換 GPU 載入' if (body.replace and provider == 'lmstudio' and not cleaned_load_config) else ('套用參數載入' if (cleaned_load_config and body.replace) else ('載入' if body.action == 'load' else '卸載'))} {short_model}{gpu_suffix}{ctx_suffix}{comfy_suffix}"
+        job_title = f"{'切換 GPU 載入' if (body.replace and provider == 'lmstudio' and not cleaned_load_config) else ('套用參數載入' if (cleaned_load_config and body.replace) else (('預熱' if provider == 'comfyui' else '載入') if body.action == 'load' else '卸載'))} {short_model}{gpu_suffix}{ctx_suffix}{comfy_suffix}"
         params = {'model_action': body.action, 'target_node_id': node_id}
         if normalized_gpus is not None:
             params['gpu_indices'] = normalized_gpus
@@ -1088,7 +1234,12 @@ def cancel(job_id: str):
             job.finished_at = now()
             record(db, job, '已取消排隊任務。')
             became_cancelled = True
-        elif job.status in ('running', 'unknown'):
+        elif job.status == 'unknown':
+            raise HTTPException(
+                409,
+                '任務租約已逾時且狀態未確認（unknown），請確認遠端程序已停止後使用「強制結案」釋放主機工作槽。',
+            )
+        elif job.status == 'running':
             if job.parameters.get('model_action'):
                 raise HTTPException(409, '模型操作已送出，必須等待執行器確認完成。')
             job.cancel_requested = True
@@ -1096,6 +1247,55 @@ def cancel(job_id: str):
             record(db, job, '已請求取消，等待 Agent 確認停止。')
         result_snapshot = public_job_dict(job)
         if became_cancelled and isinstance(job.parameters, dict):
+            webhook_url = job.parameters.get('webhook_url')
+            webhook_secret = job.parameters.get('webhook_secret')
+    if webhook_url:
+        schedule_webhook_delivery(result_snapshot, webhook_url, webhook_secret)
+    return result_snapshot
+
+
+@app.post('/api/jobs/{job_id}/resolve')
+def resolve_job(job_id: str, body: ResolveJobInput, request: Request):
+    webhook_url: str | None = None
+    webhook_secret: str | None = None
+    result_snapshot: dict
+    with Session.begin() as db:
+        job = db.get(Job, job_id, with_for_update=True)
+        if not job:
+            raise HTTPException(404, 'Job not found')
+        node = db.get(Node, job.node_id) if job.node_id else None
+        if node is not None:
+            _require_host_unlock(
+                request,
+                node,
+                '此主機已啟用操作密碼保護，請先驗證密碼以解鎖強制結案操作。',
+            )
+        if job.status != 'unknown':
+            raise HTTPException(409, 'Only unknown jobs may be resolved')
+        ts = now()
+        job.status = body.resolution
+        if body.resolution == 'cancelled':
+            job.cancel_requested = True
+        job.finished_at = ts
+        job.lease_until = None
+        job.result = None
+        cleaned_reason = (body.reason or '').strip()
+        job.error = cleaned_reason or f'操作員強制結案（{body.resolution}）並釋放主機工作槽。'
+        record(db, job, f'操作員強制結案（{body.resolution}）：{job.error}')
+        if job.node_id:
+            db.add(HardwareEvent(
+                recorded_at=ts,
+                node_id=job.node_id,
+                node_name=node.name if node else job.node_id,
+                gpu_index=None,
+                severity='warning',
+                event_type='job_resolved',
+                message=f'任務 {job.id} 已由操作員強制結案（{body.resolution}）並釋放工作槽：{job.error}'[:1000],
+                acknowledged=True,
+                simulated=bool(node and node.mode == 'demo'),
+            ))
+        result_snapshot = public_job_dict(job)
+        if isinstance(job.parameters, dict):
             webhook_url = job.parameters.get('webhook_url')
             webhook_secret = job.parameters.get('webhook_secret')
     if webhook_url:
@@ -1148,7 +1348,13 @@ def get_artifact(artifact_id: str):
         media_type=mime_type,
         headers={
             'Cache-Control': 'private, max-age=3600',
-            'Content-Disposition': f'inline; filename="{filename}"',
+            'Content-Disposition': safe_content_disposition(
+                filename,
+                ALLOWED_MIME_TYPES.get(mime_type, ''),
+                disposition='inline',
+            ),
+            'X-Content-Type-Options': 'nosniff',
+            'Content-Security-Policy': "sandbox; default-src 'none'",
         },
     )
 
@@ -1176,8 +1382,12 @@ def heartbeat(node_id: str, body: Heartbeat):
                 values['metrics']['lmstudio_snapshot'] = snapshot
         update = {k: v for k, v in values.items() if k not in ('id', 'maintenance')}
         db.execute(insert(Node).values(**values).on_conflict_do_update(index_elements=['id'], set_=update))
-        record_power_sample(db, node_id=node_id, node_name=body.name, mode=body.mode, metrics=body.metrics, recorded_at=ts)
-        record_hardware_sample(db, node_id=node_id, node_name=body.name, mode=body.mode, metrics=body.metrics, recorded_at=ts)
+        # Remote worker heartbeats report service health. SSH scans own remote samples.
+        if not body.metrics.get('remote'):
+            sample = dict(node_id=node_id, node_name=body.name, mode=body.mode, metrics=body.metrics, recorded_at=ts)
+            record_power_sample(db, **sample)
+            record_hardware_sample(db, **sample)
+        vram_records.observe(db, db.get(Node, node_id, populate_existing=True))
     return {'ok': True}
 
 
@@ -1205,7 +1415,7 @@ def get_energy_tariff():
 @app.put('/api/energy/tariff')
 def update_energy_tariff(body: TariffUpdate):
     with Session.begin() as db:
-        tariff = get_or_create_tariff(db)
+        tariff = get_or_create_tariff(db, for_update=True)
         if body.apply_preset:
             for field, value in TARIFF_PRESETS[body.apply_preset]['settings'].items():
                 setattr(tariff, field, value)
@@ -1275,7 +1485,7 @@ def export_energy(
 
 @app.get('/api/hardware/analytics')
 def hardware_analytics(
-    range: Literal['1h', '6h', '24h', '7d', '30d', '90d', 'all'] = '24h',
+    range: Literal['15m', '1h', '6h', '24h', '7d', '30d', '90d', 'all'] = '24h',
     node_id: str | None = None,
     gpu_index: int | None = None,
     include_simulated: bool = False,
@@ -1365,7 +1575,7 @@ def delete_hardware_event(event_id: str):
 @app.get('/api/hardware/export')
 def export_hardware(
     target: Literal['timeseries', 'gpus', 'events'] = 'timeseries',
-    range: Literal['1h', '6h', '24h', '7d', '30d', '90d', 'all'] = '24h',
+    range: Literal['15m', '1h', '6h', '24h', '7d', '30d', '90d', 'all'] = '24h',
     node_id: str | None = None,
     gpu_index: int | None = None,
     include_simulated: bool = False,
@@ -1394,6 +1604,8 @@ def mcp_info():
     total_requests = sum(int(t.request_count or 0) for t in tokens)
     static_key = bool(os.getenv('MCP_API_KEY', '').strip())
     require_auth_env = os.getenv('MCP_REQUIRE_AUTH', 'false').lower() == 'true'
+    web_auth_enabled = web_auth.is_enabled()
+    default_role = os.getenv('MCP_DEFAULT_ROLE', 'read').strip() or 'read'
     try:
         mcp_port = int(os.getenv('MCP_PORT', '8090'))
     except ValueError:
@@ -1402,11 +1614,12 @@ def mcp_info():
         'protocol': 'streamable-http',
         'default_port': mcp_port,
         'path': '/mcp',
-        'auth_enabled': active_tokens > 0 or static_key or require_auth_env,
+        'auth_enabled': active_tokens > 0 or static_key or require_auth_env or web_auth_enabled,
         'auth_enforced_by_tokens': active_tokens > 0,
+        'web_auth_enabled': web_auth_enabled,
         'static_api_key_configured': static_key,
         'require_auth_env': require_auth_env,
-        'default_role': os.getenv('MCP_DEFAULT_ROLE', 'admin'),
+        'default_role': default_role,
         'active_tokens': active_tokens,
         'total_tokens': len(tokens),
         'total_requests': total_requests,
@@ -1465,27 +1678,56 @@ def delete_mcp_token(token_id: str):
         return {'ok': True, 'id': token_id}
 
 
-@app.post('/api/mcp/tokens/verify', dependencies=[Depends(agent_auth)])
+@app.post('/api/mcp/tokens/verify', dependencies=[Depends(internal_mcp_auth)])
 def verify_mcp_token(body: McpTokenVerify):
     raw = body.token.strip()
+    web_auth_enabled = web_auth.is_enabled()
     with Session.begin() as db:
         active_count = db.scalar(select(func.count()).select_from(McpToken).where(McpToken.revoked_at.is_(None))) or 0
+        auth_required = active_count > 0 or web_auth_enabled
         if not raw:
-            return {'valid': False, 'auth_required': active_count > 0, 'active_tokens': active_count}
+            return {
+                'valid': False,
+                'auth_required': auth_required,
+                'web_auth_enabled': web_auth_enabled,
+                'active_tokens': active_count,
+            }
         digest = hash_token(raw)
-        tok = db.scalar(select(McpToken).where(McpToken.token_hash == digest).with_for_update())
+        tok = db.scalar(select(McpToken).where(McpToken.token_hash == digest))
         if not tok:
-            return {'valid': False, 'auth_required': active_count > 0, 'reason': 'invalid'}
+            return {
+                'valid': False,
+                'auth_required': auth_required,
+                'web_auth_enabled': web_auth_enabled,
+                'reason': 'invalid',
+            }
         if tok.revoked_at is not None:
-            return {'valid': False, 'auth_required': active_count > 0, 'reason': 'revoked'}
+            return {
+                'valid': False,
+                'auth_required': auth_required,
+                'web_auth_enabled': web_auth_enabled,
+                'reason': 'revoked',
+            }
         allowed_apis = list(tok.allowed_apis or ['mcp', 'api'])
         if 'mcp' not in allowed_apis:
-            return {'valid': False, 'auth_required': True, 'reason': 'protocol_not_allowed'}
-        tok.request_count = int(tok.request_count or 0) + 1
-        tok.last_used_at = now()
+            return {
+                'valid': False,
+                'auth_required': True,
+                'web_auth_enabled': web_auth_enabled,
+                'reason': 'protocol_not_allowed',
+            }
+        db.execute(
+            update(McpToken)
+            .where(McpToken.id == tok.id)
+            .values(
+                request_count=func.coalesce(McpToken.request_count, 0) + 1,
+                last_used_at=now(),
+            )
+        )
         return {
             'valid': True,
             'auth_required': True,
+            'web_auth_enabled': web_auth_enabled,
             'token_id': tok.id,
             'name': tok.name,
             'source_tag': tok.source_tag,
@@ -1503,7 +1745,7 @@ def get_scheduler_policy():
 @app.put('/api/scheduler/policy')
 def update_scheduler_policy(body: SchedulerPolicyUpdate):
     with Session.begin() as db:
-        policy = get_or_create_policy(db)
+        policy = get_or_create_policy(db, for_update=True)
         data = body.model_dump(exclude={'apply_preset'})
         if body.apply_preset and body.mode in POLICY_PRESETS:
             data.update(POLICY_PRESETS[body.mode]['weights'])
@@ -1562,20 +1804,47 @@ def claim(node_id: str):
         node = db.get(Node, node_id, with_for_update=True)
         if not node or node.maintenance or node.last_seen < now() - timedelta(seconds=20):
             return {'job': None}
-        if db.scalar(select(Job.id).where(Job.node_id == node_id, Job.status.in_(ACTIVE)).limit(1)):
-            return {'job': None}
+        active = db.scalar(select(Job).where(
+            Job.node_id == node_id, Job.status.in_(ACTIVE)
+        ).limit(1).with_for_update())
+        if active:
+            # A fresh claim follows the worker exiting its HTTP stream. Older
+            # agents only sent the timeout message, without a structured phase.
+            timeout = (
+                active.status == 'unknown'
+                and active.model.startswith('lmstudio:')
+                and not (active.parameters or {}).get('model_action')
+                and active.lease_until is not None and active.lease_until <= now()
+                and ((active.runtime_state or {}).get('phase') == 'lmstudio_stream_timeout'
+                     or active.error == 'LM Studio 超過執行時間，保留工作槽。')
+            )
+            if not timeout:
+                return {'job': None}
+            active.status = 'cancelled' if active.cancel_requested else 'failed'
+            active.finished_at = now()
+            active.lease_until = None
+            active.error = 'LM Studio 推論逾時，代理程式已重新領取工作，釋放工作槽。'
+            record(db, active, active.error)
+            db.flush()
         picked = select_job_for_claim(db, node)
         if not picked:
             return {'job': None}
         job, dispatch_reason, decision_meta = picked
+        # Settle any finished load on this host with the last reading before this job changes its memory.
+        vram_records.observe(db, node)
         job.status = 'running'
         job.node_id = node_id
         job.attempt_id = str(uuid4())
         job.started_at = now()
         job.lease_until = now() + timedelta(seconds=30)
         record(db, job, dispatch_reason)
+        vram_records.capture_baseline(db, node, job)
         data = public_job_dict(job)
         data['scheduler_decision'] = decision_meta
+        # LM Studio's OpenAI-compatible endpoint calls disabled reasoning "none".
+        # Translate only the worker payload so the original request survives retries.
+        if job.model.startswith('lmstudio:') and job.parameters.get('reasoning_effort') == 'off':
+            data['parameters'] = {**data['parameters'], 'reasoning_effort': 'none'}
         if not job.parameters.get('model_action'):
             last_control = db.scalar(select(Job).where(Job.node_id == node_id, Job.model == job.model, Job.status == 'completed', Job.parameters['model_action'].as_string().in_(('load', 'unload'))).order_by(Job.finished_at.desc(), Job.id).limit(1))
             data['keep_model_loaded'] = bool(last_control and last_control.parameters['model_action'] == 'load')
@@ -1585,26 +1854,45 @@ def claim(node_id: str):
 @app.post('/api/agent/jobs/{job_id}/artifacts', status_code=201, dependencies=[Depends(agent_auth)])
 def upload_agent_artifact(job_id: str, body: AgentArtifactUpload):
     try:
-        raw_bytes = base64.b64decode(body.data_base64.strip(), validate=True)
-    except (binascii.Error, ValueError) as exc:
-        raise HTTPException(422, 'Invalid base64 artifact payload') from exc
-    if not raw_bytes:
-        raise HTTPException(422, 'Artifact payload is empty')
+        raw_bytes = decode_artifact_base64(body.data_base64)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+    with Session() as db:
+        job = db.get(Job, job_id)
+        if not job:
+            raise HTTPException(404, 'Job not found')
+        if job.node_id != body.node_id or job.attempt_id != body.attempt_id:
+            raise HTTPException(409, 'Stale or mismatched execution attempt')
+        if job.status not in ACTIVE:
+            raise HTTPException(409, 'Cannot upload artifacts to a terminal job')
+        existing_count = db.scalar(
+            select(func.count()).select_from(JobArtifact).where(JobArtifact.job_id == job.id)
+        ) or 0
+        if existing_count >= MAX_ARTIFACTS_PER_JOB:
+            raise HTTPException(422, f'Maximum artifacts per job ({MAX_ARTIFACTS_PER_JOB}) exceeded')
 
     artifact_id = str(uuid4())
-    stored_path: str | None = None
+    try:
+        meta = store_artifact_file(artifact_id, raw_bytes, body.filename, body.mime_type)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+    stored_path = meta['storage_path']
     try:
         with Session.begin() as db:
-            job = db.get(Job, job_id)
+            job = db.get(Job, job_id, with_for_update=True)
             if not job:
                 raise HTTPException(404, 'Job not found')
             if job.node_id != body.node_id or job.attempt_id != body.attempt_id:
                 raise HTTPException(409, 'Stale or mismatched execution attempt')
-            try:
-                meta = store_artifact_file(artifact_id, raw_bytes, body.filename, body.mime_type)
-            except ValueError as exc:
-                raise HTTPException(422, str(exc)) from exc
-            stored_path = meta['storage_path']
+            if job.status not in ACTIVE:
+                raise HTTPException(409, 'Cannot upload artifacts to a terminal job')
+            existing_count = db.scalar(
+                select(func.count()).select_from(JobArtifact).where(JobArtifact.job_id == job.id)
+            ) or 0
+            if existing_count >= MAX_ARTIFACTS_PER_JOB:
+                raise HTTPException(422, f'Maximum artifacts per job ({MAX_ARTIFACTS_PER_JOB}) exceeded')
             art = JobArtifact(
                 id=artifact_id,
                 job_id=job.id,
@@ -1631,8 +1919,7 @@ def upload_agent_artifact(job_id: str, body: AgentArtifactUpload):
                 'sha256': art.sha256,
             }
     except Exception:
-        if stored_path is not None:
-            delete_artifact_file(stored_path)
+        delete_artifact_file(stored_path)
         raise
 
 
@@ -1641,6 +1928,7 @@ def report(job_id: str, body: Report):
     webhook_url: str | None = None
     webhook_secret: str | None = None
     webhook_snapshot: dict | None = None
+    refresh_host: str | None = None
     response_payload: dict
     with Session.begin() as db:
         job = db.get(Job, job_id, with_for_update=True)
@@ -1653,6 +1941,12 @@ def report(job_id: str, body: Report):
         prev_status = job.status
         if body.runtime_state is not None:
             job.runtime_state = body.runtime_state
+        if prev_status == 'unknown' and body.status == 'running':
+            if job.cancel_requested:
+                job.status = 'cancelling'
+                job.lease_until = now() + timedelta(seconds=30)
+                return {'status': 'cancelling', 'terminal': False}
+            return {'status': 'unknown', 'terminal': False}
         if job.cancel_requested and body.status == 'running':
             job.status = 'cancelling'
             job.lease_until = now() + timedelta(seconds=30)
@@ -1668,6 +1962,9 @@ def report(job_id: str, body: Report):
             job.result = body.result if job.status == 'completed' else None
             if job.status == 'completed':
                 job.progress = 100
+                if isinstance(job.parameters, dict) and job.parameters.get('model_action') == 'load':
+                    loaded_on = db.get(Node, job.node_id) if job.node_id else None
+                    refresh_host = loaded_on.connection_host if loaded_on else None
             record(db, job, body.message or f'任務狀態：{job.status}')
         elif body.message:
             record(db, job, body.message)
@@ -1682,7 +1979,21 @@ def report(job_id: str, body: Report):
         response_payload = {'status': job.status, 'terminal': job.status not in ACTIVE}
     if webhook_url and webhook_snapshot is not None:
         schedule_webhook_delivery(webhook_snapshot, webhook_url, webhook_secret)
+    if refresh_host:
+        schedule_vram_reading(refresh_host)
     return response_payload
+
+
+def schedule_vram_reading(host: str, delay_s: float = 1.5) -> None:
+    """Read a remote host's GPU memory soon after a load, so the load is measured before the next model control."""
+    def read():
+        try:
+            ssh_setup.refresh_hardware(host)
+        except Exception:
+            logging.getLogger(__name__).info('Post-load VRAM reading skipped for %s', host)
+    timer = threading.Timer(delay_s, read)
+    timer.daemon = True
+    timer.start()
 
 
 from .external_api import router as external_api_router

@@ -8,11 +8,14 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import shutil
 import socket
+import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -123,6 +126,120 @@ def _walk_gguf_files(root: Path, max_depth: int = 4) -> list[Path]:
     return found
 
 
+def _gguf_total_size_bytes(fpath: Path) -> int:
+    """Return total byte size across all parts of a sharded GGUF, or single file size."""
+    try:
+        base_size = fpath.stat().st_size
+    except OSError:
+        return 0
+    shard = _SHARD_RE.search(fpath.stem)
+    if not shard:
+        return base_size
+    prefix = fpath.stem[:shard.start()]
+    total_str = shard.group(2)
+    total_bytes = 0
+    try:
+        for cand in fpath.parent.glob(f'{prefix}-*-of-{total_str}{fpath.suffix}'):
+            c_shard = _SHARD_RE.search(cand.stem)
+            if c_shard and c_shard.group(2) == total_str and cand.is_file():
+                try:
+                    total_bytes += cand.stat().st_size
+                except OSError:
+                    continue
+    except OSError:
+        return base_size
+    return total_bytes if total_bytes > 0 else base_size
+
+
+def _read_gguf_block_count(model_path: Path) -> int | None:
+    """Read `<arch>.block_count` from a GGUF header without loading weights."""
+    _SCALAR_SIZES = {
+        0: 1,   # UINT8
+        1: 1,   # INT8
+        2: 2,   # UINT16
+        3: 2,   # INT16
+        4: 4,   # UINT32
+        5: 4,   # INT32
+        6: 4,   # FLOAT32
+        7: 1,   # BOOL
+        10: 8,  # UINT64
+        11: 8,  # INT64
+        12: 8,  # FLOAT64
+    }
+    _INT_FMTS = {
+        0: '<B',
+        1: '<b',
+        2: '<H',
+        3: '<h',
+        4: '<I',
+        5: '<i',
+        10: '<Q',
+        11: '<q',
+    }
+
+    def _read_exact(f, n: int) -> bytes:
+        data = f.read(n)
+        if len(data) != n:
+            raise EOFError('Unexpected EOF in GGUF header')
+        return data
+
+    def _read_str(f, len_fmt: str) -> str:
+        length = struct.unpack(len_fmt, _read_exact(f, struct.calcsize(len_fmt)))[0]
+        if length > 1024 * 1024:
+            raise ValueError('GGUF string too long')
+        return _read_exact(f, length).decode('utf-8', errors='replace')
+
+    def _skip_value(f, vtype: int, len_fmt: str) -> None:
+        if vtype in _SCALAR_SIZES:
+            f.seek(_SCALAR_SIZES[vtype], os.SEEK_CUR)
+            return
+        if vtype == 8:
+            length = struct.unpack(len_fmt, _read_exact(f, struct.calcsize(len_fmt)))[0]
+            if length > 16 * 1024 * 1024:
+                raise ValueError('GGUF string too long')
+            f.seek(length, os.SEEK_CUR)
+            return
+        if vtype == 9:
+            elem_type = struct.unpack('<I', _read_exact(f, 4))[0]
+            count = struct.unpack(len_fmt, _read_exact(f, struct.calcsize(len_fmt)))[0]
+            if count > 4_000_000:
+                raise ValueError('GGUF array too large')
+            if elem_type in _SCALAR_SIZES:
+                f.seek(count * _SCALAR_SIZES[elem_type], os.SEEK_CUR)
+            else:
+                for _ in range(count):
+                    _skip_value(f, elem_type, len_fmt)
+            return
+        raise ValueError(f'Unknown GGUF type {vtype}')
+
+    try:
+        with model_path.open('rb') as f:
+            if _read_exact(f, 4) != b'GGUF':
+                return None
+            version = struct.unpack('<I', _read_exact(f, 4))[0]
+            if version == 1:
+                len_fmt = '<I'
+                _tensor_count = struct.unpack('<I', _read_exact(f, 4))[0]
+                kv_count = struct.unpack('<I', _read_exact(f, 4))[0]
+            elif version in (2, 3):
+                len_fmt = '<Q'
+                _tensor_count = struct.unpack('<Q', _read_exact(f, 8))[0]
+                kv_count = struct.unpack('<Q', _read_exact(f, 8))[0]
+            else:
+                return None
+            for _ in range(min(kv_count, 4096)):
+                key = _read_str(f, len_fmt)
+                vtype = struct.unpack('<I', _read_exact(f, 4))[0]
+                if key.endswith('.block_count') and vtype in _INT_FMTS:
+                    fmt = _INT_FMTS[vtype]
+                    val = struct.unpack(fmt, _read_exact(f, struct.calcsize(fmt)))[0]
+                    return int(val) if val > 0 else None
+                _skip_value(f, vtype, len_fmt)
+    except (OSError, EOFError, struct.error, ValueError):
+        return None
+    return None
+
+
 def discover_disk_lmstudio_models(
     dirs: list[Path] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], str]:
@@ -146,10 +263,7 @@ def discover_disk_lmstudio_models(
                     alt = f'{key[:80]}-{suffix}'
                     suffix += 1
                 key = alt
-            try:
-                size_bytes = fpath.stat().st_size
-            except OSError:
-                size_bytes = 0
+            size_bytes = _gguf_total_size_bytes(fpath)
             index[key] = {
                 'key': key,
                 'path': fpath,
@@ -238,8 +352,10 @@ def discover_disk_comfyui_snapshot(models_dir: Path | None = None) -> dict[str, 
 def _backend_rank(binary_path: Path) -> tuple[int, tuple[int, int, int]]:
     parent = binary_path.parent.name.lower()
     if 'nvidia-cuda12' in parent or 'cuda12' in parent:
-        family = 4
+        family = 5
     elif 'nvidia-cuda' in parent or 'cuda' in parent:
+        family = 4
+    elif 'metal' in parent or 'rocm' in parent or 'hip' in parent:
         family = 3
     elif 'vulkan' in parent:
         family = 2
@@ -250,24 +366,36 @@ def _backend_rank(binary_path: Path) -> tuple[int, tuple[int, int, int]]:
     return family, version
 
 
+def _is_executable_binary(candidate: Path) -> bool:
+    if not candidate.is_file():
+        return False
+    if os.name == 'nt' or sys.platform == 'win32':
+        return candidate.suffix.lower() in ('.exe', '.bat', '.cmd', '')
+    return os.access(candidate, os.X_OK)
+
+
 def find_llama_server() -> tuple[Path, Path] | None:
     """Locate an executable llama-server binary and its shared library directory."""
     env_bin = os.getenv('LLAMA_SERVER_BIN', '').strip()
     if env_bin:
         candidate = Path(env_bin).expanduser()
-        if candidate.is_file() and os.access(candidate, os.X_OK):
+        if _is_executable_binary(candidate):
             return candidate, candidate.parent
 
-    on_path = shutil.which('llama-server')
-    if on_path:
-        p = Path(on_path)
-        return p, p.parent
+    names = ('llama-server.exe', 'llama-server') if (os.name == 'nt' or sys.platform == 'win32') else ('llama-server',)
+    for bin_name in names:
+        on_path = shutil.which(bin_name)
+        if on_path:
+            p = Path(on_path)
+            return p, p.parent
 
     backends_root = Path.home() / '.lmstudio' / 'extensions' / 'backends'
     if backends_root.is_dir():
         candidates = [
-            p for p in backends_root.glob('llama.cpp-*/llama-server')
-            if p.is_file() and os.access(p, os.X_OK)
+            p
+            for bin_name in names
+            for p in backends_root.glob(f'llama.cpp-*/{bin_name}')
+            if _is_executable_binary(p)
         ]
         if candidates:
             best = max(candidates, key=_backend_rank)
@@ -353,6 +481,16 @@ class LocalLlamaManager:
         self._binary_resolver = binary_resolver
         self._lock = threading.RLock()
         self._instances: dict[str, ManagedLlamaInstance] = {}
+        self._model_locks: dict[str, threading.Lock] = {}
+        self._shutdown_gen = 0
+
+    def _get_model_lock(self, model_name: str) -> threading.Lock:
+        with self._lock:
+            lock = self._model_locks.get(model_name)
+            if lock is None:
+                lock = threading.Lock()
+                self._model_locks[model_name] = lock
+            return lock
 
     def binary_info(self) -> tuple[Path, Path] | None:
         return self._binary_resolver()
@@ -394,15 +532,17 @@ class LocalLlamaManager:
         return self.get_instance(model_name) is not None
 
     def unload(self, model_name: str) -> bool:
-        with self._lock:
-            inst = self._instances.pop(model_name, None)
-        if inst is None:
-            return False
-        self._cleanup_instance(inst)
-        return True
+        with self._get_model_lock(model_name):
+            with self._lock:
+                inst = self._instances.pop(model_name, None)
+            if inst is None:
+                return False
+            self._cleanup_instance(inst)
+            return True
 
     def shutdown_all(self) -> None:
         with self._lock:
+            self._shutdown_gen += 1
             instances = list(self._instances.values())
             self._instances.clear()
         for inst in instances:
@@ -428,10 +568,13 @@ class LocalLlamaManager:
         ctx_val = cfg.get('context_length')
         effective_ctx = int(ctx_val) if isinstance(ctx_val, int) and not isinstance(ctx_val, bool) and ctx_val > 0 else default_ctx
         effective_cfg: dict[str, Any] = {'context_length': effective_ctx}
-        if isinstance(cfg.get('gpu_offload_ratio'), (int, float)) and not isinstance(cfg.get('gpu_offload_ratio'), bool):
-            effective_cfg['gpu_offload_ratio'] = round(max(0.0, min(1.0, float(cfg['gpu_offload_ratio']))), 4)
+        raw_ratio = cfg.get('gpu_offload_ratio')
+        if raw_ratio is not None:
+            if not isinstance(raw_ratio, (int, float)) or isinstance(raw_ratio, bool) or not math.isfinite(raw_ratio):
+                raise ValueError('gpu_offload_ratio must be a finite number')
+            requested_ratio = round(max(0.0, min(1.0, float(raw_ratio))), 4)
         else:
-            effective_cfg['gpu_offload_ratio'] = 1.0
+            requested_ratio = 1.0
         if isinstance(cfg.get('eval_batch_size'), int) and not isinstance(cfg.get('eval_batch_size'), bool) and cfg['eval_batch_size'] > 0:
             effective_cfg['eval_batch_size'] = cfg['eval_batch_size']
         if isinstance(cfg.get('flash_attention'), bool):
@@ -447,124 +590,175 @@ class LocalLlamaManager:
         if isinstance(cfg.get('seed'), int) and not isinstance(cfg.get('seed'), bool) and cfg['seed'] >= 0:
             effective_cfg['seed'] = cfg['seed']
 
-        with self._lock:
-            self._prune_dead_locked()
-            existing = self._instances.get(model_name)
-            if existing is not None:
-                if not replace and existing.target_gpus == normalized_gpus and (not cfg or existing.load_config == effective_cfg):
-                    return existing
-                self._instances.pop(model_name, None)
-        if existing is not None:
-            self._cleanup_instance(existing)
-
-        resolved = self.binary_info()
-        if resolved is None:
-            raise RuntimeError('找不到可用的 llama-server 執行檔，請設定 LLAMA_SERVER_BIN 或開啟 LM Studio。')
-        binary_path, lib_dir = resolved
         model_path = Path(model_info['path'])
-        if not model_path.is_file():
-            raise RuntimeError(f'磁碟上找不到模型檔案：{model_path.name}')
-
-        port = _allocate_free_port()
-        env = os.environ.copy()
-        existing_ld = env.get('LD_LIBRARY_PATH', '')
-        env['LD_LIBRARY_PATH'] = f'{lib_dir}:{existing_ld}' if existing_ld else str(lib_dir)
-        env['CUDA_DEVICE_ORDER'] = 'PCI_BUS_ID'
-        if effective_cfg['gpu_offload_ratio'] <= 0.0:
-            env['CUDA_VISIBLE_DEVICES'] = ''
-        elif normalized_gpus is not None:
-            env['CUDA_VISIBLE_DEVICES'] = ','.join(str(i) for i in normalized_gpus)
+        if requested_ratio <= 0.0:
+            n_gpu_layers = '0'
+            applied_ratio = 0.0
+        elif requested_ratio >= 1.0:
+            n_gpu_layers = '999'
+            applied_ratio = 1.0
         else:
-            env.pop('CUDA_VISIBLE_DEVICES', None)
+            if not model_path.is_file():
+                raise RuntimeError(f'磁碟上找不到模型檔案：{model_path.name}')
+            block_count = _read_gguf_block_count(model_path)
+            if block_count is None or block_count <= 0:
+                raise ValueError('無法從 GGUF 讀取模型層數，無法精確執行部分 gpu_offload_ratio（僅支援 0 或 1）。')
+            layers = max(0, min(block_count, round(block_count * requested_ratio)))
+            n_gpu_layers = str(layers)
+            applied_ratio = round(layers / block_count, 4)
+        effective_cfg['gpu_offload_ratio'] = applied_ratio
 
-        n_gpu_layers = '0' if effective_cfg['gpu_offload_ratio'] <= 0.0 else '999'
-        cmd = [
-            str(binary_path),
-            '--model', str(model_path),
-            '--alias', model_name,
-            '--host', '127.0.0.1',
-            '--port', str(port),
-            '--ctx-size', str(effective_ctx),
-            '--n-gpu-layers', n_gpu_layers,
-        ]
-        if 'eval_batch_size' in effective_cfg:
-            cmd.extend(['--batch-size', str(effective_cfg['eval_batch_size'])])
-        if 'flash_attention' in effective_cfg:
-            cmd.extend(['--flash-attn', 'on' if effective_cfg['flash_attention'] else 'off'])
-        if effective_cfg.get('offload_kv_cache_to_gpu') is False:
-            cmd.append('--no-kv-offload')
-        if 'kv_cache_quantization' in effective_cfg:
-            kvq = effective_cfg['kv_cache_quantization']
-            cmd.extend(['--cache-type-k', kvq, '--cache-type-v', kvq])
-        if effective_cfg.get('keep_model_in_memory') is True:
-            cmd.append('--mlock')
-        if effective_cfg.get('try_mmap') is False:
-            cmd.append('--no-mmap')
-        if 'seed' in effective_cfg:
-            cmd.extend(['--seed', str(effective_cfg['seed'])])
-        if model_type == 'embedding':
-            cmd.append('--embeddings')
-        if effective_cfg['gpu_offload_ratio'] > 0.0:
-            if normalized_gpus is not None and len(normalized_gpus) == 1:
-                cmd.extend(['--split-mode', 'none', '--main-gpu', '0'])
+        with self._get_model_lock(model_name):
+            with self._lock:
+                start_gen = self._shutdown_gen
+                self._prune_dead_locked()
+                existing = self._instances.get(model_name)
+                if existing is not None:
+                    if not replace and existing.target_gpus == normalized_gpus and (not cfg or existing.load_config == effective_cfg):
+                        return existing
+                    self._instances.pop(model_name, None)
+            if existing is not None:
+                self._cleanup_instance(existing)
+
+            resolved = self.binary_info()
+            if resolved is None:
+                raise RuntimeError('找不到可用的 llama-server 執行檔，請設定 LLAMA_SERVER_BIN 或開啟 LM Studio。')
+            binary_path, lib_dir = resolved
+            if not model_path.is_file():
+                raise RuntimeError(f'磁碟上找不到模型檔案：{model_path.name}')
+
+            port = _allocate_free_port()
+            env = os.environ.copy()
+            existing_path = env.get('PATH', '')
+            env['PATH'] = f'{lib_dir}{os.pathsep}{existing_path}' if existing_path else str(lib_dir)
+            existing_ld = env.get('LD_LIBRARY_PATH', '')
+            env['LD_LIBRARY_PATH'] = f'{lib_dir}{os.pathsep}{existing_ld}' if existing_ld else str(lib_dir)
+            if sys.platform == 'darwin':
+                existing_dyld = env.get('DYLD_LIBRARY_PATH', '')
+                env['DYLD_LIBRARY_PATH'] = f'{lib_dir}{os.pathsep}{existing_dyld}' if existing_dyld else str(lib_dir)
+            env['CUDA_DEVICE_ORDER'] = 'PCI_BUS_ID'
+            if effective_cfg['gpu_offload_ratio'] <= 0.0:
+                env['CUDA_VISIBLE_DEVICES'] = ''
+                env['HIP_VISIBLE_DEVICES'] = ''
+                env['ROCR_VISIBLE_DEVICES'] = ''
+                env['GGML_VK_VISIBLE_DEVICES'] = ''
+            elif normalized_gpus is not None:
+                gpu_csv = ','.join(str(i) for i in normalized_gpus)
+                env['CUDA_VISIBLE_DEVICES'] = gpu_csv
+                env['HIP_VISIBLE_DEVICES'] = gpu_csv
+                env['ROCR_VISIBLE_DEVICES'] = gpu_csv
+                env['GGML_VK_VISIBLE_DEVICES'] = gpu_csv
             else:
-                cmd.extend(['--split-mode', 'layer'])
+                for var in ('CUDA_VISIBLE_DEVICES', 'HIP_VISIBLE_DEVICES', 'ROCR_VISIBLE_DEVICES', 'GGML_VK_VISIBLE_DEVICES'):
+                    env.pop(var, None)
 
-        fd, raw_log = tempfile.mkstemp(prefix='gcc-llama-', suffix='.log')
-        log_path = Path(raw_log)
-        try:
-            with os.fdopen(fd, 'wb') as log_file:
-                proc = subprocess.Popen(
-                    cmd,
-                    env=env,
-                    stdout=log_file,
-                    stderr=subprocess.STDOUT,
-                    start_new_session=True,
-                )
-        except OSError as exc:
-            log_path.unlink(missing_ok=True)
-            raise RuntimeError(f'無法啟動 llama-server：{exc}') from exc
+            cmd = [
+                str(binary_path),
+                '--model', str(model_path),
+                '--alias', model_name,
+                '--host', '127.0.0.1',
+                '--port', str(port),
+                '--ctx-size', str(effective_ctx),
+                '--n-gpu-layers', n_gpu_layers,
+            ]
+            if 'eval_batch_size' in effective_cfg:
+                cmd.extend(['--batch-size', str(effective_cfg['eval_batch_size'])])
+            if 'flash_attention' in effective_cfg:
+                cmd.extend(['--flash-attn', 'on' if effective_cfg['flash_attention'] else 'off'])
+            if effective_cfg.get('offload_kv_cache_to_gpu') is False:
+                cmd.append('--no-kv-offload')
+            if 'kv_cache_quantization' in effective_cfg:
+                kvq = effective_cfg['kv_cache_quantization']
+                cmd.extend(['--cache-type-k', kvq, '--cache-type-v', kvq])
+            if effective_cfg.get('keep_model_in_memory') is True:
+                cmd.append('--mlock')
+            if effective_cfg.get('try_mmap') is False:
+                cmd.append('--no-mmap')
+            if 'seed' in effective_cfg:
+                cmd.extend(['--seed', str(effective_cfg['seed'])])
+            if model_type == 'embedding':
+                cmd.append('--embeddings')
+            if effective_cfg['gpu_offload_ratio'] > 0.0:
+                if normalized_gpus is not None and len(normalized_gpus) == 1:
+                    cmd.extend(['--split-mode', 'none', '--main-gpu', '0'])
+                else:
+                    cmd.extend(['--split-mode', 'layer'])
 
-        inst = ManagedLlamaInstance(
-            model=model_name,
-            model_type=model_type,
-            path=model_path,
-            port=port,
-            process=proc,
-            target_gpus=normalized_gpus,
-            available_gpu_indices=list(available_gpu_indices),
-            size_bytes=int(model_info.get('size_bytes') or 0),
-            log_path=log_path,
-            load_config=effective_cfg,
-        )
+            with self._lock:
+                if self._shutdown_gen != start_gen:
+                    raise RuntimeError('LocalLlamaManager shutting down')
 
-        deadline = time.monotonic() + timeout_s
-        try:
-            with httpx.Client(base_url=f'http://127.0.0.1:{port}', timeout=3.0) as probe:
-                while time.monotonic() < deadline:
-                    rc = proc.poll()
-                    if rc is not None:
-                        tail = _tail_log_file(log_path)
-                        self._cleanup_instance(inst)
-                        detail = f'：{tail}' if tail else ''
-                        raise RuntimeError(f'llama-server 載入模型失敗（exit {rc}）{detail}')
-                    try:
-                        res = probe.get('/health')
-                        if res.status_code == 200:
-                            with self._lock:
-                                self._instances[model_name] = inst
-                            return inst
-                    except httpx.HTTPError:
-                        pass
-                    time.sleep(0.4)
-        except RuntimeError:
-            raise
-        except Exception as exc:
+            fd, raw_log = tempfile.mkstemp(prefix='gcc-llama-', suffix='.log')
+            log_path = Path(raw_log)
+            popen_kwargs: dict[str, Any] = (
+                {'start_new_session': True}
+                if os.name != 'nt'
+                else {'creationflags': getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)}
+            )
+            try:
+                with os.fdopen(fd, 'wb') as log_file:
+                    proc = subprocess.Popen(
+                        cmd,
+                        env=env,
+                        stdout=log_file,
+                        stderr=subprocess.STDOUT,
+                        **popen_kwargs,
+                    )
+            except OSError as exc:
+                log_path.unlink(missing_ok=True)
+                raise RuntimeError(f'無法啟動 llama-server：{exc}') from exc
+
+            inst = ManagedLlamaInstance(
+                model=model_name,
+                model_type=model_type,
+                path=model_path,
+                port=port,
+                process=proc,
+                target_gpus=normalized_gpus,
+                available_gpu_indices=list(available_gpu_indices),
+                size_bytes=int(model_info.get('size_bytes') or 0),
+                log_path=log_path,
+                load_config=effective_cfg,
+            )
+
+            deadline = time.monotonic() + timeout_s
+            try:
+                with httpx.Client(base_url=f'http://127.0.0.1:{port}', timeout=3.0, trust_env=False) as probe:
+                    while time.monotonic() < deadline:
+                        with self._lock:
+                            aborted = self._shutdown_gen != start_gen
+                        if aborted:
+                            self._cleanup_instance(inst)
+                            raise RuntimeError('LocalLlamaManager shutting down')
+                        rc = proc.poll()
+                        if rc is not None:
+                            tail = _tail_log_file(log_path)
+                            self._cleanup_instance(inst)
+                            detail = f'：{tail}' if tail else ''
+                            raise RuntimeError(f'llama-server 載入模型失敗（exit {rc}）{detail}')
+                        try:
+                            res = probe.get('/health')
+                            if res.status_code == 200:
+                                with self._lock:
+                                    if self._shutdown_gen != start_gen:
+                                        self._cleanup_instance(inst)
+                                        raise RuntimeError('LocalLlamaManager shutting down')
+                                    prev = self._instances.get(model_name)
+                                    self._instances[model_name] = inst
+                                if prev is not None and prev is not inst:
+                                    self._cleanup_instance(prev)
+                                return inst
+                        except httpx.HTTPError:
+                            pass
+                        time.sleep(0.4)
+            except RuntimeError:
+                raise
+            except Exception as exc:
+                self._cleanup_instance(inst)
+                raise ExecutionUncertain(f'等待 llama-server 就緒時發生異常：{exc}') from exc
+
             self._cleanup_instance(inst)
-            raise ExecutionUncertain(f'等待 llama-server 就緒時發生異常：{exc}') from exc
-
-        self._cleanup_instance(inst)
-        raise ExecutionUncertain('llama-server 載入逾時，已中止並釋放程序。')
+            raise ExecutionUncertain('llama-server 載入逾時，已中止並釋放程序。')
 
     def loaded_models(
         self,
@@ -705,7 +899,7 @@ def generate_direct_llama(
         loaded_temporarily = True
 
     try:
-        with httpx.Client(base_url=f'http://127.0.0.1:{inst.port}', timeout=httpx.Timeout(180, connect=5)) as direct_client:
+        with httpx.Client(base_url=f'http://127.0.0.1:{inst.port}', timeout=httpx.Timeout(180, connect=5), trust_env=False) as direct_client:
             generate_lmstudio(direct_client, job, report)
     finally:
         if loaded_temporarily and not job.get('keep_model_loaded', False):

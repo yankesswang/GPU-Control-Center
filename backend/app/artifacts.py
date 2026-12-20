@@ -1,6 +1,8 @@
 """Safe disk storage and metadata inspection for generated image artifacts."""
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import logging
 import os
@@ -12,6 +14,7 @@ import tempfile
 logger = logging.getLogger(__name__)
 
 MAX_ARTIFACT_BYTES = int(os.getenv('GCC_MAX_ARTIFACT_BYTES', str(25 * 1024 * 1024)))
+MAX_ARTIFACT_BASE64_LENGTH = ((MAX_ARTIFACT_BYTES * 4) // 3) + 1024
 
 ALLOWED_MIME_TYPES: dict[str, str] = {
     'image/png': '.png',
@@ -115,6 +118,18 @@ def _sniff_jpeg(data: bytes) -> tuple[int | None, int | None]:
     return None, None
 
 
+def _has_valid_magic(data: bytes, mime: str) -> bool:
+    if mime == 'image/png':
+        return data.startswith(b'\x89PNG\r\n\x1a\n')
+    if mime == 'image/jpeg':
+        return data.startswith(b'\xff\xd8\xff')
+    if mime == 'image/gif':
+        return len(data) >= 6 and data[:6] in (b'GIF87a', b'GIF89a')
+    if mime == 'image/webp':
+        return len(data) >= 12 and data[:4] == b'RIFF' and data[8:12] == b'WEBP'
+    return False
+
+
 def sniff_image_dimensions(data: bytes, mime_type: str) -> tuple[int | None, int | None]:
     """Pure-Python header parser for PNG, GIF, WEBP, and JPEG dimensions."""
     if not data:
@@ -127,17 +142,13 @@ def sniff_image_dimensions(data: bytes, mime_type: str) -> tuple[int | None, int
             'image/webp': _sniff_webp,
             'image/jpeg': _sniff_jpeg,
         }
-        primary = sniffers.get(mime)
-        if primary is not None:
-            dims = primary(data)
-            if dims != (None, None):
-                return dims
-        for candidate_mime, fn in sniffers.items():
-            if candidate_mime == mime:
-                continue
-            dims = fn(data)
-            if dims != (None, None):
-                return dims
+        if mime in sniffers:
+            return sniffers[mime](data)
+        if not mime:
+            for fn in sniffers.values():
+                dims = fn(data)
+                if dims != (None, None):
+                    return dims
     except Exception:
         return None, None
     return None, None
@@ -168,6 +179,31 @@ def sanitize_filename(name: str, fallback_ext: str) -> str:
             cleaned = cleaned[:120]
 
     return cleaned
+
+
+def safe_content_disposition(filename: str, fallback_ext: str = '', disposition: str = 'inline') -> str:
+    disp = 'attachment' if disposition == 'attachment' else 'inline'
+    safe = sanitize_filename(filename, fallback_ext).replace('"', '').replace('\r', '').replace('\n', '')
+    return f'{disp}; filename="{safe}"'
+
+
+def decode_artifact_base64(data_base64: str) -> bytes:
+    if not isinstance(data_base64, str):
+        raise ValueError('Artifact base64 payload must be a string')
+    stripped = data_base64.strip()
+    if not stripped:
+        raise ValueError('Artifact payload is empty')
+    if len(stripped) > MAX_ARTIFACT_BASE64_LENGTH:
+        raise ValueError(f'Artifact base64 payload exceeds maximum length of {MAX_ARTIFACT_BASE64_LENGTH}')
+    try:
+        raw_bytes = base64.b64decode(stripped, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError('Invalid base64 artifact payload') from exc
+    if not raw_bytes:
+        raise ValueError('Artifact payload is empty')
+    if len(raw_bytes) > MAX_ARTIFACT_BYTES:
+        raise ValueError(f'Artifact exceeds maximum allowed size of {MAX_ARTIFACT_BYTES} bytes')
+    return raw_bytes
 
 
 def _resolve_safe_artifact_path(storage_path: str) -> Path:
@@ -205,10 +241,15 @@ def store_artifact_file(artifact_id: str, data: bytes, filename: str, mime_type:
         raise ValueError(f'Artifact exceeds maximum allowed size of {MAX_ARTIFACT_BYTES} bytes')
 
     ext = ALLOWED_MIME_TYPES[mime]
+    if not _has_valid_magic(raw_bytes, mime):
+        raise ValueError(f'Artifact payload magic bytes do not match declared MIME type {mime!r}')
+    width, height = sniff_image_dimensions(raw_bytes, mime)
+    if width is None or height is None:
+        raise ValueError(f'Invalid or corrupt {mime} image payload')
+
     safe_name = sanitize_filename(filename, ext)
     storage_path = f'{artifact_id}{ext}'
     sha256 = hashlib.sha256(raw_bytes).hexdigest()
-    width, height = sniff_image_dimensions(raw_bytes, mime)
 
     artifacts_dir = get_artifacts_dir()
     target_path = _resolve_safe_artifact_path(storage_path)

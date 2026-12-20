@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import secrets
@@ -16,12 +17,14 @@ from fastapi.responses import JSONResponse
 from .host_auth import verify_password
 
 COOKIE_NAME = 'gcc_web_session'
+INTERNAL_MCP_HEADER = 'X-GCC-Internal-Token'
 DEFAULT_USERNAME = 'admin'
 DEFAULT_TTL_SECONDS = 43200  # 12 hours
 MIN_TTL_SECONDS = 300
 MAX_TTL_SECONDS = 604800  # 7 days
 RATE_LIMIT_WINDOW_SECONDS = 60
 RATE_LIMIT_MAX_FAILURES = 8
+MAX_FAILED_ATTEMPT_KEYS = 4096
 
 EXEMPT_API_PATHS = frozenset({
     '/api/auth/status',
@@ -55,7 +58,7 @@ def ttl_seconds() -> int:
 
 
 def _signing_key() -> bytes:
-    secret = os.getenv('WEB_AUTH_SECRET') or os.getenv('AGENT_TOKEN') or _EPHEMERAL_FALLBACK
+    secret = os.getenv('WEB_AUTH_SECRET', '').strip() or _EPHEMERAL_FALLBACK
     return hmac.new(b'gcc-web-auth-v1', secret.encode('utf-8'), hashlib.sha256).digest()
 
 
@@ -84,7 +87,7 @@ def _verify_payload(token: str | None) -> dict | None:
         return None
     body, sig = token.rsplit('.', 1)
     expected = _b64url_encode(hmac.new(_signing_key(), body.encode('ascii'), hashlib.sha256).digest())
-    if not hmac.compare_digest(sig, expected):
+    if not hmac.compare_digest(sig.encode('utf-8'), expected.encode('utf-8')):
         return None
     try:
         data = json.loads(_b64url_decode(body))
@@ -93,9 +96,96 @@ def _verify_payload(token: str | None) -> dict | None:
         return None
 
 
-def _is_secure_request(request: Request) -> bool:
-    proto = request.headers.get('x-forwarded-proto', '').split(',')[0].strip().lower()
-    return proto == 'https' or request.url.scheme == 'https'
+def _unwrap_ip(raw_ip: str | None) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    if not raw_ip or not isinstance(raw_ip, str):
+        return None
+    cleaned = raw_ip.strip()
+    if cleaned.startswith('[') and cleaned.endswith(']'):
+        cleaned = cleaned[1:-1].strip()
+    if '%' in cleaned:
+        cleaned = cleaned.split('%', 1)[0].strip()
+    if not cleaned:
+        return None
+    try:
+        addr = ipaddress.ip_address(cleaned)
+    except ValueError:
+        return None
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped
+    return addr
+
+
+def parse_trusted_proxies() -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+    raw = os.getenv('TRUSTED_PROXIES', '').strip()
+    if not raw:
+        return []
+    networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    for part in raw.split(','):
+        item = part.strip()
+        if not item:
+            continue
+        if item.startswith('[') and item.endswith(']'):
+            item = item[1:-1].strip()
+        try:
+            net = ipaddress.ip_network(item, strict=False)
+        except ValueError:
+            continue
+        if isinstance(net, ipaddress.IPv6Network) and net.network_address.ipv4_mapped is not None and net.prefixlen >= 96:
+            mapped_addr = net.network_address.ipv4_mapped
+            v4_prefix = net.prefixlen - 96
+            networks.append(ipaddress.ip_network(f'{mapped_addr}/{v4_prefix}', strict=False))
+        else:
+            networks.append(net)
+    return networks
+
+
+def is_trusted_proxy(ip: str | None) -> bool:
+    addr = _unwrap_ip(ip)
+    if addr is None:
+        return False
+    for net in parse_trusted_proxies():
+        if addr.version == net.version and addr in net:
+            return True
+    return False
+
+
+def extract_client_ip(request: Request) -> str:
+    if request.client is None or not request.client.host:
+        return 'unknown'
+    peer_raw = request.client.host.strip()
+    peer_addr = _unwrap_ip(peer_raw)
+    peer_str = str(peer_addr) if peer_addr is not None else peer_raw
+    if not is_trusted_proxy(peer_raw):
+        return peer_str
+
+    xff = request.headers.get('x-forwarded-for', '')
+    if not xff.strip():
+        return peer_str
+
+    trusted_nets = parse_trusted_proxies()
+    last_valid: str | None = None
+    for hop in reversed(xff.split(',')):
+        addr = _unwrap_ip(hop)
+        if addr is None:
+            continue
+        hop_str = str(addr)
+        last_valid = hop_str
+        if not any(addr.version == net.version and addr in net for net in trusted_nets):
+            return hop_str
+    return last_valid or peer_str
+
+
+def is_secure_request(request: Request) -> bool:
+    if request.url.scheme == 'https':
+        return True
+    peer = request.client.host if request.client else None
+    if is_trusted_proxy(peer):
+        proto = request.headers.get('x-forwarded-proto', '').split(',')[0].strip().lower()
+        return proto == 'https'
+    return False
+
+
+_is_secure_request = is_secure_request
 
 
 def verify_credentials(username: str, password: str) -> bool:
@@ -133,7 +223,7 @@ def issue_session(request: Request, response: Response, username: str) -> None:
         max_age=ttl,
         httponly=True,
         samesite='lax',
-        secure=_is_secure_request(request),
+        secure=is_secure_request(request),
         path='/',
     )
 
@@ -144,7 +234,7 @@ def clear_session(request: Request, response: Response) -> None:
         path='/',
         samesite='lax',
         httponly=True,
-        secure=_is_secure_request(request),
+        secure=is_secure_request(request),
     )
 
 
@@ -167,16 +257,16 @@ def get_authenticated_username(request: Request) -> str | None:
         return None
     if exp <= time.time():
         return None
-    if not hmac.compare_digest(fp, _credential_fingerprint()):
+    if not hmac.compare_digest(fp.encode('utf-8'), _credential_fingerprint().encode('utf-8')):
         return None
     if not hmac.compare_digest(user.encode('utf-8'), configured_username().encode('utf-8')):
         return None
     return user
 
 
-def has_valid_agent_token(request: Request) -> bool:
-    expected = os.getenv('AGENT_TOKEN', '')
-    provided = request.headers.get('x-agent-token', '')
+def has_valid_internal_mcp_token(request: Request) -> bool:
+    expected = os.getenv('MCP_INTERNAL_SECRET', '').strip()
+    provided = request.headers.get('x-gcc-internal-token', '').strip()
     if not expected or not provided:
         return False
     return hmac.compare_digest(expected.encode('utf-8'), provided.encode('utf-8'))
@@ -195,13 +285,17 @@ def path_requires_web_auth(path: str) -> bool:
     return True
 
 
-def _client_ip(request: Request) -> str:
-    forwarded = request.headers.get('x-forwarded-for', '').split(',')[0].strip()
-    return forwarded or (request.client.host if request.client else 'unknown')
+def _prune_failed_attempts_locked(cutoff: float) -> None:
+    expired = [k for k, timestamps in _failed_attempts.items() if not timestamps or timestamps[-1] < cutoff]
+    for k in expired:
+        _failed_attempts.pop(k, None)
+    while len(_failed_attempts) >= MAX_FAILED_ATTEMPT_KEYS:
+        oldest_key = next(iter(_failed_attempts))
+        _failed_attempts.pop(oldest_key, None)
 
 
 def check_rate_limit(request: Request) -> None:
-    key = _client_ip(request)
+    key = extract_client_ip(request)
     cutoff = time.monotonic() - RATE_LIMIT_WINDOW_SECONDS
     with _rate_lock:
         recent = [ts for ts in _failed_attempts.get(key, []) if ts >= cutoff]
@@ -214,17 +308,20 @@ def check_rate_limit(request: Request) -> None:
 
 
 def record_auth_failure(request: Request) -> None:
-    key = _client_ip(request)
+    key = extract_client_ip(request)
     now_mono = time.monotonic()
     cutoff = now_mono - RATE_LIMIT_WINDOW_SECONDS
     with _rate_lock:
         recent = [ts for ts in _failed_attempts.get(key, []) if ts >= cutoff]
         recent.append(now_mono)
+        if key not in _failed_attempts and len(_failed_attempts) >= MAX_FAILED_ATTEMPT_KEYS:
+            _prune_failed_attempts_locked(cutoff)
+        _failed_attempts.pop(key, None)
         _failed_attempts[key] = recent
 
 
 def clear_auth_failures(request: Request) -> None:
-    key = _client_ip(request)
+    key = extract_client_ip(request)
     with _rate_lock:
         _failed_attempts.pop(key, None)
 
@@ -249,7 +346,7 @@ class WebAuthMiddleware:
             await self.app(scope, receive, send)
             return
         request = Request(scope)
-        if has_valid_agent_token(request) or get_authenticated_username(request) is not None:
+        if has_valid_internal_mcp_token(request) or get_authenticated_username(request) is not None:
             await self.app(scope, receive, send)
             return
         response = JSONResponse(

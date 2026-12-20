@@ -117,6 +117,7 @@ def test_collect_host_metrics_windows_fallbacks(monkeypatch):
 
 
 def test_collect_host_metrics_nvidia_adds_vendor_and_unified_flag(monkeypatch):
+    monkeypatch.setattr(platform_telemetry.sys, "platform", "linux")
     csv_out = (
         '0, GPU-aaa, NVIDIA RTX 5090, 45, 8192, 32768, 62, 210.5, 575.0, 40, 2400, 14000, P0\n'
     )
@@ -158,6 +159,8 @@ def test_collect_host_metrics_darwin_uses_apple_silicon_fallback(monkeypatch):
     def fake_run(cmd, **_kwargs):
         if cmd[0] == 'nvidia-smi':
             raise FileNotFoundError('no nvidia-smi on macOS')
+        if cmd[-1].endswith('mac_temperatures.py'):
+            return subprocess.CompletedProcess(cmd, 0, stdout='{"NAND": 48.0}', stderr='')
         assert cmd == ['system_profiler', 'SPDisplaysDataType', 'SPHardwareDataType', '-json']
         return subprocess.CompletedProcess(cmd, 0, stdout=apple_json, stderr='')
 
@@ -170,6 +173,7 @@ def test_collect_host_metrics_darwin_uses_apple_silicon_fallback(monkeypatch):
     monkeypatch.setattr(psutil, 'cpu_percent', lambda: 9.0)
 
     metrics = platform_telemetry.collect_host_metrics()
+    assert metrics['sensor_temps'] == {'NAND': 48.0}
     assert metrics['platform_os'] == 'darwin'
     assert metrics['platform_arch'] == 'arm64'
     assert len(metrics['gpus']) == 1
@@ -180,6 +184,46 @@ def test_collect_host_metrics_darwin_uses_apple_silicon_fallback(monkeypatch):
     assert metrics['gpus'][0]['memory_total_mb'] == 131072.0
     assert metrics['gpu_error'] is None
     assert metrics['nvml_mismatch'] is False
+
+
+def test_collect_host_metrics_darwin_counts_compressed_memory_via_available(monkeypatch):
+    apple_json = json.dumps(
+        {
+            'SPHardwareDataType': [{'machine_name': 'Mac mini'}],
+            'SPDisplaysDataType': [
+                {'sppci_model': 'Apple M6', 'sppci_vendor': 'Apple', 'sppci_cores': 12}
+            ],
+        }
+    )
+
+    def fake_run(cmd, **_kwargs):
+        if cmd[0] == 'nvidia-smi':
+            raise FileNotFoundError('no nvidia-smi on macOS')
+        return subprocess.CompletedProcess(cmd, 0, stdout=apple_json, stderr='')
+
+    # Simulate macOS under memory pressure: psutil.used (active+wired) is only 6.4 GiB,
+    # while total - available is 13.6 GiB (85%) due to compressed memory.
+    total = 16 * 1024**3
+    available = int(2.4 * 1024**3)
+    fake_mem = SimpleNamespace(
+        percent=85.0,
+        used=int(6.4 * 1024**3),
+        available=available,
+        total=total,
+    )
+    monkeypatch.setattr(platform_telemetry.sys, 'platform', 'darwin')
+    monkeypatch.setattr(platform_telemetry.platform, 'system', lambda: 'Darwin')
+    monkeypatch.setattr(platform_telemetry.platform, 'machine', lambda: 'arm64')
+    monkeypatch.setattr(platform_telemetry.subprocess, 'run', fake_run)
+    monkeypatch.setattr(psutil, 'virtual_memory', lambda: fake_mem)
+    monkeypatch.setattr(psutil, 'cpu_percent', lambda: 15.0)
+
+    metrics = platform_telemetry.collect_host_metrics()
+    assert metrics['ram_percent'] == 85.0
+    assert metrics['ram_used_gb'] == 13.6
+    assert metrics['ram_total_gb'] == 16.0
+    assert metrics['gpus'][0]['memory_total_mb'] == 16384.0
+    assert metrics['gpus'][0]['memory_used_mb'] == round((total - available) / 1024**2, 1)
 
 
 def test_collect_host_metrics_captures_nvml_mismatch(monkeypatch):

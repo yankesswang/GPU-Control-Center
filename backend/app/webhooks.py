@@ -1,6 +1,8 @@
 """Webhook URL validation, HMAC-SHA256 signing, and resilient delivery for job events."""
 from __future__ import annotations
 
+import atexit
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import hashlib
 import hmac
@@ -20,20 +22,57 @@ logger = logging.getLogger(__name__)
 _MAX_WEBHOOK_URL_LENGTH = 1000
 _WEBHOOK_TIMEOUT_S = 10.0
 _RETRY_DELAYS_S = (0.5, 1.5)
+_WEBHOOK_WORKERS = 4
+
+_executor_lock = threading.Lock()
+_webhook_executor: ThreadPoolExecutor | None = None
+
+
+def _get_executor() -> ThreadPoolExecutor:
+    global _webhook_executor
+    with _executor_lock:
+        if _webhook_executor is None:
+            _webhook_executor = ThreadPoolExecutor(
+                max_workers=_WEBHOOK_WORKERS,
+                thread_name_prefix='gcc-webhook',
+            )
+            atexit.register(_shutdown_executor)
+        return _webhook_executor
+
+
+def _shutdown_executor() -> None:
+    global _webhook_executor
+    with _executor_lock:
+        if _webhook_executor is not None:
+            _webhook_executor.shutdown(wait=False, cancel_futures=False)
+            _webhook_executor = None
+
+
+def _block_private_enabled() -> bool:
+    return os.getenv('GCC_WEBHOOK_BLOCK_PRIVATE', 'true').strip().lower() == 'true'
+
+
+def _unwrap_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped
+    return addr
 
 
 def _is_disallowed_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    unwrapped = _unwrap_ip(addr)
     return (
-        addr.is_private
-        or addr.is_loopback
-        or addr.is_link_local
-        or addr.is_reserved
-        or addr.is_multicast
-        or addr.is_unspecified
+        not unwrapped.is_global
+        or unwrapped.is_private
+        or unwrapped.is_loopback
+        or unwrapped.is_link_local
+        or unwrapped.is_reserved
+        or unwrapped.is_multicast
+        or unwrapped.is_unspecified
     )
 
 
-def validate_webhook_url(url: str) -> str:
+def _resolve_and_validate_webhook_url(url: str) -> tuple[str, str | None, str | None]:
+    """Validate webhook URL and return (cleaned_url, pinned_ip, original_hostname)."""
     if not isinstance(url, str):
         raise ValueError('Webhook URL must be a string')
     cleaned = url.strip()
@@ -50,35 +89,56 @@ def validate_webhook_url(url: str) -> str:
     if parsed.username is not None or parsed.password is not None:
         raise ValueError('Webhook URL must not contain embedded credentials')
 
-    if os.getenv('GCC_WEBHOOK_BLOCK_PRIVATE', 'false').lower() == 'true':
-        host = parsed.hostname.lower().rstrip('.')
-        if host == 'localhost' or host.endswith('.localhost'):
-            raise ValueError('Webhook URL host cannot be loopback/private')
-        try:
-            ip = ipaddress.ip_address(host)
-        except ValueError:
-            ip = None
-        if ip is not None:
-            if _is_disallowed_ip(ip):
-                raise ValueError('Webhook URL IP cannot be private, loopback, or link-local')
-        else:
-            port = parsed.port or (443 if parsed.scheme == 'https' else 80)
-            try:
-                infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-            except OSError:
-                infos = []
-            for info in infos:
-                sockaddr = info[4]
-                if not sockaddr:
-                    continue
-                resolved_ip_str = sockaddr[0]
-                try:
-                    resolved_ip = ipaddress.ip_address(resolved_ip_str)
-                except ValueError:
-                    continue
-                if _is_disallowed_ip(resolved_ip):
-                    raise ValueError('Webhook URL resolves to a private, loopback, or link-local IP')
+    raw_host = parsed.hostname
+    host = raw_host.lower().rstrip('.')
+    if not _block_private_enabled():
+        return cleaned, None, raw_host
 
+    if host == 'localhost' or host.endswith('.localhost'):
+        raise ValueError('Webhook URL host cannot be loopback/private')
+
+    try:
+        ip = ipaddress.ip_address(host.split('%', 1)[0])
+    except ValueError:
+        ip = None
+
+    if ip is not None:
+        if _is_disallowed_ip(ip):
+            raise ValueError('Webhook URL IP cannot be private, loopback, or link-local')
+        return cleaned, None, raw_host
+
+    port = parsed.port or (443 if parsed.scheme == 'https' else 80)
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError(f'Webhook URL DNS resolution failed for {host}') from exc
+
+    if not infos:
+        raise ValueError(f'Webhook URL DNS resolution returned no addresses for {host}')
+
+    pinned_ip: str | None = None
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        resolved_ip_str = str(sockaddr[0]).split('%', 1)[0]
+        try:
+            resolved_ip = ipaddress.ip_address(resolved_ip_str)
+        except ValueError as exc:
+            raise ValueError('Webhook URL resolved to an invalid IP address') from exc
+        if _is_disallowed_ip(resolved_ip):
+            raise ValueError('Webhook URL resolves to a private, loopback, or link-local IP')
+        if pinned_ip is None:
+            pinned_ip = str(_unwrap_ip(resolved_ip))
+
+    if pinned_ip is None:
+        raise ValueError(f'Webhook URL DNS resolution returned no usable addresses for {host}')
+
+    return cleaned, pinned_ip, raw_host
+
+
+def validate_webhook_url(url: str) -> str:
+    cleaned, _pinned_ip, _orig_host = _resolve_and_validate_webhook_url(url)
     return cleaned
 
 
@@ -112,7 +172,7 @@ def deliver_webhook(
     client: httpx.Client | None = None,
 ) -> bool:
     try:
-        cleaned_url = validate_webhook_url(webhook_url)
+        cleaned_url, pinned_ip, orig_host = _resolve_and_validate_webhook_url(webhook_url)
     except ValueError as exc:
         logger.warning('Skipping invalid webhook URL %r: %s', webhook_url, exc)
         return False
@@ -138,22 +198,42 @@ def deliver_webhook(
         headers['X-GCC-Signature'] = sign_webhook_payload(body_bytes, webhook_secret)
 
     owns_client = client is None
-    http_client = client or httpx.Client(timeout=_WEBHOOK_TIMEOUT_S)
+    if owns_client:
+        http_client = httpx.Client(
+            timeout=_WEBHOOK_TIMEOUT_S,
+            follow_redirects=False,
+            trust_env=False,
+        )
+    else:
+        http_client = client
+
+    target_url: str | httpx.URL = cleaned_url
+    req_headers = dict(headers)
+    extensions: dict[str, str] | None = None
+    if owns_client and pinned_ip and orig_host:
+        parsed_httpx = httpx.URL(cleaned_url)
+        target_url = parsed_httpx.copy_with(host=pinned_ip)
+        req_headers['Host'] = parsed_httpx.netloc.decode('ascii')
+        if parsed_httpx.scheme == 'https':
+            extensions = {'sni_hostname': orig_host}
+
     max_attempts = 1 + len(_RETRY_DELAYS_S)
 
     try:
         for attempt in range(max_attempts):
             try:
-                response = http_client.post(
-                    cleaned_url,
-                    content=body_bytes,
-                    headers=headers,
-                    timeout=_WEBHOOK_TIMEOUT_S,
-                )
+                post_kwargs: dict = {
+                    'content': body_bytes,
+                    'headers': req_headers,
+                    'timeout': _WEBHOOK_TIMEOUT_S,
+                }
+                if extensions is not None:
+                    post_kwargs['extensions'] = extensions
+                response = http_client.post(target_url, **post_kwargs)
                 status_code = response.status_code
                 if 200 <= status_code < 300:
                     return True
-                if 400 <= status_code < 500:
+                if 400 <= status_code < 500 or 300 <= status_code < 400:
                     logger.warning(
                         'Webhook delivery to %s rejected with HTTP %s for job %s',
                         cleaned_url,
@@ -202,10 +282,4 @@ def schedule_webhook_delivery(
         logger.warning('Refusing to schedule invalid webhook URL %r: %s', webhook_url, exc)
         return
     snapshot = dict(job_dict)
-    thread = threading.Thread(
-        target=deliver_webhook,
-        args=(snapshot, cleaned_url, webhook_secret),
-        name='gcc-webhook-delivery',
-        daemon=True,
-    )
-    thread.start()
+    _get_executor().submit(deliver_webhook, snapshot, cleaned_url, webhook_secret)

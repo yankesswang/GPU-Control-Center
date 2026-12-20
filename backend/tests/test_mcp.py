@@ -25,7 +25,9 @@ def env(monkeypatch):
     monkeypatch.setattr(main, 'engine', test_engine)
     monkeypatch.setenv('ENABLE_REMOTE_WORKERS', 'false')
     monkeypatch.setenv('AGENT_TOKEN', 'mcp-test-agent-token')
+    monkeypatch.setenv('MCP_INTERNAL_SECRET', 'mcp-test-internal-secret')
     monkeypatch.setenv('ENABLE_DEMO', 'true')
+    monkeypatch.delenv('WEB_AUTH_PASSWORD', raising=False)
     monkeypatch.delenv('MCP_API_KEY', raising=False)
     monkeypatch.setenv('MCP_REQUIRE_AUTH', 'false')
     monkeypatch.setenv('MCP_DEFAULT_ROLE', 'admin')
@@ -49,6 +51,7 @@ def env(monkeypatch):
 
 
 AUTH = {'X-Agent-Token': 'mcp-test-agent-token'}
+INTERNAL_AUTH = {'X-GCC-Internal-Token': 'mcp-test-internal-secret'}
 
 
 def _register_host(client, node_id='gpu-node-01'):
@@ -116,13 +119,14 @@ def test_mcp_token_crud_and_verification(env):
     assert len(info0['prompts']) == 2
 
     # Unauthenticated verify before any token exists -> auth_required False
-    v0 = client.post('/api/mcp/tokens/verify', headers=AUTH, json={'token': ''})
+    v0 = client.post('/api/mcp/tokens/verify', headers=INTERNAL_AUTH, json={'token': ''})
     assert v0.status_code == 200
     assert v0.json()['auth_required'] is False
     assert v0.json()['valid'] is False
 
-    # Verify endpoint requires agent_auth
+    # Verify endpoint requires internal_mcp_auth (X-GCC-Internal-Token) and rejects missing/AGENT_TOKEN
     assert client.post('/api/mcp/tokens/verify', json={'token': ''}).status_code == 401
+    assert client.post('/api/mcp/tokens/verify', headers=AUTH, json={'token': ''}).status_code == 401
 
     # Issue a token
     created = client.post('/api/mcp/tokens', json={
@@ -146,12 +150,12 @@ def test_mcp_token_crud_and_verification(env):
 
     # Auth is now automatically enforced
     assert client.get('/api/mcp/info').json()['auth_enabled'] is True
-    v_empty = client.post('/api/mcp/tokens/verify', headers=AUTH, json={'token': ''}).json()
+    v_empty = client.post('/api/mcp/tokens/verify', headers=INTERNAL_AUTH, json={'token': ''}).json()
     assert v_empty['auth_required'] is True
     assert v_empty['valid'] is False
 
     # Valid token passes and increments counter
-    v_ok = client.post('/api/mcp/tokens/verify', headers=AUTH, json={'token': tok['token']}).json()
+    v_ok = client.post('/api/mcp/tokens/verify', headers=INTERNAL_AUTH, json={'token': tok['token']}).json()
     assert v_ok['valid'] is True
     assert v_ok['role'] == 'infer'
     assert v_ok['source_tag'] == 'mcp:research-agent'
@@ -163,7 +167,7 @@ def test_mcp_token_crud_and_verification(env):
     rev = client.post(f"/api/mcp/tokens/{tok['id']}/revoke")
     assert rev.status_code == 200
     assert rev.json()['active'] is False
-    v_rev = client.post('/api/mcp/tokens/verify', headers=AUTH, json={'token': tok['token']}).json()
+    v_rev = client.post('/api/mcp/tokens/verify', headers=INTERNAL_AUTH, json={'token': tok['token']}).json()
     assert v_rev['valid'] is False
     assert v_rev['reason'] == 'revoked'
 

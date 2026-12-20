@@ -1,5 +1,6 @@
 """Real Ollama execution. URLs are operator configuration, never caller input."""
 import json
+import math
 import time
 
 import httpx
@@ -87,9 +88,19 @@ def control_ollama(client, job, report):
         report(status='cancelled', message='模型操作尚未送出，已取消。')
         return
     try:
-        response = client.post('/api/chat', json={'model': model, 'messages': [], 'stream': False, 'keep_alive': -1 if action == 'load' else 0}, timeout=180)
-        response.raise_for_status()
-        payload = response.json()
+        keep_alive = -1 if action == 'load' else 0
+        response = client.post('/api/chat', json={'model': model, 'messages': [], 'stream': False, 'keep_alive': keep_alive}, timeout=180)
+        if response.status_code == 400 and 'support chat' in response.text:
+            # Embedding models (e.g. bge-m3) reject /api/chat; an empty embed request loads or unloads them.
+            response = client.post('/api/embed', json={'model': model, 'input': [], 'keep_alive': keep_alive}, timeout=180)
+            response.raise_for_status()
+            payload = response.json()
+            if payload.get('error'):
+                raise RuntimeError(payload['error'])
+            payload['done'] = True
+        else:
+            response.raise_for_status()
+            payload = response.json()
         if payload.get('error'):
             raise RuntimeError(payload['error'])
         if not payload.get('done'):
@@ -167,13 +178,15 @@ def _to_ollama_messages(parameters: dict) -> list[dict]:
     system_prompt = parameters.get('system_prompt')
     if isinstance(system_prompt, str) and system_prompt.strip():
         result_msgs.append({'role': 'system', 'content': system_prompt.strip()})
-    result_msgs.append({'role': 'user', 'content': parameters['prompt']})
+    raw_prompt = parameters.get('prompt')
+    prompt_text = raw_prompt if isinstance(raw_prompt, str) else ('' if raw_prompt is None else str(raw_prompt))
+    result_msgs.append({'role': 'user', 'content': prompt_text})
     return result_msgs
 
 
 def generate_ollama(client, job, report):
     model = job['model'].removeprefix('ollama:')
-    parameters = job.get('parameters', {})
+    parameters = job.get('parameters') if isinstance(job.get('parameters'), dict) else {}
     keep_loaded = job.get('keep_model_loaded', False)
     has_messages = isinstance(parameters.get('messages'), list) and len(parameters['messages']) > 0
     messages = _to_ollama_messages(parameters)
@@ -184,10 +197,16 @@ def generate_ollama(client, job, report):
     else:
         num_ctx = 4096 if has_messages else 2048
 
-    options = {'num_predict': parameters.get('max_tokens', 256), 'num_ctx': num_ctx}
+    raw_max_tokens = parameters.get('max_tokens')
+    num_predict = (
+        raw_max_tokens
+        if isinstance(raw_max_tokens, int) and not isinstance(raw_max_tokens, bool) and raw_max_tokens > 0
+        else 256
+    )
+    options = {'num_predict': num_predict, 'num_ctx': num_ctx}
     for float_key in ('temperature', 'top_p', 'min_p', 'repeat_penalty', 'presence_penalty', 'frequency_penalty'):
         raw_val = parameters.get(float_key)
-        if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
+        if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool) and math.isfinite(raw_val):
             options[float_key] = float(raw_val)
     for int_key in ('top_k', 'seed'):
         raw_val = parameters.get(int_key)
@@ -221,7 +240,7 @@ def generate_ollama(client, job, report):
         payload['think'] = parameters['think']
 
     raw_timeout = parameters.get('timeout_seconds', 180)
-    if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool) and raw_timeout > 0:
+    if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool) and math.isfinite(raw_timeout) and raw_timeout > 0:
         timeout_s = max(10.0, min(600.0, float(raw_timeout)))
     else:
         timeout_s = 180.0
@@ -237,11 +256,10 @@ def generate_ollama(client, job, report):
     cancel_requested = False
     final = None
     gpu_memory_bytes = None
+    ps_checked = False
     try:
-        stream_kwargs = {'json': payload}
-        if 'timeout_seconds' in parameters:
-            stream_kwargs['timeout'] = httpx.Timeout(timeout_s, connect=5)
-        with client.stream('POST', '/api/chat', **stream_kwargs) as stream:
+        stream_timeout = httpx.Timeout(connect=10.0, read=timeout_s, write=30.0, pool=10.0)
+        with client.stream('POST', '/api/chat', json=payload, timeout=stream_timeout) as stream:
             stream.raise_for_status()
             for line in stream.iter_lines():
                 if time.monotonic() - started > timeout_s:
@@ -249,20 +267,42 @@ def generate_ollama(client, job, report):
                 if not line:
                     continue
                 part = json.loads(line)
+                if not isinstance(part, dict):
+                    continue
                 if part.get('error'):
                     raise RuntimeError(part['error'])
-                if gpu_memory_bytes is None:
+                if not ps_checked:
+                    ps_checked = True
                     try:
                         resident = client.get('/api/ps')
                         resident.raise_for_status()
-                        current = next((m for m in resident.json().get('models', []) if m.get('name') == model or m.get('model') == model), None)
-                        if current:
-                            gpu_memory_bytes = current.get('size_vram')
-                    except (httpx.HTTPError, ValueError):
+                        ps_payload = resident.json()
+                        ps_models = ps_payload.get('models') if isinstance(ps_payload, dict) else None
+                        if isinstance(ps_models, list):
+                            current = next(
+                                (
+                                    m for m in ps_models
+                                    if isinstance(m, dict) and (m.get('name') == model or m.get('model') == model)
+                                ),
+                                None,
+                            )
+                            if current:
+                                raw_vram = current.get('size_vram')
+                                if isinstance(raw_vram, (int, float)) and not isinstance(raw_vram, bool) and raw_vram >= 0:
+                                    gpu_memory_bytes = raw_vram
+                    except (httpx.HTTPError, ValueError, TypeError):
                         pass
-                text += part.get('message', {}).get('content', '')
-                thinking += part.get('message', {}).get('thinking', '')
-                if part.get('message', {}).get('content') or part.get('message', {}).get('thinking'):
+                raw_msg = part.get('message')
+                msg = raw_msg if isinstance(raw_msg, dict) else {}
+                content_piece = msg.get('content')
+                thinking_piece = msg.get('thinking')
+                has_content = isinstance(content_piece, str) and bool(content_piece)
+                has_thinking = isinstance(thinking_piece, str) and bool(thinking_piece)
+                if has_content:
+                    text += content_piece
+                if has_thinking:
+                    thinking += thinking_piece
+                if has_content or has_thinking:
                     chunks += 1
                 if part.get('done'):
                     final = part
@@ -286,28 +326,58 @@ def generate_ollama(client, job, report):
         for _ in range(20):
             resident = client.get('/api/ps')
             resident.raise_for_status()
-            loaded = any(m.get('name') == model or m.get('model') == model for m in resident.json().get('models', []))
+            ps_payload = resident.json()
+            ps_models = ps_payload.get('models') if isinstance(ps_payload, dict) else []
+            loaded = any(
+                isinstance(m, dict) and (m.get('name') == model or m.get('model') == model)
+                for m in (ps_models if isinstance(ps_models, list) else [])
+            )
             if loaded == keep_loaded:
                 released = True
                 break
             time.sleep(0.5)
-    except (httpx.HTTPError, ValueError) as exc:
+    except (httpx.HTTPError, ValueError, TypeError) as exc:
         raise ExecutionUncertain('生成已結束，但無法確認 Ollama 模型常駐狀態。') from exc
     if not released:
         raise ExecutionUncertain('生成已結束，但模型常駐狀態不符；保留工作槽等待人工確認。')
     # The central API also resolves a cancellation racing with this final report.
-    tokens = final.get('eval_count', 0)
+    raw_tokens = final.get('eval_count')
+    tokens = (
+        int(raw_tokens)
+        if isinstance(raw_tokens, (int, float)) and not isinstance(raw_tokens, bool) and raw_tokens >= 0
+        else 0
+    )
+    raw_prompt_tokens = final.get('prompt_eval_count')
+    prompt_tokens = (
+        int(raw_prompt_tokens)
+        if isinstance(raw_prompt_tokens, (int, float)) and not isinstance(raw_prompt_tokens, bool) and raw_prompt_tokens >= 0
+        else None
+    )
     state = dict(phase='completed', text=text, thinking=thinking, tokens_generated=tokens, gpu_memory_bytes=gpu_memory_bytes)
     if cancel_requested:
         report(status='cancelled', message='已等待 Ollama 生成結束，確認停止後取消。', runtime_state={**state, 'phase': 'cancelled'})
     else:
-        duration = final.get('eval_duration', 0) / 1e9
+        raw_eval_dur = final.get('eval_duration')
+        duration = (
+            float(raw_eval_dur) / 1e9
+            if isinstance(raw_eval_dur, (int, float)) and not isinstance(raw_eval_dur, bool) and math.isfinite(raw_eval_dur) and raw_eval_dur > 0
+            else 0.0
+        )
+        raw_total_dur = final.get('total_duration')
+        total_duration_ms = (
+            round(float(raw_total_dur) / 1e6, 2)
+            if isinstance(raw_total_dur, (int, float)) and not isinstance(raw_total_dur, bool) and math.isfinite(raw_total_dur) and raw_total_dur >= 0
+            else 0.0
+        )
+        result_payload = {
+            'simulated': False, 'runtime': 'ollama', 'model': model, 'text': text,
+            'thinking': thinking, 'tokens_generated': tokens,
+            'tokens_per_second': round(tokens / duration, 2) if duration > 0 else None,
+            'gpu_memory_bytes': gpu_memory_bytes,
+            'model_released': not keep_loaded,
+            'total_duration_ms': total_duration_ms,
+        }
+        if prompt_tokens is not None:
+            result_payload['prompt_tokens'] = prompt_tokens
         report(status='completed', progress=100, runtime_state=state,
-               message='真實 Ollama 推論完成。', result={
-                   'simulated': False, 'runtime': 'ollama', 'model': model, 'text': text,
-                   'thinking': thinking, 'tokens_generated': tokens,
-                   'tokens_per_second': round(tokens / duration, 2) if duration else None,
-                   'gpu_memory_bytes': gpu_memory_bytes,
-                   'model_released': not keep_loaded,
-                   'total_duration_ms': round(final.get('total_duration', 0) / 1e6, 2),
-               })
+               message='真實 Ollama 推論完成。', result=result_payload)

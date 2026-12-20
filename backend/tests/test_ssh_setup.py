@@ -295,3 +295,88 @@ def test_start_runtime_prefers_service_and_skips_running(monkeypatch):
     monkeypatch.setattr(ssh, 'remembered', lambda _: False)
     with pytest.raises(HTTPException):
         ssh.start_runtime(ssh.RuntimeStart(ip=host, provider='lmstudio'), request)
+
+
+def test_start_lmstudio_launches_appimage_when_cli_cannot(monkeypatch, tmp_path):
+    from app import linux_apps
+    app = tmp_path/'Applications/LM-Studio-0.4.31-1-x64.AppImage'
+    app.parent.mkdir()
+    app.write_text('')
+    app.chmod(0o755)
+    monkeypatch.setattr(linux_apps, 'HOME', tmp_path)
+    calls = []
+    def fake(*args):
+        calls.append(args)
+        return args[:2] != ('lms', 'server') and args[-2:] != ('is-active', 'gcc-lmstudio-app.service')
+    monkeypatch.setattr(linux_apps, 'execute', fake)
+    assert linux_apps.start_lmstudio('lms', True)
+    assert any(str(app) in c and '--run-as-service' in c for c in calls)
+    assert calls[-1][:4] == ('systemd-run', '--user', '--collect', '--unit=gcc-lmstudio-server')
+    calls.clear()
+    assert not linux_apps.start_lmstudio('lms', False)
+    assert len(calls) == 1
+    monkeypatch.setattr(linux_apps, 'execute', lambda *a: True)
+    assert linux_apps.start_lmstudio('lms', True)
+
+
+def test_renamed_unit_and_custom_port(monkeypatch):
+    from app import linux_apps, ssh_runtime
+    assert ssh.unit_provider('ollama-dkol.service') == 'ollama'
+    assert ssh.unit_provider('homebrew.mxcl.llama.cpp') == 'llamacpp'
+    assert ssh.unit_provider('ollamax.service') == 'ollamax'
+    def run(_, cmd):
+        if 'list-unit-files' in cmd and '--user' in cmd:
+            return ['ollama-dkol.service enabled enabled', 'ollama@.service static -']
+        if 'list-units' in cmd and '--user' in cmd:
+            return ['ollama-dkol.service loaded active running']
+        return []
+    monkeypatch.setattr(ssh, 'run', run)
+    units = ssh.systemd(None, None)['units']
+    assert [(u['id'], u['state']) for u in units] == [('user/ollama-dkol.service', 'active')]
+
+    ss = ('LISTEN 0 4096 127.0.0.1:11435 0.0.0.0:* users:(("ollama",pid=10,fd=3))\n'
+          'LISTEN 0 4096 127.0.0.1:40001 0.0.0.0:* users:(("ollama",pid=11,fd=3))\n'
+          'LISTEN 0 512 127.0.0.1:34131 0.0.0.0:* users:(("llama-server",pid=12,fd=3))\n'
+          'LISTEN 0 512 127.0.0.1:34251 0.0.0.0:* users:(("llama-server",pid=13,fd=3))\n')
+    monkeypatch.setattr(linux_apps.subprocess, 'run', lambda *a, **kw: MagicMock(stdout=ss))
+    monkeypatch.setattr(linux_apps, 'listening', lambda port: False)
+    cmdlines = {'/proc/10/cmdline': b'/opt/ollama\0serve\0', '/proc/11/cmdline': b'/opt/ollama\0runner\0--port\0',
+                '/proc/12/cmdline': b'/home/u/.lmstudio/extensions/backends/llama-server\0--port\0',
+                '/proc/13/cmdline': b'/home/u/.local/ollama/lib/ollama/llama-server\0--port\0'}
+    monkeypatch.setattr(linux_apps.Path, 'read_bytes', lambda self: cmdlines[str(self)])
+    assert linux_apps.serving_ports() == {'ollama': 11435}
+
+    transport = MagicMock()
+    host = '192.168.1.11'
+    from contextlib import ExitStack
+    try:
+        ssh_runtime.attach(host, transport, ExitStack(), ['ollama', 'lmstudio'], ports={'ollama': 11435})
+        assert {k: s.port for k, s in ssh_runtime._sessions[host][2].items()} == {'ollama': 11435, 'lmstudio': 1234}
+    finally:
+        ssh_runtime.close_unused(set())
+
+
+def test_platform_hardware_probes(monkeypatch):
+    from app import ssh_probes
+    import json
+
+    def run(_, cmd, **kwargs):
+        if cmd.startswith(ssh_probes.MAC):
+            return ['Apple M3', '8', '8589934592', 'CPU usage: 80.0% idle', '"Device Utilization %"=35', '{"NAND":45}']
+        assert cmd == ssh_probes.WINDOWS
+        return [json.dumps({'cpu': 'CPU', 'ram_percent': 23, 'gpus': [
+            {'index': 0, 'name': 'RTX', 'power_w': 75, 'clock_sm_mhz': 1560}]})]
+
+    monkeypatch.setattr(ssh, 'run', run)
+    mac = ssh._probe(None, 'macOS · launchd')
+    assert mac['sensor_temps'] == {'NAND': 45}
+    assert mac['cpu_percent'] == 20 and mac['gpus'][0]['unified_memory']
+    assert ssh._probe(None, 'Windows')['gpus'][0]['clock_sm_mhz'] == 1560
+
+
+def test_extended_linux_gpu_readings(monkeypatch):
+    from app import linux_apps
+    monkeypatch.setattr(linux_apps.subprocess, 'check_output', lambda *a, **kw:
+                        '0, RTX, 16376, 300, 10, 45, 33, 150, [N/A], 1200, 800, P2')
+    gpu = linux_apps.hardware()['gpus'][0]
+    assert gpu['clock_sm_mhz'] == 1200 and gpu['pstate'] == 'P2' and gpu['fan_speed_pct'] is None

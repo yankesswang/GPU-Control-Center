@@ -1,4 +1,6 @@
 """Per-host operation password hashing and signed short-lived unlock sessions."""
+from __future__ import annotations
+
 import base64
 from datetime import datetime, timezone
 import hashlib
@@ -17,6 +19,7 @@ DEFAULT_TTL_SECONDS = 1800  # 30 minutes
 MAX_COOKIE_NODES = 50
 RATE_LIMIT_WINDOW_SECONDS = 60
 RATE_LIMIT_MAX_FAILURES = 5
+MAX_FAILED_ATTEMPT_KEYS = 4096
 
 _EPHEMERAL_FALLBACK = secrets.token_hex(32)
 _rate_lock = threading.Lock()
@@ -64,8 +67,13 @@ def verify_password(password: str, stored_hash: str | None) -> bool:
 
 
 def _signing_key() -> bytes:
-    secret = os.getenv('HOST_AUTH_SECRET') or os.getenv('AGENT_TOKEN') or _EPHEMERAL_FALLBACK
+    secret = os.getenv('HOST_AUTH_SECRET', '').strip() or _EPHEMERAL_FALLBACK
     return hmac.new(b'gcc-host-auth-v1', secret.encode('utf-8'), hashlib.sha256).digest()
+
+
+def _password_fingerprint(password_hash: str | None) -> str:
+    material = (password_hash or '').encode('utf-8')
+    return hmac.new(_signing_key(), material, hashlib.sha256).hexdigest()[:16]
 
 
 def _b64url_encode(raw: bytes) -> str:
@@ -88,7 +96,7 @@ def _verify_payload(token: str | None) -> dict | None:
         return None
     body, sig = token.rsplit('.', 1)
     expected = _b64url_encode(hmac.new(_signing_key(), body.encode('ascii'), hashlib.sha256).digest())
-    if not hmac.compare_digest(sig, expected):
+    if not hmac.compare_digest(sig.encode('utf-8'), expected.encode('utf-8')):
         return None
     try:
         data = json.loads(_b64url_decode(body))
@@ -98,41 +106,56 @@ def _verify_payload(token: str | None) -> dict | None:
 
 
 def _is_secure_request(request: Request) -> bool:
-    proto = request.headers.get('x-forwarded-proto', '').split(',')[0].strip().lower()
-    return proto == 'https' or request.url.scheme == 'https'
+    from . import web_auth
+
+    return web_auth.is_secure_request(request)
 
 
-def _read_cookie_entries(request: Request, now_ts: float | None = None) -> dict[str, tuple[int, int]]:
+def _read_cookie_entries(request: Request, now_ts: float | None = None) -> dict[str, tuple[int, int, str]]:
     now_ts = time.time() if now_ts is None else now_ts
     data = _verify_payload(request.cookies.get(COOKIE_NAME))
     raw_map = data.get('u') if data else None
     if not isinstance(raw_map, dict):
         return {}
-    entries: dict[str, tuple[int, int]] = {}
-    for node_id, pair in raw_map.items():
+    entries: dict[str, tuple[int, int, str]] = {}
+    for node_id, entry in raw_map.items():
         if (
             isinstance(node_id, str)
-            and isinstance(pair, list)
-            and len(pair) == 2
-            and isinstance(pair[0], int)
-            and isinstance(pair[1], int)
-            and pair[1] > now_ts
+            and isinstance(entry, list)
+            and len(entry) == 3
+            and isinstance(entry[0], int)
+            and not isinstance(entry[0], bool)
+            and isinstance(entry[1], int)
+            and not isinstance(entry[1], bool)
+            and isinstance(entry[2], str)
+            and entry[1] > now_ts
         ):
-            entries[node_id] = (pair[0], pair[1])
+            entries[node_id] = (entry[0], entry[1], entry[2])
     return entries
 
 
-def _write_cookie_entries(request: Request, response: Response, entries: dict[str, tuple[int, int]], now_ts: float) -> None:
-    pruned = {nid: pair for nid, pair in entries.items() if pair[1] > now_ts}
+def _write_cookie_entries(
+    request: Request,
+    response: Response,
+    entries: dict[str, tuple[int, int, str]],
+    now_ts: float,
+) -> None:
+    pruned = {nid: triple for nid, triple in entries.items() if triple[1] > now_ts}
     if len(pruned) > MAX_COOKIE_NODES:
         keep = sorted(pruned.items(), key=lambda item: item[1][1], reverse=True)[:MAX_COOKIE_NODES]
         pruned = dict(keep)
     if not pruned:
-        response.delete_cookie(COOKIE_NAME, path='/api', samesite='lax')
+        response.delete_cookie(
+            COOKIE_NAME,
+            path='/api',
+            samesite='lax',
+            httponly=True,
+            secure=_is_secure_request(request),
+        )
         return
-    max_exp = max(exp for _, exp in pruned.values())
+    max_exp = max(exp for _, exp, _ in pruned.values())
     max_age = max(1, int(max_exp - now_ts))
-    signed = _sign_payload({'u': {nid: [ver, exp] for nid, (ver, exp) in pruned.items()}})
+    signed = _sign_payload({'u': {nid: [ver, exp, fp] for nid, (ver, exp, fp) in pruned.items()}})
     response.set_cookie(
         key=COOKIE_NAME,
         value=signed,
@@ -144,15 +167,22 @@ def _write_cookie_entries(request: Request, response: Response, entries: dict[st
     )
 
 
-def issue_unlock(request: Request, response: Response, node_id: str, auth_version: int) -> tuple[str, str, int]:
+def issue_unlock(
+    request: Request,
+    response: Response,
+    node_id: str,
+    auth_version: int,
+    password_hash: str = '',
+) -> tuple[str, str, int]:
     """Grant a short-lived unlock for `node_id` via HttpOnly cookie and single-host token."""
     now_ts = time.time()
     ttl = ttl_seconds()
     exp = int(now_ts + ttl)
+    fp = _password_fingerprint(password_hash)
     entries = _read_cookie_entries(request, now_ts)
-    entries[node_id] = (auth_version, exp)
+    entries[node_id] = (auth_version, exp, fp)
     _write_cookie_entries(request, response, entries, now_ts)
-    single_token = _sign_payload({'n': node_id, 'v': auth_version, 'e': exp})
+    single_token = _sign_payload({'n': node_id, 'v': auth_version, 'e': exp, 'f': fp})
     expires_at = datetime.fromtimestamp(exp, tz=timezone.utc).isoformat()
     return single_token, expires_at, ttl
 
@@ -170,6 +200,7 @@ def get_node_unlock_expiry(request: Request | None, node) -> str | None:
     if request is None or not node.auth_password_hash:
         return None
     now_ts = time.time()
+    expected_fp = _password_fingerprint(node.auth_password_hash)
     # 1. Explicit header token (for API/CLI clients)
     header_token = request.headers.get(HEADER_NAME)
     if header_token:
@@ -179,21 +210,38 @@ def get_node_unlock_expiry(request: Request | None, node) -> str | None:
             and data.get('n') == node.id
             and data.get('v') == node.auth_version
             and isinstance(data.get('e'), int)
+            and not isinstance(data.get('e'), bool)
             and data['e'] > now_ts
+            and isinstance(data.get('f'), str)
+            and hmac.compare_digest(data['f'].encode('utf-8'), expected_fp.encode('utf-8'))
         ):
             return datetime.fromtimestamp(data['e'], tz=timezone.utc).isoformat()
     # 2. Signed HttpOnly cookie (for browser console)
     entries = _read_cookie_entries(request, now_ts)
-    pair = entries.get(node.id)
-    if pair and pair[0] == node.auth_version and pair[1] > now_ts:
-        return datetime.fromtimestamp(pair[1], tz=timezone.utc).isoformat()
+    entry = entries.get(node.id)
+    if (
+        entry
+        and entry[0] == node.auth_version
+        and entry[1] > now_ts
+        and hmac.compare_digest(entry[2].encode('utf-8'), expected_fp.encode('utf-8'))
+    ):
+        return datetime.fromtimestamp(entry[1], tz=timezone.utc).isoformat()
     return None
 
 
 def _rate_key(request: Request, node_id: str) -> tuple[str, str]:
-    forwarded = request.headers.get('x-forwarded-for', '').split(',')[0].strip()
-    client = forwarded or (request.client.host if request.client else 'unknown')
-    return (client, node_id)
+    from . import web_auth
+
+    return (web_auth.extract_client_ip(request), node_id)
+
+
+def _prune_failed_attempts_locked(cutoff: float) -> None:
+    expired = [k for k, timestamps in _failed_attempts.items() if not timestamps or timestamps[-1] < cutoff]
+    for k in expired:
+        _failed_attempts.pop(k, None)
+    while len(_failed_attempts) >= MAX_FAILED_ATTEMPT_KEYS:
+        oldest_key = next(iter(_failed_attempts))
+        _failed_attempts.pop(oldest_key, None)
 
 
 def check_rate_limit(request: Request, node_id: str) -> None:
@@ -216,6 +264,9 @@ def record_auth_failure(request: Request, node_id: str) -> None:
     with _rate_lock:
         recent = [ts for ts in _failed_attempts.get(key, []) if ts >= cutoff]
         recent.append(now_mono)
+        if key not in _failed_attempts and len(_failed_attempts) >= MAX_FAILED_ATTEMPT_KEYS:
+            _prune_failed_attempts_locked(cutoff)
+        _failed_attempts.pop(key, None)
         _failed_attempts[key] = recent
 
 

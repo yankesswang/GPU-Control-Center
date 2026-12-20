@@ -6,6 +6,8 @@ Neither runtime exposes dynamic model load/unload over HTTP; models are configur
 from __future__ import annotations
 
 import json
+import math
+import ntpath
 import os
 import time
 from typing import Any, Callable
@@ -203,7 +205,7 @@ def llamacpp_inventory(
             candidate = (
                 alias.strip()
                 if isinstance(alias, str) and alias.strip()
-                else (os.path.basename(model_path.strip()) if isinstance(model_path, str) and model_path.strip() else '')
+                else (ntpath.basename(model_path.strip()) if isinstance(model_path, str) and model_path.strip() else '')
             )
             specs: list[dict[str, Any]] = []
             if candidate and len(candidate) <= 90:
@@ -315,12 +317,21 @@ def generate_openai_compat(
         'messages': messages,
         'stream': True,
         'stream_options': {'include_usage': True},
-        'max_tokens': params.get('max_tokens', 256),
     }
-    for float_key in ('temperature', 'top_p', 'min_p', 'repeat_penalty', 'presence_penalty', 'frequency_penalty'):
+    if 'max_tokens' not in params:
+        payload['max_tokens'] = 256
+    else:
+        max_tok = _positive_int(params.get('max_tokens'))
+        if max_tok is not None:
+            payload['max_tokens'] = max_tok
+    for float_key in ('temperature', 'top_p', 'min_p', 'presence_penalty', 'frequency_penalty'):
         raw_val = params.get(float_key)
-        if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
+        if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool) and math.isfinite(raw_val):
             payload[float_key] = float(raw_val)
+    raw_rp = params.get('repeat_penalty') if params.get('repeat_penalty') is not None else params.get('repetition_penalty')
+    if isinstance(raw_rp, (int, float)) and not isinstance(raw_rp, bool) and math.isfinite(raw_rp):
+        rp_key = 'repetition_penalty' if runtime_name == 'vllm' else 'repeat_penalty'
+        payload[rp_key] = float(raw_rp)
     for int_key in ('top_k', 'seed'):
         raw_val = params.get(int_key)
         if isinstance(raw_val, int) and not isinstance(raw_val, bool):
@@ -340,7 +351,7 @@ def generate_openai_compat(
         payload['reasoning_effort'] = reasoning_effort.strip()
 
     raw_timeout = params.get('timeout_seconds', 180)
-    if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool) and raw_timeout > 0:
+    if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool) and math.isfinite(raw_timeout) and raw_timeout > 0:
         timeout_s = max(10.0, min(600.0, float(raw_timeout)))
     else:
         timeout_s = 180.0

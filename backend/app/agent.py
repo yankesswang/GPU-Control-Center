@@ -14,7 +14,7 @@ import threading
 import time
 
 import httpx
-from .mlx_manager import MlxManager
+from .mlx_manager import MlxManager, resolve_mlx_port
 from .local_runtime import (
     LocalLlamaManager,
     control_direct_llama,
@@ -50,6 +50,77 @@ log = logging.getLogger('agent')
 host_metrics = collect_host_metrics
 
 
+def _truncate_heartbeat_lists(
+    capabilities: list[str],
+    catalog: list[dict],
+    limit: int = 200,
+) -> tuple[list[str], list[dict]]:
+    """Cap heartbeat capabilities and model catalog to `limit` items.
+
+    Preserves non-model control capabilities (e.g. `*.model_control`,
+    `comfyui.workflow`) ahead of model IDs so large model libraries never drop
+    control flags or trigger HTTP 422 validation failures.
+    """
+    seen: set[str] = set()
+    control_caps: list[str] = []
+    model_caps: list[str] = []
+    for cap in capabilities:
+        if not isinstance(cap, str) or not cap or cap in seen:
+            continue
+        seen.add(cap)
+        if ':' not in cap:
+            control_caps.append(cap)
+        else:
+            model_caps.append(cap)
+    capped_caps = (control_caps + model_caps)[:limit]
+    capped_catalog = list(catalog)[:limit]
+    return capped_caps, capped_catalog
+
+
+def _send_job_report(
+    client: httpx.Client,
+    node_id: str,
+    job_id: str,
+    attempt_id: str,
+    stop: threading.Event,
+    cancel_event: threading.Event | None = None,
+    **updates,
+) -> dict:
+    payload = {'node_id': node_id, 'attempt_id': attempt_id, 'progress': 0, **updates}
+    if isinstance(payload.get('message'), str) and len(payload['message']) > 1900:
+        payload['message'] = payload['message'][:1900]
+    wait_event = cancel_event or stop
+    while not stop.is_set() and not (cancel_event and cancel_event.is_set()):
+        try:
+            result = client.post(f'/api/agent/jobs/{job_id}/report', json=payload)
+            if result.status_code == 409:
+                raise ExecutionUncertain('Execution attempt no longer accepted by central API')
+            result.raise_for_status()
+            return result.json()
+        except httpx.HTTPStatusError as exc:
+            status_code = exc.response.status_code
+            if 400 <= status_code < 500 and status_code not in (408, 429):
+                raise
+            wait_event.wait(2)
+        except httpx.HTTPError:
+            wait_event.wait(2)
+    raise ExecutionUncertain('Agent stopping')
+
+
+def _stop_pulse(pulse_stop: threading.Event, pulse_thread: threading.Thread) -> None:
+    pulse_stop.set()
+    pulse_thread.join(timeout=15)
+
+
+def _safe_report(report_fn, **kwargs) -> None:
+    if isinstance(kwargs.get('message'), str) and len(kwargs['message']) > 1900:
+        kwargs['message'] = kwargs['message'][:1900]
+    try:
+        report_fn(**kwargs)
+    except (ExecutionUncertain, httpx.HTTPError) as exc:
+        log.warning('Failed to report terminal job status (%s): %s', kwargs.get('status'), type(exc).__name__)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--mode', choices=['demo', 'host'], default='host')
@@ -69,7 +140,8 @@ def main():
     lmstudio_url = os.getenv('LMSTUDIO_URL', 'http://127.0.0.1:1234').rstrip('/')
     comfyui_url = os.getenv('COMFYUI_URL', 'http://127.0.0.1:8188').rstrip('/')
     mlx_model = '' if remote else os.getenv('GCC_MLX_MODEL', '').strip()
-    mlx_url = os.getenv('GCC_MLX_URL', 'http://127.0.0.1:8235').rstrip('/')
+    mlx_port = resolve_mlx_port()
+    mlx_url = os.getenv('GCC_MLX_URL', f'http://127.0.0.1:{mlx_port}').rstrip('/')
     vllm_url = os.getenv('VLLM_URL', 'http://127.0.0.1:8000').rstrip('/')
     llamacpp_url = os.getenv('LLAMACPP_URL', 'http://127.0.0.1:8080').rstrip('/')
     lm_headers = {'Authorization': 'Bearer ' + os.environ['LMSTUDIO_API_TOKEN']} if os.getenv('LMSTUDIO_API_TOKEN') else {}
@@ -79,8 +151,8 @@ def main():
     atexit.register(llama_manager.shutdown_all)
 
     def _handle_signal(_signum, _frame):
+        # Never acquire locks or perform blocking child waits inside a signal handler.
         stop.set()
-        llama_manager.shutdown_all()
 
     for sig in (signal.SIGTERM, signal.SIGINT):
         try:
@@ -90,8 +162,8 @@ def main():
 
     executable = os.getenv('GCC_MLX_EXECUTABLE')
     manager = None
-    if mlx_model and executable and mlx_url == 'http://127.0.0.1:8235' and args.mode == 'host':
-        manager = MlxManager(executable, mlx_model)
+    if mlx_model and executable and mlx_url == f'http://127.0.0.1:{mlx_port}' and args.mode == 'host':
+        manager = MlxManager(executable, mlx_model, port=mlx_port)
         atexit.register(manager.unload)
         try:
             manager.load(stop)
@@ -305,6 +377,7 @@ def main():
                                     and m['id'] not in capabilities
                                 ):
                                     capabilities.append(m['id'])
+                    capabilities, catalog = _truncate_heartbeat_lists(capabilities, catalog, limit=200)
                     central.put(f'/api/agent/nodes/{node_id}', json={'name': node_name, 'mode': args.mode, 'capabilities': capabilities, 'model_catalog': catalog, 'metrics': metrics}).raise_for_status()
                 except Exception as exc:
                     log.warning('Heartbeat failed: %s', type(exc).__name__)
@@ -325,17 +398,15 @@ def main():
                     log.info('Executing %s job %s', job['model'], job['id'])
 
                     def send(client, cancel_event=None, **updates):
-                        payload = {'node_id': node_id, 'attempt_id': job['attempt_id'], 'progress': 0, **updates}
-                        while not stop.is_set() and not (cancel_event and cancel_event.is_set()):
-                            try:
-                                result = client.post(f"/api/agent/jobs/{job['id']}/report", json=payload)
-                                if result.status_code == 409:
-                                    raise ExecutionUncertain('Execution attempt no longer accepted by central API')
-                                result.raise_for_status()
-                                return result.json()
-                            except httpx.HTTPError:
-                                stop.wait(2)
-                        raise ExecutionUncertain('Agent stopping')
+                        return _send_job_report(
+                            client,
+                            node_id,
+                            job['id'],
+                            job['attempt_id'],
+                            stop,
+                            cancel_event=cancel_event,
+                            **updates,
+                        )
 
                     def report(**updates):
                         return send(central, **updates)
@@ -347,7 +418,7 @@ def main():
                             while not pulse_stop.wait(5):
                                 try:
                                     send(pulse_client, cancel_event=pulse_stop, status='running')
-                                except ExecutionUncertain:
+                                except (ExecutionUncertain, httpx.HTTPStatusError):
                                     return
 
                     pulse_thread = threading.Thread(target=pulse, daemon=True)
@@ -452,14 +523,17 @@ def main():
                     except ExecutionUncertain as exc:
                         # Stop the lease pulse before recording unknown. A late pulse
                         # must never turn an uncertain execution back into running.
-                        pulse_stop.set()
-                        pulse_thread.join(timeout=15)
-                        report(status='unknown', message=str(exc))
-                    except (httpx.HTTPStatusError, RuntimeError, KeyError) as exc:
-                        report(status='failed', message=f'推論服務拒絕或明確回報失敗：{str(exc)[:500]}')
+                        _stop_pulse(pulse_stop, pulse_thread)
+                        _safe_report(report, status='unknown', message=str(exc)[:1900])
+                    except (httpx.HTTPStatusError, RuntimeError, KeyError, ValueError) as exc:
+                        _stop_pulse(pulse_stop, pulse_thread)
+                        _safe_report(report, status='failed', message=f'推論服務拒絕或明確回報失敗：{str(exc)[:500]}')
+                    except Exception as exc:
+                        _stop_pulse(pulse_stop, pulse_thread)
+                        log.exception('Unexpected error executing job %s', job.get('id'))
+                        _safe_report(report, status='failed', message=f'執行器發生未預期錯誤：{type(exc).__name__}: {str(exc)[:400]}')
                     finally:
-                        pulse_stop.set()
-                        pulse_thread.join(timeout=15)
+                        _stop_pulse(pulse_stop, pulse_thread)
                 except httpx.HTTPError as exc:
                     log.warning('Polling failed: %s', type(exc).__name__)
                     stop.wait(3)
@@ -467,8 +541,14 @@ def main():
         stop.set()
     finally:
         if manager:
-            manager.unload()
-        llama_manager.shutdown_all()
+            try:
+                manager.unload()
+            except Exception:
+                log.exception('Failed to unload MLX manager during shutdown')
+        try:
+            llama_manager.shutdown_all()
+        except Exception:
+            log.exception('Failed to shutdown llama manager during shutdown')
 
 
 if __name__ == '__main__':

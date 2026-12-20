@@ -33,6 +33,7 @@ def client(monkeypatch):
     monkeypatch.delenv('WEB_AUTH_USERNAME', raising=False)
     monkeypatch.delenv('WEB_AUTH_TTL_SECONDS', raising=False)
     monkeypatch.delenv('WEB_AUTH_SECRET', raising=False)
+    monkeypatch.delenv('TRUSTED_PROXIES', raising=False)
     with TestClient(main.app) as c:
         yield c
     test_engine.dispose()
@@ -157,23 +158,24 @@ def test_metrics_endpoint_exposes_nodes_gpus_jobs_and_models(client):
     body = res.text
 
     assert 'gcc_up 1' in body
-    assert 'gcc_nodes_total{status="online"} 2' in body
-    assert 'gcc_nodes_total{status="maintenance"} 1' in body
-    assert 'gcc_nodes_total{status="offline"} 1' in body
+    assert 'gcc_nodes_total{status="online",simulated="false"} 1' in body
+    assert 'gcc_nodes_total{status="online",simulated="true"} 1' in body
+    assert 'gcc_nodes_total{status="maintenance",simulated="false"} 1' in body
+    assert 'gcc_nodes_total{status="offline",simulated="false"} 1' in body
 
     assert 'gcc_node_up{node_id="gpu-box",node_name="Lab \\"GPU\\" Box",simulated="false"} 1' in body
     assert 'gcc_node_up{node_id="demo-01",node_name="Demo Node",simulated="true"} 1' in body
     assert 'gcc_node_up{node_id="maint-node",node_name="Maint Node",simulated="false"} 0' in body
     assert 'gcc_node_up{node_id="offline-node",node_name="Offline Node",simulated="false"} 0' in body
 
-    assert 'gcc_node_active_slot{node_id="gpu-box",node_name="Lab \\"GPU\\" Box"} 1' in body
-    assert 'gcc_node_active_slot{node_id="demo-01",node_name="Demo Node"} 0' in body
+    assert 'gcc_node_active_slot{node_id="gpu-box",node_name="Lab \\"GPU\\" Box",simulated="false"} 1' in body
+    assert 'gcc_node_active_slot{node_id="demo-01",node_name="Demo Node",simulated="true"} 0' in body
 
-    assert 'gcc_gpu_utilization_percent{node_id="gpu-box",gpu_index="0",gpu_name="RTX 4090"} 82.5' in body
-    assert f'gcc_gpu_memory_used_bytes{{node_id="gpu-box",gpu_index="0",gpu_name="RTX 4090"}} {12288 * 1024 * 1024}' in body
-    assert f'gcc_gpu_memory_total_bytes{{node_id="gpu-box",gpu_index="0",gpu_name="RTX 4090"}} {24576 * 1024 * 1024}' in body
-    assert 'gcc_gpu_temperature_celsius{node_id="gpu-box",gpu_index="0",gpu_name="RTX 4090"} 69' in body
-    assert 'gcc_gpu_power_draw_watts{node_id="gpu-box",gpu_index="0",gpu_name="RTX 4090"} 315.5' in body
+    assert 'gcc_gpu_utilization_percent{node_id="gpu-box",gpu_index="0",gpu_name="RTX 4090",simulated="false"} 82.5' in body
+    assert f'gcc_gpu_memory_used_bytes{{node_id="gpu-box",gpu_index="0",gpu_name="RTX 4090",simulated="false"}} {12288 * 1024 * 1024}' in body
+    assert f'gcc_gpu_memory_total_bytes{{node_id="gpu-box",gpu_index="0",gpu_name="RTX 4090",simulated="false"}} {24576 * 1024 * 1024}' in body
+    assert 'gcc_gpu_temperature_celsius{node_id="gpu-box",gpu_index="0",gpu_name="RTX 4090",simulated="false"} 69' in body
+    assert 'gcc_gpu_power_draw_watts{node_id="gpu-box",gpu_index="0",gpu_name="RTX 4090",simulated="false"} 315.5' in body
     # Offline node stale GPU telemetry should not be emitted
     assert 'Stale GPU' not in body
 
@@ -235,18 +237,21 @@ def test_web_auth_lifecycle_exemptions_and_agent_bypass(client, monkeypatch):
         'code': 'web_auth_required',
     }
 
-    # Exempt endpoints remain accessible
+    # Exempt health endpoint remains accessible; /metrics, /v1/*, and /api/v1/* enforce auth when Web Auth is enabled
     assert client.get('/health').status_code == 200
-    assert client.get('/metrics').status_code == 200
-    assert client.get('/v1/models').status_code == 200
-    assert client.get('/api/v1/models').status_code == 200
+    assert client.get('/metrics').status_code == 401
+    assert client.get('/v1/models').status_code == 401
+    assert client.get('/api/v1/models').status_code == 401
 
     # Agent endpoints remain unaffected by Web Auth (guarded by agent_auth)
     agent_ok = client.put('/api/agent/nodes/n1', headers=AUTH, json={'name': 'N1', 'mode': 'host'})
     assert agent_ok.status_code == 200
 
-    # Valid X-Agent-Token bypasses Web Auth on /api/* for MCP/internal automation
-    assert client.get('/api/overview', headers=AUTH).status_code == 200
+    # AGENT_TOKEN is strictly scoped to /api/agent/* and MUST be rejected on management, external, and metrics routes
+    assert client.get('/api/overview', headers=AUTH).status_code == 401
+    assert client.get('/v1/models', headers=AUTH).status_code == 401
+    assert client.get('/api/v1/models', headers=AUTH).status_code == 401
+    assert client.get('/metrics', headers=AUTH).status_code == 401
     assert client.get('/api/overview', headers={'X-Agent-Token': 'wrong-token'}).status_code == 401
 
     # Auth status reports enabled & unauthenticated
@@ -262,7 +267,17 @@ def test_web_auth_lifecycle_exemptions_and_agent_bypass(client, monkeypatch):
     bad_user = client.post('/api/auth/login', json={'username': 'root', 'password': 'super-secret-pass'})
     assert bad_user.status_code == 401
 
-    # Valid login with X-Forwarded-Proto: https sets Secure attribute on cookie
+    # Untrusted X-Forwarded-Proto: https is ignored when TRUSTED_PROXIES is not configured
+    untrusted_https_login = client.post(
+        '/api/auth/login',
+        json={'username': 'admin', 'password': 'super-secret-pass'},
+        headers={'X-Forwarded-Proto': 'https'},
+    )
+    assert untrusted_https_login.status_code == 200
+    assert 'Secure' not in untrusted_https_login.headers.get('set-cookie', '')
+
+    # Valid login with X-Forwarded-Proto: https behind TRUSTED_PROXIES sets Secure attribute on cookie
+    monkeypatch.setenv('TRUSTED_PROXIES', 'testclient')
     https_login = client.post(
         '/api/auth/login',
         json={'username': 'admin', 'password': 'super-secret-pass'},
@@ -270,6 +285,7 @@ def test_web_auth_lifecycle_exemptions_and_agent_bypass(client, monkeypatch):
     )
     assert https_login.status_code == 200
     assert 'Secure' in https_login.headers.get('set-cookie', '')
+    monkeypatch.delenv('TRUSTED_PROXIES', raising=False)
 
     # Valid login over HTTP sets HttpOnly cookie and unlocks /api/overview
     login = client.post(
@@ -307,6 +323,23 @@ def test_web_auth_lifecycle_exemptions_and_agent_bypass(client, monkeypatch):
 def test_web_auth_rate_limiting(client, monkeypatch):
     monkeypatch.setenv('WEB_AUTH_PASSWORD', 'rate-limit-secret')
 
+    # Without TRUSTED_PROXIES, spoofed X-Forwarded-For is ignored and cannot bypass rate limit
+    for i in range(web_auth.RATE_LIMIT_MAX_FAILURES):
+        res = client.post(
+            '/api/auth/login',
+            json={'username': 'admin', 'password': 'wrong'},
+            headers={'X-Forwarded-For': f'10.0.1.{i + 1}'},
+        )
+        assert res.status_code == 401
+    assert client.post(
+        '/api/auth/login',
+        json={'username': 'admin', 'password': 'rate-limit-secret'},
+        headers={'X-Forwarded-For': '10.0.1.250'},
+    ).status_code == 429
+
+    web_auth.reset_rate_limit()
+    monkeypatch.setenv('TRUSTED_PROXIES', 'testclient')
+
     for _ in range(web_auth.RATE_LIMIT_MAX_FAILURES):
         res = client.post(
             '/api/auth/login',
@@ -323,7 +356,7 @@ def test_web_auth_rate_limiting(client, monkeypatch):
     assert throttled.status_code == 429
     assert throttled.json() == {'detail': 'Too many failed login attempts. Try again later.'}
 
-    # Different IP is unaffected
+    # Different IP is unaffected behind trusted proxy
     other_ip = client.post(
         '/api/auth/login',
         json={'username': 'admin', 'password': 'rate-limit-secret'},

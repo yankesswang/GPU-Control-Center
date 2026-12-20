@@ -21,10 +21,10 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, R
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 
-from . import main
+from . import main, web_auth
 from .artifacts import load_artifact_bytes
 from .host_auth import (
     HEADER_NAME as HOST_AUTH_HEADER,
@@ -42,6 +42,7 @@ from .mcp_auth import (
     role_allows,
 )
 from .models import Event, Job, JobArtifact, McpToken, Node, now
+from .node_status import compute_node_status
 from .scheduler import check_admission
 from .webhooks import validate_webhook_url
 
@@ -56,8 +57,8 @@ RUNTIME_SORT_ORDER: dict[str, int] = {
     'vllm': 2,
     'llamacpp': 3,
     'mlx': 4,
-    'comfyui': 4,
-    'demo': 5,
+    'comfyui': 5,
+    'demo': 6,
 }
 _SIZE_RE = re.compile(r'^\s*(\d{2,4})\s*[xX]\s*(\d{2,4})\s*$')
 
@@ -89,9 +90,9 @@ def _default_api_role() -> str:
     raw = (
         os.getenv('EXTERNAL_API_DEFAULT_ROLE')
         or os.getenv('MCP_DEFAULT_ROLE')
-        or 'admin'
+        or 'read'
     ).strip().lower()
-    return raw if raw in ROLE_LEVEL else 'admin'
+    return raw if raw in ROLE_LEVEL else 'read'
 
 
 def _auth_enforced_by_env() -> bool:
@@ -100,16 +101,32 @@ def _auth_enforced_by_env() -> bool:
         or bool(os.getenv('MCP_API_KEY', '').strip())
         or os.getenv('EXTERNAL_API_REQUIRE_AUTH', 'false').strip().lower() == 'true'
         or os.getenv('MCP_REQUIRE_AUTH', 'false').strip().lower() == 'true'
+        or web_auth.is_enabled()
     )
 
 
-def _authenticate_request(authorization: str | None, x_api_key: str | None) -> ApiCaller:
+def _authenticate_request(
+    request: Request,
+    authorization: str | None,
+    x_api_key: str | None,
+) -> ApiCaller:
+    has_explicit_header = bool((authorization and authorization.strip()) or (x_api_key and x_api_key.strip()))
     raw = _extract_raw_token(authorization, x_api_key)
     ext_key = os.getenv('EXTERNAL_API_KEY', '').strip()
     mcp_key = os.getenv('MCP_API_KEY', '').strip()
 
+    if has_explicit_header and not raw:
+        raise HTTPException(
+            401,
+            'Invalid API token header (use Authorization: Bearer <token> or X-API-Key)',
+            headers={'WWW-Authenticate': 'Bearer'},
+        )
+
     if raw:
-        if (ext_key and hmac.compare_digest(raw, ext_key)) or (mcp_key and hmac.compare_digest(raw, mcp_key)):
+        raw_bytes = raw.encode('utf-8')
+        if (ext_key and hmac.compare_digest(raw_bytes, ext_key.encode('utf-8'))) or (
+            mcp_key and hmac.compare_digest(raw_bytes, mcp_key.encode('utf-8'))
+        ):
             source_tag = os.getenv('EXTERNAL_API_SOURCE_TAG', '').strip() or 'api-client'
             return ApiCaller(
                 authenticated=True,
@@ -118,16 +135,9 @@ def _authenticate_request(authorization: str | None, x_api_key: str | None) -> A
                 client_name='static-api-key',
             )
 
-    with main.Session.begin() as db:
-        active_count = db.scalar(
-            select(func.count()).select_from(McpToken).where(McpToken.revoked_at.is_(None))
-        ) or 0
-
-        if raw:
-            digest = hash_token(raw)
-            tok = db.scalar(
-                select(McpToken).where(McpToken.token_hash == digest).with_for_update()
-            )
+        digest = hash_token(raw)
+        with main.Session.begin() as db:
+            tok = db.scalar(select(McpToken).where(McpToken.token_hash == digest))
             if not tok or tok.revoked_at is not None:
                 raise HTTPException(
                     401,
@@ -140,8 +150,14 @@ def _authenticate_request(authorization: str | None, x_api_key: str | None) -> A
                     403,
                     'This token is not authorized for External API access',
                 )
-            tok.request_count = int(tok.request_count or 0) + 1
-            tok.last_used_at = now()
+            db.execute(
+                update(McpToken)
+                .where(McpToken.id == tok.id)
+                .values(
+                    request_count=func.coalesce(McpToken.request_count, 0) + 1,
+                    last_used_at=now(),
+                )
+            )
             return ApiCaller(
                 authenticated=True,
                 role=tok.role,
@@ -150,27 +166,42 @@ def _authenticate_request(authorization: str | None, x_api_key: str | None) -> A
                 token_id=tok.id,
             )
 
-        enforced = active_count > 0 or _auth_enforced_by_env()
-        if enforced:
-            raise HTTPException(
-                401,
-                'API token required (Authorization: Bearer <token> or X-API-Key)',
-                headers={'WWW-Authenticate': 'Bearer'},
-            )
+    web_user = web_auth.get_authenticated_username(request)
+    if web_user is not None:
         return ApiCaller(
-            authenticated=False,
-            role=_default_api_role(),
+            authenticated=True,
+            role='admin',
             source_tag=None,
-            client_name='local',
+            client_name=f'web:{web_user}',
         )
+
+    with main.Session() as db:
+        active_count = db.scalar(
+            select(func.count()).select_from(McpToken).where(McpToken.revoked_at.is_(None))
+        ) or 0
+
+    enforced = active_count > 0 or _auth_enforced_by_env()
+    if enforced:
+        raise HTTPException(
+            401,
+            'API token required (Authorization: Bearer <token> or X-API-Key)',
+            headers={'WWW-Authenticate': 'Bearer'},
+        )
+    return ApiCaller(
+        authenticated=False,
+        role=_default_api_role(),
+        source_tag=None,
+        client_name='local',
+    )
 
 
 def require_api_role(required: Literal['read', 'infer', 'admin']):
     def _dep(
+        request: Request,
         authorization: str | None = Header(default=None),
         x_api_key: str | None = Header(default=None, alias='X-API-Key'),
     ) -> ApiCaller:
-        caller = _authenticate_request(authorization, x_api_key)
+        caller = _authenticate_request(request, authorization, x_api_key)
         if not role_allows(caller.role, required):
             raise HTTPException(
                 403,
@@ -179,6 +210,15 @@ def require_api_role(required: Literal['read', 'infer', 'admin']):
         return caller
 
     return _dep
+
+
+def _require_job_access(caller: ApiCaller, job_source: str | None) -> None:
+    if caller.authenticated and caller.role != 'admin':
+        if not caller.source_tag or job_source != caller.source_tag:
+            raise HTTPException(
+                403,
+                'Access denied: token scope cannot access jobs owned by another source',
+            )
 
 
 def _resolve_source(
@@ -255,13 +295,7 @@ def _online_nodes_snapshot() -> tuple[list[Node], dict[str, str]]:
     online_nodes: list[Node] = []
     preferred_runtimes: dict[str, str] = {}
     for n in all_nodes:
-        if n.maintenance or n.last_seen < cutoff:
-            continue
-        metrics = n.metrics if isinstance(n.metrics, dict) else {}
-        if n.connection_host and not any(
-            isinstance(metrics.get(p), dict) and metrics[p].get('status') == 'online'
-            for p in ('lmstudio', 'ollama', 'comfyui', 'vllm', 'llamacpp', 'mlx')
-        ):
+        if compute_node_status(n, cutoff) != 'online':
             continue
         online_nodes.append(n)
         if n.default_runtime:
@@ -466,6 +500,7 @@ def _enqueue_external_job(
         if webhook_secret is not None and webhook_secret.strip():
             params['webhook_secret'] = webhook_secret.strip()
 
+    rejection_reason: str | None = None
     try:
         with main.Session.begin() as db:
             if key:
@@ -483,22 +518,22 @@ def _enqueue_external_job(
                 job_name=name,
             )
             if not allowed:
-                raise HTTPException(429, reason or 'Queue admission quota exceeded for this service')
-
-            job = Job(
-                name=name[:120],
-                source=source,
-                idempotency_key=key,
-                model=model,
-                priority=priority,
-                steps=20,
-                parameters=params,
-            )
-            db.add(job)
-            db.flush()
-            sla_note = f'（SLA={sla_class}）' if sla_class else ''
-            main.record(db, job, f'外部 API 任務已建立{sla_note}，交由動態排程引擎分配主機。')
-            return main.public_job_dict(job), False
+                rejection_reason = reason
+            else:
+                job = Job(
+                    name=name[:120],
+                    source=source,
+                    idempotency_key=key,
+                    model=model,
+                    priority=priority,
+                    steps=20,
+                    parameters=params,
+                )
+                db.add(job)
+                db.flush()
+                sla_note = f'（SLA={sla_class}）' if sla_class else ''
+                main.record(db, job, f'外部 API 任務已建立{sla_note}，交由動態排程引擎分配主機。')
+                return main.public_job_dict(job), False
     except IntegrityError:
         if key:
             with main.Session() as db:
@@ -508,6 +543,7 @@ def _enqueue_external_job(
                 if existing is not None:
                     return main.public_job_dict(existing), True
         raise
+    raise HTTPException(429, rejection_reason or 'Queue admission quota exceeded for this service')
 
 
 def _read_job_snapshot(job_id: str) -> dict[str, Any] | None:
@@ -928,6 +964,12 @@ class ExternalModelAction(main.ModelAction):
     host_password: str | None = Field(default=None, max_length=128)
 
 
+class ExternalResolveJob(BaseModel):
+    resolution: Literal['failed', 'cancelled'] = 'failed'
+    reason: str | None = Field(default=None, max_length=500)
+    host_password: str | None = Field(default=None, max_length=128)
+
+
 class _HeaderOverlayRequest:
     """Lightweight request proxy that overlays one header without mutating Starlette's scope."""
 
@@ -1103,19 +1145,18 @@ def openai_list_models(_caller: ApiCaller = Depends(require_api_role('read'))):
     return {'object': 'list', 'data': data}
 
 
-@router.post('/v1/chat/completions', tags=['OpenAI-Compatible API'])
-async def openai_chat_completions(
+def _prepare_openai_chat(
     body: OpenAIChatRequest,
-    caller: ApiCaller = Depends(require_api_role('infer')),
-    x_gcc_sla: str | None = Header(default=None, alias='X-GCC-SLA'),
-    x_gcc_priority: str | None = Header(default=None, alias='X-GCC-Priority'),
-    x_gcc_deadline_seconds: str | None = Header(default=None, alias='X-GCC-Deadline-Seconds'),
-    x_gcc_preferred_node: str | None = Header(default=None, alias='X-GCC-Preferred-Node'),
-    x_gcc_fallback_models: str | None = Header(default=None, alias='X-GCC-Fallback-Models'),
-    x_gcc_timeout_seconds: str | None = Header(default=None, alias='X-GCC-Timeout-Seconds'),
-    x_gcc_source: str | None = Header(default=None, alias='X-GCC-Source'),
-    idempotency_key: str | None = Header(default=None, alias='Idempotency-Key'),
-):
+    caller: ApiCaller,
+    x_gcc_sla: str | None,
+    x_gcc_priority: str | None,
+    x_gcc_deadline_seconds: str | None,
+    x_gcc_preferred_node: str | None,
+    x_gcc_fallback_models: str | None,
+    x_gcc_timeout_seconds: str | None,
+    x_gcc_source: str | None,
+    idempotency_key: str | None,
+) -> tuple[dict[str, Any], str, float]:
     resolved_model = _resolve_llm_model(body.model)
     sla_class = body.sla_class or _parse_sla_header(x_gcc_sla)
     priority = (
@@ -1196,6 +1237,35 @@ async def openai_chat_completions(
         idempotency_key=idempotency_key,
         webhook_url=body.webhook_url,
         webhook_secret=body.webhook_secret,
+    )
+    return job, resolved_model, timeout_s
+
+
+@router.post('/v1/chat/completions', tags=['OpenAI-Compatible API'])
+async def openai_chat_completions(
+    body: OpenAIChatRequest,
+    caller: ApiCaller = Depends(require_api_role('infer')),
+    x_gcc_sla: str | None = Header(default=None, alias='X-GCC-SLA'),
+    x_gcc_priority: str | None = Header(default=None, alias='X-GCC-Priority'),
+    x_gcc_deadline_seconds: str | None = Header(default=None, alias='X-GCC-Deadline-Seconds'),
+    x_gcc_preferred_node: str | None = Header(default=None, alias='X-GCC-Preferred-Node'),
+    x_gcc_fallback_models: str | None = Header(default=None, alias='X-GCC-Fallback-Models'),
+    x_gcc_timeout_seconds: str | None = Header(default=None, alias='X-GCC-Timeout-Seconds'),
+    x_gcc_source: str | None = Header(default=None, alias='X-GCC-Source'),
+    idempotency_key: str | None = Header(default=None, alias='Idempotency-Key'),
+):
+    job, resolved_model, timeout_s = await asyncio.to_thread(
+        _prepare_openai_chat,
+        body,
+        caller,
+        x_gcc_sla,
+        x_gcc_priority,
+        x_gcc_deadline_seconds,
+        x_gcc_preferred_node,
+        x_gcc_fallback_models,
+        x_gcc_timeout_seconds,
+        x_gcc_source,
+        idempotency_key,
     )
 
     if body.stream:
@@ -1283,18 +1353,17 @@ async def openai_chat_completions(
     }
 
 
-@router.post('/v1/images/generations', tags=['OpenAI-Compatible API'])
-async def openai_images_generations(
+def _prepare_openai_images(
     body: OpenAIImageRequest,
-    caller: ApiCaller = Depends(require_api_role('infer')),
-    x_gcc_sla: str | None = Header(default=None, alias='X-GCC-SLA'),
-    x_gcc_priority: str | None = Header(default=None, alias='X-GCC-Priority'),
-    x_gcc_deadline_seconds: str | None = Header(default=None, alias='X-GCC-Deadline-Seconds'),
-    x_gcc_preferred_node: str | None = Header(default=None, alias='X-GCC-Preferred-Node'),
-    x_gcc_timeout_seconds: str | None = Header(default=None, alias='X-GCC-Timeout-Seconds'),
-    x_gcc_source: str | None = Header(default=None, alias='X-GCC-Source'),
-    idempotency_key: str | None = Header(default=None, alias='Idempotency-Key'),
-):
+    caller: ApiCaller,
+    x_gcc_sla: str | None,
+    x_gcc_priority: str | None,
+    x_gcc_deadline_seconds: str | None,
+    x_gcc_preferred_node: str | None,
+    x_gcc_timeout_seconds: str | None,
+    x_gcc_source: str | None,
+    idempotency_key: str | None,
+) -> tuple[dict[str, Any], str, float]:
     is_workflow = isinstance(body.workflow, dict) and len(body.workflow) > 0
     if not is_workflow and not (body.prompt and body.prompt.strip()):
         raise HTTPException(422, 'Either prompt or a non-empty ComfyUI workflow is required')
@@ -1365,6 +1434,33 @@ async def openai_images_generations(
         idempotency_key=idempotency_key,
         webhook_url=body.webhook_url,
         webhook_secret=body.webhook_secret,
+    )
+    return job, resolved_model, timeout_s
+
+
+@router.post('/v1/images/generations', tags=['OpenAI-Compatible API'])
+async def openai_images_generations(
+    body: OpenAIImageRequest,
+    caller: ApiCaller = Depends(require_api_role('infer')),
+    x_gcc_sla: str | None = Header(default=None, alias='X-GCC-SLA'),
+    x_gcc_priority: str | None = Header(default=None, alias='X-GCC-Priority'),
+    x_gcc_deadline_seconds: str | None = Header(default=None, alias='X-GCC-Deadline-Seconds'),
+    x_gcc_preferred_node: str | None = Header(default=None, alias='X-GCC-Preferred-Node'),
+    x_gcc_timeout_seconds: str | None = Header(default=None, alias='X-GCC-Timeout-Seconds'),
+    x_gcc_source: str | None = Header(default=None, alias='X-GCC-Source'),
+    idempotency_key: str | None = Header(default=None, alias='Idempotency-Key'),
+):
+    job, resolved_model, timeout_s = await asyncio.to_thread(
+        _prepare_openai_images,
+        body,
+        caller,
+        x_gcc_sla,
+        x_gcc_priority,
+        x_gcc_deadline_seconds,
+        x_gcc_preferred_node,
+        x_gcc_timeout_seconds,
+        x_gcc_source,
+        idempotency_key,
     )
 
     final_job, timed_out = await _wait_for_job_terminal(job['id'], timeout_s)
@@ -1525,13 +1621,12 @@ def api_v1_scheduler_state(
     return main.get_scheduler_state(decision_limit=decision_limit)
 
 
-@router.post('/api/v1/text/generate', tags=['External API v1'])
-async def api_v1_text_generate(
+def _prepare_native_text(
     body: NativeTextGenerateRequest,
-    caller: ApiCaller = Depends(require_api_role('infer')),
-    x_gcc_source: str | None = Header(default=None, alias='X-GCC-Source'),
-    idempotency_key: str | None = Header(default=None, alias='Idempotency-Key'),
-):
+    caller: ApiCaller,
+    x_gcc_source: str | None,
+    idempotency_key: str | None,
+) -> tuple[dict[str, Any], bool]:
     has_messages = bool(body.messages)
     has_prompt = bool(body.prompt and body.prompt.strip())
     if not has_messages and not has_prompt:
@@ -1600,7 +1695,7 @@ async def api_v1_text_generate(
     if body.allow_defer is not None:
         params['allow_defer'] = body.allow_defer
 
-    job, reused = _enqueue_external_job(
+    return _enqueue_external_job(
         name=job_name,
         source=source,
         model=resolved_model,
@@ -1610,6 +1705,22 @@ async def api_v1_text_generate(
         idempotency_key=idempotency_key,
         webhook_url=body.webhook_url,
         webhook_secret=body.webhook_secret,
+    )
+
+
+@router.post('/api/v1/text/generate', tags=['External API v1'])
+async def api_v1_text_generate(
+    body: NativeTextGenerateRequest,
+    caller: ApiCaller = Depends(require_api_role('infer')),
+    x_gcc_source: str | None = Header(default=None, alias='X-GCC-Source'),
+    idempotency_key: str | None = Header(default=None, alias='Idempotency-Key'),
+):
+    job, reused = await asyncio.to_thread(
+        _prepare_native_text,
+        body,
+        caller,
+        x_gcc_source,
+        idempotency_key,
     )
 
     if not body.wait:
@@ -1649,13 +1760,12 @@ async def api_v1_text_generate(
     }
 
 
-@router.post('/api/v1/images/generate', tags=['External API v1'])
-async def api_v1_images_generate(
+def _prepare_native_images(
     body: NativeImageGenerateRequest,
-    caller: ApiCaller = Depends(require_api_role('infer')),
-    x_gcc_source: str | None = Header(default=None, alias='X-GCC-Source'),
-    idempotency_key: str | None = Header(default=None, alias='Idempotency-Key'),
-):
+    caller: ApiCaller,
+    x_gcc_source: str | None,
+    idempotency_key: str | None,
+) -> tuple[dict[str, Any], bool]:
     is_workflow = isinstance(body.workflow, dict) and len(body.workflow) > 0
     if not is_workflow and not (body.prompt and body.prompt.strip()):
         raise HTTPException(422, 'Either prompt or a non-empty ComfyUI workflow is required')
@@ -1698,7 +1808,7 @@ async def api_v1_images_generate(
         timeout_seconds=body.timeout_seconds,
     )
 
-    job, reused = _enqueue_external_job(
+    return _enqueue_external_job(
         name=job_name,
         source=source,
         model=resolved_model,
@@ -1708,6 +1818,22 @@ async def api_v1_images_generate(
         idempotency_key=idempotency_key,
         webhook_url=body.webhook_url,
         webhook_secret=body.webhook_secret,
+    )
+
+
+@router.post('/api/v1/images/generate', tags=['External API v1'])
+async def api_v1_images_generate(
+    body: NativeImageGenerateRequest,
+    caller: ApiCaller = Depends(require_api_role('infer')),
+    x_gcc_source: str | None = Header(default=None, alias='X-GCC-Source'),
+    idempotency_key: str | None = Header(default=None, alias='Idempotency-Key'),
+):
+    job, reused = await asyncio.to_thread(
+        _prepare_native_images,
+        body,
+        caller,
+        x_gcc_source,
+        idempotency_key,
     )
 
     if not body.wait:
@@ -1880,7 +2006,14 @@ def api_v1_list_jobs(
     caller: ApiCaller = Depends(require_api_role('read')),
 ):
     effective_source = source
-    if mine_only and caller.source_tag:
+    if caller.authenticated and caller.role != 'admin':
+        if not caller.source_tag:
+            raise HTTPException(
+                403,
+                'Access denied: token scope cannot access jobs without a source tag',
+            )
+        effective_source = caller.source_tag
+    elif mine_only and caller.source_tag:
         effective_source = caller.source_tag
     with main.Session() as db:
         stmt = select(Job)
@@ -1895,12 +2028,13 @@ def api_v1_list_jobs(
 @router.get('/api/v1/jobs/{job_id}', tags=['External API v1'])
 def api_v1_get_job(
     job_id: str,
-    _caller: ApiCaller = Depends(require_api_role('read')),
+    caller: ApiCaller = Depends(require_api_role('read')),
 ):
     with main.Session() as db:
         job = db.get(Job, job_id)
         if not job:
             raise HTTPException(404, 'Job not found')
+        _require_job_access(caller, job.source)
         events = [
             main.encode(e)
             for e in db.scalars(select(Event).where(Event.job_id == job_id).order_by(Event.id))
@@ -1929,8 +2063,13 @@ def api_v1_get_job(
 @router.get('/api/v1/jobs/{job_id}/explain', tags=['External API v1'])
 def api_v1_explain_job(
     job_id: str,
-    _caller: ApiCaller = Depends(require_api_role('read')),
+    caller: ApiCaller = Depends(require_api_role('read')),
 ):
+    with main.Session() as db:
+        job = db.get(Job, job_id)
+        if not job:
+            raise HTTPException(404, 'Job not found')
+        _require_job_access(caller, job.source)
     return main.explain_wait(job_id)
 
 
@@ -1938,11 +2077,12 @@ def api_v1_explain_job(
 async def api_v1_stream_job(
     job_id: str,
     timeout_seconds: float = Query(default=300.0, ge=5.0, le=600.0),
-    _caller: ApiCaller = Depends(require_api_role('read')),
+    caller: ApiCaller = Depends(require_api_role('read')),
 ):
     exists = await asyncio.to_thread(_read_job_snapshot, job_id)
     if exists is None:
         raise HTTPException(404, 'Job not found')
+    _require_job_access(caller, exists.get('source'))
     return StreamingResponse(
         _stream_job_events(job_id, timeout_seconds),
         media_type='text/event-stream',
@@ -1957,24 +2097,77 @@ async def api_v1_stream_job(
 @router.post('/api/v1/jobs/{job_id}/cancel', tags=['External API v1'])
 def api_v1_cancel_job(
     job_id: str,
-    _caller: ApiCaller = Depends(require_api_role('infer')),
+    caller: ApiCaller = Depends(require_api_role('infer')),
 ):
+    with main.Session() as db:
+        job = db.get(Job, job_id)
+        if not job:
+            raise HTTPException(404, 'Job not found')
+        _require_job_access(caller, job.source)
     return main.cancel(job_id)
 
 
 @router.post('/api/v1/jobs/{job_id}/retry', status_code=201, tags=['External API v1'])
 def api_v1_retry_job(
     job_id: str,
-    _caller: ApiCaller = Depends(require_api_role('infer')),
+    caller: ApiCaller = Depends(require_api_role('infer')),
 ):
+    with main.Session() as db:
+        job = db.get(Job, job_id)
+        if not job:
+            raise HTTPException(404, 'Job not found')
+        _require_job_access(caller, job.source)
     return main.retry(job_id)
+
+
+@router.post('/api/v1/jobs/{job_id}/resolve', tags=['External API v1'])
+def api_v1_resolve_job(
+    job_id: str,
+    body: ExternalResolveJob,
+    request: Request,
+    response: Response,
+    _caller: ApiCaller = Depends(require_api_role('admin')),
+):
+    effective_request: Any = request
+    if body.host_password:
+        with main.Session() as db:
+            job = db.get(Job, job_id)
+            if not job:
+                raise HTTPException(404, 'Job not found')
+            if job.node_id:
+                node = db.get(Node, job.node_id)
+                if node and node.auth_password_hash:
+                    check_rate_limit(request, node.id)
+                    if not verify_password(body.host_password, node.auth_password_hash):
+                        record_auth_failure(request, node.id)
+                        raise HTTPException(401, '主機操作密碼錯誤。')
+                    clear_auth_failures(request, node.id)
+                    token, _, _ = issue_unlock(
+                        request,
+                        response,
+                        node.id,
+                        node.auth_version,
+                        node.auth_password_hash,
+                    )
+                    effective_request = _HeaderOverlayRequest(request, {HOST_AUTH_HEADER: token})
+    resolve_input = main.ResolveJobInput(resolution=body.resolution, reason=body.reason)
+    return main.resolve_job(job_id, resolve_input, effective_request)
 
 
 @router.get('/api/v1/artifacts/{artifact_id}', tags=['External API v1'])
 def api_v1_get_artifact(
     artifact_id: str,
-    _caller: ApiCaller = Depends(require_api_role('read')),
+    caller: ApiCaller = Depends(require_api_role('read')),
 ):
+    if caller.authenticated and caller.role != 'admin':
+        with main.Session() as db:
+            art = db.get(JobArtifact, artifact_id)
+            if not art:
+                raise HTTPException(404, 'Artifact not found')
+            job = db.get(Job, art.job_id)
+            if not job:
+                raise HTTPException(404, 'Artifact job not found')
+            _require_job_access(caller, job.source)
     return main.get_artifact(artifact_id)
 
 
@@ -1998,7 +2191,13 @@ def api_v1_model_action(
                     record_auth_failure(request, node_id)
                     raise HTTPException(401, '主機操作密碼錯誤。')
                 clear_auth_failures(request, node_id)
-                token, _, _ = issue_unlock(request, response, node.id, node.auth_version)
+                token, _, _ = issue_unlock(
+                    request,
+                    response,
+                    node.id,
+                    node.auth_version,
+                    node.auth_password_hash,
+                )
                 effective_request = _HeaderOverlayRequest(request, {HOST_AUTH_HEADER: token})
 
     action_data = body.model_dump(exclude={'host_password'})

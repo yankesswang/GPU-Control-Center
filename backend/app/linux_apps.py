@@ -1,6 +1,7 @@
 """Standalone Linux application inventory. Run with python3, no dependencies."""
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import socket
@@ -12,8 +13,79 @@ PORTS = {'ollama': 11434, 'lmstudio': 1234, 'comfyui': 8188, 'vllm': 8000, 'llam
 
 
 def execute(*args):
-    return subprocess.run(args, timeout=6, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                          stderr=subprocess.DEVNULL).returncode == 0
+    try:
+        return subprocess.run(args, timeout=6, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def embedded_llama_server(pid, args):
+    """LM Studio and Ollama run their own llama-server per loaded model; those are not llama.cpp."""
+    exe = args[0].decode(errors='replace') if args else ''
+    if '/.lmstudio/' in exe or '/lib/ollama/' in exe:
+        return True
+    try:
+        parent = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[1]
+        owner = Path(f'/proc/{parent}/cmdline').read_bytes().split(b'\0')[0].decode(errors='replace')
+    except (OSError, IndexError):
+        return False
+    return Path(owner).name in ('ollama', 'lm-studio', 'llmster')
+
+
+def serving_ports():
+    """Ports of runtimes started on a non-default port, e.g. OLLAMA_HOST=127.0.0.1:11435."""
+    try:
+        lines = subprocess.run(['ss', '-ltnpH'], timeout=3, stdin=subprocess.DEVNULL, capture_output=True,
+                               text=True).stdout.splitlines()
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    found = {}
+    for line in lines:
+        match = re.search(r'(?:127\.0\.0\.1|\*|0\.0\.0\.0|\[::1?\]):(\d+)\s.*users:\(\("([^"]+)",pid=(\d+)', line)
+        if not match:
+            continue
+        port, name, pid = int(match[1]), match[2], match[3]
+        try:
+            args = Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0')
+        except OSError:
+            continue
+        # Ollama model runners also listen on loopback; only the API server runs `serve`.
+        if name == 'ollama' and b'serve' in args:
+            found.setdefault('ollama', port)
+        elif name == 'llama-server' and not embedded_llama_server(pid, args):
+            found.setdefault('llama-server', port)
+    return {k: v for k, v in found.items() if not listening(PORTS[k])}
+
+
+def lmstudio_appimage():
+    """The LM Studio desktop app; `lms server start` needs it (or llmster) running."""
+    try:
+        path = Path(json.loads((HOME/'.lmstudio/.internal/app-install-location.json').read_text())['path'])
+        if path.suffix == '.AppImage' and os.access(path, os.X_OK):
+            return path
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    found = [p for root in (HOME/'Applications', HOME/'Downloads') if root.is_dir()
+             for p in root.glob('*[Ss]tudio*.AppImage') if os.access(p, os.X_OK)]
+    return max(found, key=lambda p: p.stat().st_mtime, default=None)
+
+
+def start_lmstudio(lms, user_bus):
+    if execute(lms, 'server', 'start', '--port', '1234'):
+        return True
+    app = lmstudio_appimage()
+    if not (app and user_bus):
+        return False
+    # Launch the app headless as a user service so it outlives this SSH command, then
+    # start the API server in the background once the app accepts CLI connections.
+    execute('systemctl', '--user', 'reset-failed', 'gcc-lmstudio-app.service', 'gcc-lmstudio-server.service')
+    if not execute('systemctl', '--user', 'is-active', 'gcc-lmstudio-app.service') and not execute(
+            'systemd-run', '--user', '--collect', '--unit=gcc-lmstudio-app', '--',
+            str(app), '--run-as-service', '--no-sandbox'):
+        return False
+    return execute('systemd-run', '--user', '--collect', '--unit=gcc-lmstudio-server', '--', 'sh', '-c',
+                   'for i in $(seq 45); do "$0" server start --port 1234 && exit 0; sleep 2; done; exit 1', lms)
 
 
 def listening(port):
@@ -24,7 +96,7 @@ def listening(port):
         return False
 
 
-def inventory(action='', target='', registered=()):
+def inventory(action='', target='', registered=(), ports=None):
     paths = [HOME / '.lmstudio/bin', HOME / '.local/bin', HOME / 'bin', HOME / 'llama.cpp/build/bin',
              Path('/opt/llama.cpp/build/bin'), Path('/usr/local/bin')]
     search = os.pathsep.join([os.environ.get('PATH', ''), *map(str, paths)])
@@ -56,13 +128,13 @@ def inventory(action='', target='', registered=()):
         key = 'app/' + name
         unit = 'gcc-' + name + '.service'
         managed = user_bus and execute('systemctl', '--user', 'is-active', unit)
-        local = listening(PORTS[name])
+        local = listening((ports or {}).get(name, PORTS[name]))
         lms = name == 'lmstudio' and bool(command)
         runnable = lms or (user_bus and name in ('ollama', 'comfyui') and bool(command))
         state = 'active' if managed else 'listening' if local else 'installed'
         if key == target:
             if action == 'start' and runnable and not local and not managed:
-                ok = execute(*command, 'server', 'start', '--port', '1234') if lms else execute(
+                ok = start_lmstudio(command[0], user_bus) if lms else execute(
                     'systemd-run', '--user', '--collect', '--unit='+unit, '--', *command)
                 state = 'activating' if ok else 'failed'
             elif action == 'stop' and (managed or (lms and local)):
@@ -142,6 +214,19 @@ def hardware():
     import csv
     result = {'cpu': platform.machine(), 'cores': os.cpu_count(), 'gpus': []}
     try:
+        result['load_avg_1m'] = round(os.getloadavg()[0], 2)
+        disk = shutil.disk_usage('/')
+        result['disk_percent'] = round(100 * disk.used / disk.total, 1)
+    except (OSError, ZeroDivisionError):
+        pass
+    for sensor in Path('/sys/class/hwmon').glob('hwmon*'):
+        try:
+            if (sensor / 'name').read_text().strip() in ('coretemp', 'k10temp', 'zenpower'):
+                result['cpu_temp_c'] = round(int((sensor / 'temp1_input').read_text()) / 1000, 1)
+                break
+        except (OSError, ValueError):
+            continue
+    try:
         def counters():
             values = [int(x) for x in Path('/proc/stat').read_text().splitlines()[0].split()[1:9]]
             return sum(values), sum(values[3:5])
@@ -153,6 +238,7 @@ def hardware():
         mem = {r[0]: int(r[1]) for line in Path('/proc/meminfo').read_text().splitlines()
                if (r := line.split()) and r[0] in ('MemTotal:', 'MemAvailable:')}
         result['ram_total_gb'] = round(mem['MemTotal:']/1048576, 1)
+        result['ram_used_gb'] = round((mem['MemTotal:'] - mem['MemAvailable:']) / 1048576, 1)
         result['ram_percent'] = round(100*(1-mem['MemAvailable:']/mem['MemTotal:']), 1)
         time.sleep(.15)
         end, free = counters()
@@ -162,17 +248,25 @@ def hardware():
         pass
     try:
         fields = 'index,name,memory.total,memory.used,utilization.gpu,temperature.gpu,power.draw'
-        output = subprocess.check_output(['nvidia-smi', '--query-gpu='+fields, '--format=csv,noheader,nounits'],
-                                         stderr=subprocess.PIPE, text=True, timeout=3)
+        def query(columns):
+            return subprocess.check_output(['nvidia-smi', '--query-gpu='+columns, '--format=csv,noheader,nounits'],
+                                           stderr=subprocess.PIPE, text=True, timeout=3)
+        try:
+            output = query(fields + ',power.limit,fan.speed,clocks.current.sm,clocks.current.memory,pstate')
+        except subprocess.CalledProcessError:
+            output = query(fields)
         for row in csv.reader(output.splitlines(), skipinitialspace=True):
-            if len(row) != 7:
+            if len(row) not in (7, 12):
                 continue
             gpu = {'index': int(row[0]), 'name': row[1], 'vendor': 'nvidia'}
-            for key, value in zip(('memory_total_mb','memory_used_mb','utilization','temperature_c','power_w'), row[2:]):
+            for key, value in zip(('memory_total_mb','memory_used_mb','utilization','temperature_c','power_w',
+                                   'power_limit_w','fan_speed_pct','clock_sm_mhz','clock_mem_mhz'), row[2:]):
                 try:
                     gpu[key] = float(value)
                 except ValueError:
                     gpu[key] = None
+            if len(row) == 12 and re.fullmatch(r'P[0-9]+', row[11]):
+                gpu['pstate'] = row[11]
             result['gpus'].append(gpu)
         if not result['gpus']:
             detail = _first_line(output)
@@ -196,9 +290,13 @@ def hardware():
 
 def other_models(home):
     result = {'ollama': set(), 'comfyui': set()}
-    for base in [home/'.ollama/models', Path('/usr/share/ollama/.ollama/models'), Path('/var/lib/ollama/models')]:
-        if os.getenv('OLLAMA_MODELS'):
-            base = Path(os.environ['OLLAMA_MODELS'])
+    ollama_env = os.getenv('OLLAMA_MODELS', '').strip()
+    ollama_bases = (
+        [Path(ollama_env)]
+        if ollama_env
+        else [home/'.ollama/models', Path('/usr/share/ollama/.ollama/models'), Path('/var/lib/ollama/models')]
+    )
+    for base in ollama_bases:
         manifests = base/'manifests'
         for root, dirs, files in os.walk(manifests):
             parts = Path(root).relative_to(manifests).parts
@@ -221,8 +319,11 @@ if __name__ == '__main__':
     if sys.argv[1:] == ['hardware']:
         print(json.dumps(hardware()))
         sys.exit(0)
-    units = inventory(*sys.argv[1:3], registered=sys.argv[3:])
+    ports = serving_ports()
+    units = inventory(*sys.argv[1:3], registered=sys.argv[3:], ports=ports)
+    key = lambda name: 'llamacpp' if name == 'llama-server' else name
     print(json.dumps({'units': units, 'models': lmstudio_models(HOME), 'hardware': hardware(),
                       'other_models': other_models(HOME),
-                      'local': ['llamacpp' if name == 'llama-server' else name
-                                for name, port in PORTS.items() if listening(port)]}, ensure_ascii=False))
+                      'ports': {key(name): port for name, port in ports.items()},
+                      'local': [key(name) for name, port in PORTS.items() if name in ports or listening(port)]},
+                     ensure_ascii=False))

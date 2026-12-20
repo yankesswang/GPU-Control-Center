@@ -13,15 +13,18 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+import hashlib
 import math
 import os
 from typing import Any
 
-from sqlalchemy import desc, inspect, select
+from sqlalchemy import desc, func, inspect, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from .energy import get_or_create_tariff, rate_at_timestamp
 from .models import Job, Node, SchedulerDecision, SchedulerPolicy, TariffSetting, now
+from .node_status import compute_node_status
 
 ACTIVE_STATUSES = ('running', 'cancelling', 'unknown')
 SLA_CLASSES = ('realtime', 'interactive', 'standard', 'batch', 'background')
@@ -134,15 +137,20 @@ def _ensure_utc(ts: datetime | None) -> datetime | None:
     return ts if ts.tzinfo is not None else ts.replace(tzinfo=timezone.utc)
 
 
-def get_or_create_policy(db) -> SchedulerPolicy:
-    policy = db.get(SchedulerPolicy, 'default')
+def get_or_create_policy(db, for_update: bool = False) -> SchedulerPolicy:
+    stmt = select(SchedulerPolicy).where(SchedulerPolicy.id == 'default')
+    if for_update:
+        stmt = stmt.with_for_update()
+    policy = db.scalar(stmt)
     if policy is None:
+        dialect = db.bind.dialect.name if db.bind is not None else 'postgresql'
+        insert_fn = sqlite_insert if dialect == 'sqlite' else pg_insert
         db.execute(
-            pg_insert(SchedulerPolicy)
+            insert_fn(SchedulerPolicy)
             .values(id='default', updated_at=now())
             .on_conflict_do_nothing(index_elements=['id'])
         )
-        policy = db.get(SchedulerPolicy, 'default')
+        policy = db.scalar(stmt)
     return policy
 
 
@@ -250,13 +258,8 @@ def evaluate_node_state(
     now_ts: datetime,
 ) -> NodeState:
     metrics = node.metrics if isinstance(node.metrics, dict) else {}
-    last_seen = _ensure_utc(node.last_seen) or now_ts
-    online = last_seen >= now_ts - timedelta(seconds=20)
-    if node.connection_host and not any(
-        isinstance(metrics.get(p), dict) and metrics[p].get('status') == 'online'
-        for p in ('lmstudio', 'ollama', 'comfyui', 'vllm', 'llamacpp', 'mlx')
-    ):
-        online = False
+    cutoff = now_ts - timedelta(seconds=20)
+    online = compute_node_status(node, cutoff) != 'offline'
 
     is_remote = bool(node.connection_host or metrics.get('remote'))
     warm_models = extract_warm_models(metrics)
@@ -756,6 +759,11 @@ def _record_decision(
     return dec
 
 
+def _admission_lock_key(source: str) -> int:
+    digest = hashlib.sha256(f'gcc_admission:{source}'.encode('utf-8')).digest()[:8]
+    return int.from_bytes(digest, 'big', signed=True)
+
+
 def check_admission(
     db,
     *,
@@ -767,12 +775,16 @@ def check_admission(
 ) -> tuple[bool, str | None]:
     """Enforce per-source admission quota if configured in SchedulerPolicy."""
     ts = now_ts or now()
+    dialect = db.bind.dialect.name if db.bind is not None else 'postgresql'
+    if dialect == 'postgresql':
+        # Transaction-scoped per-source advisory lock prevents TOCTOU bursts past max_queued_per_source.
+        db.execute(text('SELECT pg_advisory_xact_lock(:k)'), {'k': _admission_lock_key(source)})
     policy = get_or_create_policy(db)
     limit = int(policy.max_queued_per_source or 0)
     if limit <= 0:
         return True, None
-    queued_count = len(
-        db.scalars(select(Job.id).where(Job.status == 'queued', Job.source == source)).all()
+    queued_count = int(
+        db.scalar(select(func.count()).select_from(Job).where(Job.status == 'queued', Job.source == source)) or 0
     )
     if queued_count >= limit:
         reason = f'服務 {source} 排隊任務數已達上限（{queued_count}/{limit}），已啟動限流保護。'

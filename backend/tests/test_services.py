@@ -115,6 +115,25 @@ def test_ollama_native_model_control(action):
     assert reports[-1]['status']=='completed'
 
 
+@pytest.mark.parametrize('action', ['load', 'unload'])
+def test_ollama_embedding_model_control_uses_embed(action):
+    reports, paths = [], []
+    def handler(request):
+        if request.method == 'POST':
+            paths.append(request.url.path)
+            if request.url.path == '/api/chat':
+                return httpx.Response(400, json={'error': '"bge-m3:latest" does not support chat'})
+            payload = json.loads(request.content)
+            assert payload == {'model': 'bge-m3:latest', 'input': [], 'keep_alive': -1 if action == 'load' else 0}
+            return httpx.Response(200, json={'model': 'bge-m3:latest', 'embeddings': []})
+        return httpx.Response(200, json={'models': [{'name': 'bge-m3:latest'}] if action == 'load' else []})
+    with client_for(handler) as client:
+        control_ollama(client, {'model': 'ollama:bge-m3:latest', 'parameters': {'model_action': action}},
+                       lambda **p: reports.append(p) or {'status': 'running'})
+    assert paths == ['/api/chat', '/api/embed']
+    assert reports[-1]['status'] == 'completed'
+
+
 def test_comfyui_snapshot_is_read_only_and_does_not_forward_workflows():
     def handler(request):
         assert request.method == 'GET'
@@ -1045,3 +1064,27 @@ def test_comfyui_generate_supports_split_diffusion_clip_vae_workflow():
     )
     assert gguf_wf['1']['class_type'] == 'UnetLoaderGGUF'
     assert gguf_wf['1']['inputs'] == {'unet_name': 'qwen-image.gguf'}
+
+
+def test_lmstudio_read_timeout_after_output_closes_stream_before_recovery():
+    closed = []
+    reports = []
+
+    class SlowStream(httpx.SyncByteStream):
+        def __iter__(self):
+            yield b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
+            raise httpx.ReadTimeout('stalled')
+
+        def close(self):
+            closed.append(True)
+
+    def report(**payload):
+        if payload['status'] == 'unknown':
+            assert closed
+        reports.append(payload)
+        return {'status': payload['status']}
+
+    with client_for(lambda req: httpx.Response(200, stream=SlowStream())) as client:
+        generate_lmstudio(client, {'model': 'lmstudio:test', 'parameters': {'prompt': 'Hi'}}, report)
+    assert reports[-1]['runtime_state']['phase'] == 'lmstudio_stream_timeout'
+    assert reports[-1]['runtime_state']['text'] == 'partial'

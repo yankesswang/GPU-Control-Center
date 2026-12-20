@@ -8,13 +8,33 @@ import os
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import desc, func, inspect, select
-from .energy import RANGE_SPECS, _bucket_label, _finite_number, _local_datetime, _percentile, get_or_create_tariff
+from .host_telemetry import host_telemetry
+from sqlalchemy import delete, desc, func, inspect, select
+from .energy import (
+    RANGE_SPECS as ENERGY_RANGES,
+    _bucket_label,
+    _fetch_downsampled_samples,
+    _finite_number,
+    _local_bucket_key,
+    _local_datetime,
+    _percentile,
+    _union_interval_seconds,
+    get_or_create_tariff,
+)
 from .models import HardwareEvent, HardwareSample, Job, Node, now
+from .node_status import compute_node_status
+
+RANGE_SPECS = {
+    **ENERGY_RANGES,
+    '15m': (timedelta(minutes=15), 6),
+    '1h': (timedelta(hours=1), 30),
+    '24h': (timedelta(hours=24), 300),
+}
 
 MAX_SAMPLE_INTERVAL_S = 30.0
 DEFAULT_SAMPLE_INTERVAL_S = 4.0
 ALERT_DEBOUNCE_S = 300.0  # 5 minutes per (node_id, gpu_index, event_type)
+SEVERITY_RANK = {'info': 0, 'warning': 1, 'critical': 2}
 
 GPU_TEMP_WARN_C = 76.0
 GPU_TEMP_CRIT_C = 83.0
@@ -27,6 +47,21 @@ HOST_RAM_WARN_PCT = 90.0
 
 def _encode(obj) -> dict[str, Any]:
     return {c.key: getattr(obj, c.key) for c in inspect(obj).mapper.column_attrs}
+
+
+def prune_old_hardware_samples(db, retention_days: int = 365, limit: int = 5000) -> int:
+    """Batch-delete HardwareSample rows older than `retention_days` (<= 0 disables pruning)."""
+    if retention_days <= 0 or limit <= 0:
+        return 0
+    cutoff = now() - timedelta(days=int(retention_days))
+    subq = (
+        select(HardwareSample.id)
+        .where(HardwareSample.recorded_at < cutoff)
+        .order_by(HardwareSample.recorded_at.asc(), HardwareSample.id.asc())
+        .limit(int(limit))
+    )
+    res = db.execute(delete(HardwareSample).where(HardwareSample.id.in_(subq)))
+    return int(res.rowcount or 0)
 
 
 def _emit_debounced_event(
@@ -45,21 +80,19 @@ def _emit_debounced_event(
     simulated: bool,
 ) -> HardwareEvent | None:
     cutoff = ts - timedelta(seconds=ALERT_DEBOUNCE_S)
-    q = (
-        select(HardwareEvent.id)
-        .where(
-            HardwareEvent.node_id == node_id,
-            HardwareEvent.event_type == event_type,
-            HardwareEvent.recorded_at >= cutoff,
-        )
-        .limit(1)
+    q = select(HardwareEvent.severity).where(
+        HardwareEvent.node_id == node_id,
+        HardwareEvent.event_type == event_type,
+        HardwareEvent.recorded_at >= cutoff,
     )
     if gpu_index is None:
         q = q.where(HardwareEvent.gpu_index.is_(None))
     else:
         q = q.where(HardwareEvent.gpu_index == gpu_index)
-    if db.scalar(q) is not None:
-        return None
+    target_rank = SEVERITY_RANK.get(severity, 0)
+    for existing_severity in db.scalars(q).all():
+        if SEVERITY_RANK.get(existing_severity, 0) >= target_rank:
+            return None
     ev = HardwareEvent(
         recorded_at=ts,
         node_id=node_id,
@@ -93,7 +126,10 @@ def record_hardware_sample(
     gpus_raw = metrics.get('gpus') if isinstance(metrics.get('gpus'), list) else []
     cpu_pct = _finite_number(metrics.get('cpu_percent'))
     ram_pct = _finite_number(metrics.get('ram_percent'))
-    if not gpus_raw and cpu_pct is None and ram_pct is None:
+    raw = metrics.get('sensor_temps')
+    sensors = {name: round(temp, 1) for name in ('PMU tdie', 'PMU2 tdie', 'NAND')
+               if isinstance(raw, dict) and (temp := _finite_number(raw.get(name))) is not None and 0 < temp < 150}
+    if not sensors and not gpus_raw and cpu_pct is None and ram_pct is None:
         return None
 
     cpu_temp = _finite_number(metrics.get('cpu_temp_c'))
@@ -127,6 +163,7 @@ def record_hardware_sample(
         clk_sm = _finite_number(g.get('clock_sm_mhz'))
         clk_mem = _finite_number(g.get('clock_mem_mhz'))
         pstate = g.get('pstate') if isinstance(g.get('pstate'), str) else None
+        unified_memory = bool(g.get('unified_memory')) or str(g.get('vendor') or '').lower() == 'apple'
 
         if util is not None:
             utils.append(util)
@@ -142,6 +179,7 @@ def record_hardware_sample(
         per_gpu.append({
             'index': gpu_index,
             'name': str(g.get('name') or f'GPU {gpu_index}')[:80],
+            'unified_memory': unified_memory,
             'utilization': round(util, 1) if util is not None else None,
             'memory_used_mb': round(used_mb, 1) if used_mb is not None else None,
             'memory_total_mb': round(total_mb, 1) if total_mb is not None else None,
@@ -207,6 +245,7 @@ def record_hardware_sample(
         avg_gpu_temp_c=round(sum(temps) / len(temps), 2) if temps else None,
         max_gpu_temp_c=round(max(temps), 2) if temps else None,
         total_power_w=round(sum(powers), 2) if powers else None,
+        sensor_temps=sensors or None,
         per_gpu=per_gpu,
         runtimes_online=runtimes_online,
         active_job_id=active_job.id if active_job else None,
@@ -288,7 +327,11 @@ def record_hardware_sample(
             message=f'主機 {node_name} CPU 使用率偏高：{cpu_pct:.0f}%。',
             simulated=simulated,
         )
-    if ram_pct is not None and ram_pct >= HOST_RAM_WARN_PCT:
+    has_unified_vram_monitor = any(
+        bool(g.get('unified_memory')) and g.get('memory_total_mb') and g.get('memory_total_mb') > 0
+        for g in per_gpu
+    )
+    if ram_pct is not None and ram_pct >= HOST_RAM_WARN_PCT and not has_unified_vram_monitor:
         _emit_debounced_event(
             db, ts=ts, node_id=node_id, node_name=node_name, gpu_index=None,
             severity='warning', event_type='ram_pressure', metric_name='ram_percent',
@@ -357,25 +400,29 @@ def _build_hardware_insights(
                 'metric': f"{summary['thermal']['mean_c']:.0f}°C avg",
             })
 
-    # Multi-GPU load balance check
+    # Multi-GPU load balance check (skip GPUs with None utilization such as Apple Silicon)
     if len(gpu_profiles) >= 2:
-        utils = [g['avg_util'] for g in gpu_profiles if g['avg_util'] is not None]
-        if len(utils) >= 2 and (max(utils) - min(utils)) >= 35.0:
-            busiest = max(gpu_profiles, key=lambda x: x['avg_util'] or 0.0)
-            quietest = min(gpu_profiles, key=lambda x: x['avg_util'] or 0.0)
-            insights.append({
-                'id': 'hw_gpu_imbalance',
-                'severity': 'info',
-                'title_zh': '多顯示卡負載分布不均',
-                'title_en': 'Multi-GPU utilization imbalance observed',
-                'body_zh': f"GPU {busiest['gpu_index']:02d} 平均負載 {busiest['avg_util']:.0f}%，而 GPU {quietest['gpu_index']:02d} 僅 {quietest['avg_util']:.0f}%。可至「模型與服務」拖曳模型分散顯卡負載。",
-                'body_en': f"GPU {busiest['gpu_index']:02d} averaged {busiest['avg_util']:.0f}% while GPU {quietest['gpu_index']:02d} averaged {quietest['avg_util']:.0f}%. Consider rebalancing pinned models.",
-                'metric': f"Δ{(max(utils) - min(utils)):.0f}%",
-            })
+        rated = [g for g in gpu_profiles if g.get('avg_util') is not None]
+        if len(rated) >= 2:
+            busiest = max(rated, key=lambda x: float(x['avg_util']))
+            quietest = min(rated, key=lambda x: float(x['avg_util']))
+            delta = float(busiest['avg_util']) - float(quietest['avg_util'])
+            if delta >= 35.0:
+                insights.append({
+                    'id': 'hw_gpu_imbalance',
+                    'severity': 'info',
+                    'title_zh': '多顯示卡負載分布不均',
+                    'title_en': 'Multi-GPU utilization imbalance observed',
+                    'body_zh': f"GPU {busiest['gpu_index']:02d} 平均負載 {busiest['avg_util']:.0f}%，而 GPU {quietest['gpu_index']:02d} 僅 {quietest['avg_util']:.0f}%。可至「模型與服務」拖曳模型分散顯卡負載。",
+                    'body_en': f"GPU {busiest['gpu_index']:02d} averaged {busiest['avg_util']:.0f}% while GPU {quietest['gpu_index']:02d} averaged {quietest['avg_util']:.0f}%. Consider rebalancing pinned models.",
+                    'metric': f"Δ{delta:.0f}%",
+                })
 
     # VRAM headroom check
     peak_vram = summary['vram']['max_pct']
+    vram_alert_emitted = False
     if peak_vram is not None and peak_vram >= GPU_VRAM_WARN_PCT:
+        vram_alert_emitted = True
         insights.append({
             'id': 'hw_vram_pressure',
             'severity': 'warning',
@@ -386,8 +433,9 @@ def _build_hardware_insights(
             'metric': f'{peak_vram:.0f}% VRAM',
         })
 
-    # Host memory / CPU bottleneck
-    if host_profiles:
+    # Host memory / CPU bottleneck (avoid duplicating VRAM pressure on unified-memory-only hosts)
+    all_unified = bool(gpu_profiles) and all(bool(g.get('unified_memory')) for g in gpu_profiles)
+    if host_profiles and not (vram_alert_emitted and all_unified):
         max_ram = max((h['max_ram_pct'] or 0.0) for h in host_profiles)
         if max_ram >= HOST_RAM_WARN_PCT:
             insights.append({
@@ -430,23 +478,14 @@ def compute_hardware_analytics(
     current_utc = now()
     start_utc = (current_utc - lookback) if lookback is not None else None
 
-    stmt = select(HardwareSample).order_by(HardwareSample.recorded_at.asc(), HardwareSample.id.asc())
-    count_stmt = select(func.count()).select_from(HardwareSample)
-    if start_utc is not None:
-        stmt = stmt.where(HardwareSample.recorded_at >= start_utc)
-        count_stmt = count_stmt.where(HardwareSample.recorded_at >= start_utc)
-    if node_id:
-        stmt = stmt.where(HardwareSample.node_id == node_id)
-        count_stmt = count_stmt.where(HardwareSample.node_id == node_id)
-    if not include_simulated:
-        stmt = stmt.where(HardwareSample.simulated.is_(False))
-        count_stmt = count_stmt.where(HardwareSample.simulated.is_(False))
-
-    total_rows = int(db.scalar(count_stmt) or 0)
-    stride = max(1, total_rows // 25000) if total_rows > 25000 else 1
-    if stride > 1:
-        stmt = stmt.where((HardwareSample.id % stride) == 0)
-    samples = db.scalars(stmt).all()
+    samples, total_rows, scale_by_node = _fetch_downsampled_samples(
+        db,
+        HardwareSample,
+        start_utc=start_utc,
+        node_id=node_id,
+        include_simulated=include_simulated,
+        max_rows=25000,
+    )
 
     if range_key == 'all' and samples:
         span_s = max(1.0, (samples[-1].recorded_at - samples[0].recorded_at).total_seconds())
@@ -473,8 +512,8 @@ def compute_hardware_analytics(
         is_sim = (n.mode == 'demo') or bool((n.metrics or {}).get('simulated'))
         if is_sim and not include_simulated:
             continue
-        is_online = n.last_seen >= online_cutoff
-        m = n.metrics or {}
+        is_online = compute_node_status(n, online_cutoff) != 'offline'
+        m = host_telemetry(n.metrics or {})
         live_hosts[n.id] = {
             'node_id': n.id,
             'node_name': n.name,
@@ -508,7 +547,7 @@ def compute_hardware_analytics(
             }
 
     # Accumulators
-    observed_s = 0.0
+    observed_intervals: list[tuple[float, float]] = []
     has_simulated = False
     util_vals: list[float] = []
     vram_pct_vals: list[float] = []
@@ -522,6 +561,7 @@ def compute_hardware_analytics(
     idle_u_n = mod_u_n = heavy_u_n = 0
     rt_counts = {'ollama': [0, 0], 'lmstudio': [0, 0], 'comfyui': [0, 0]}
 
+    sensor_meta = {}
     buckets: dict[int, dict[str, Any]] = {}
     gpu_acc: dict[tuple[str, int], dict[str, Any]] = {}
     host_acc: dict[str, dict[str, Any]] = {}
@@ -535,8 +575,9 @@ def compute_hardware_analytics(
         if s.simulated:
             has_simulated = True
         ts = s.recorded_at if s.recorded_at.tzinfo else s.recorded_at.replace(tzinfo=timezone.utc)
-        dt_s = float(s.interval_s) * stride
-        observed_s += dt_s
+        dt_s = float(s.interval_s) * scale_by_node.get(s.node_id, 1.0)
+        ts_epoch = ts.timestamp()
+        observed_intervals.append((ts_epoch, ts_epoch + dt_s))
 
         # Host-level stats
         if s.cpu_percent is not None:
@@ -583,16 +624,13 @@ def compute_hardware_analytics(
             if isinstance(g, dict) and (gpu_index is None or int(g.get('index', -1)) == gpu_index)
         ]
 
-        # Bucket initialization
-        epoch_s = int(ts.timestamp())
-        b_key = (epoch_s // bucket_s) * bucket_s
+        # Bucket initialization (aligned to local timezone)
+        b_key, b_utc, b_local = _local_bucket_key(ts, bucket_s, tz_offset)
         b = buckets.get(b_key)
         if b is None:
-            b_utc = datetime.fromtimestamp(b_key, tz=timezone.utc)
-            b_local = _local_datetime(b_utc, tz_offset)
             b = {
                 'ts': b_utc.isoformat(),
-                'label': _bucket_label(b_local, bucket_s),
+                'label': b_local.strftime('%H:%M:%S') if bucket_s < 60 else _bucket_label(b_local, bucket_s),
                 'util_sum': 0.0, 'util_n': 0, 'max_util': None,
                 'vram_pct_sum': 0.0, 'vram_pct_n': 0, 'max_vram_pct': None,
                 'vram_gb_sum': 0.0, 'vram_gb_n': 0,
@@ -602,12 +640,20 @@ def compute_hardware_analytics(
                 'power_sum': 0.0, 'power_n': 0,
                 'fan_sum': 0.0, 'fan_n': 0,
                 'clk_sum': 0.0, 'clk_n': 0,
+                'sensor_temps': {},
                 'per_gpu_temp': {},  # key -> [sum, count]
                 'per_gpu_util': {},
                 'samples': 0,
             }
             buckets[b_key] = b
         b['samples'] += 1
+        if gpu_index is None:
+            for name, value in (s.sensor_temps or {}).items():
+                key = f'{s.node_id}#{name}'
+                sensor_meta[key] = dict(key=key, node_id=s.node_id, name=name, full_label=f'{s.node_name} · {name}')
+                acc = b['sensor_temps'].setdefault(key, [0.0, 0])
+                acc[0] += value
+                acc[1] += 1
         if s.cpu_percent is not None:
             b['cpu_sum'] += float(s.cpu_percent)
             b['cpu_n'] += 1
@@ -629,6 +675,7 @@ def compute_hardware_analytics(
                 ga = {
                     'node_id': s.node_id, 'node_name': s.node_name,
                     'gpu_index': g_idx, 'gpu_name': str(g.get('name') or f'GPU {g_idx}'),
+                    'unified_memory': bool(g.get('unified_memory')),
                     'utils': [], 'temps': [], 'vram_pcts': [], 'vram_used_gbs': [],
                     'vram_total_gb': None, 'powers': [], 'fans': [], 'clocks': [],
                     'cool': 0, 'warm': 0, 'hot': 0,
@@ -636,6 +683,8 @@ def compute_hardware_analytics(
                     'hours': 0.0, 'samples': 0,
                 }
                 gpu_acc[g_key] = ga
+            elif g.get('unified_memory'):
+                ga['unified_memory'] = True
             ga['hours'] += dt_s / 3600.0
             ga['samples'] += 1
 
@@ -811,6 +860,7 @@ def compute_hardware_analytics(
             'avg_power_w': round(b['power_sum'] / b['power_n'], 1) if b['power_n'] else None,
             'avg_fan_pct': round(b['fan_sum'] / b['fan_n'], 1) if b['fan_n'] else None,
             'avg_clock_mhz': round(b['clk_sum'] / b['clk_n'], 0) if b['clk_n'] else None,
+            'sensor_temps': {key: round(total / count, 1) for key, (total, count) in b['sensor_temps'].items()},
             'per_gpu_temp': per_gpu_t,
             'per_gpu_util': per_gpu_u,
             'samples': b['samples'],
@@ -839,6 +889,7 @@ def compute_hardware_analytics(
             'node_name': ga['node_name'],
             'gpu_index': ga['gpu_index'],
             'gpu_name': ga['gpu_name'],
+            'unified_memory': ga['unified_memory'],
             'health_grade': grade,
             'hours': round(ga['hours'], 2),
             'samples': ga['samples'],
@@ -900,6 +951,7 @@ def compute_hardware_analytics(
             'avg_fan_pct': round(sum(tb['fans']) / len(tb['fans']), 1) if tb['fans'] else None,
         })
 
+    observed_s = _union_interval_seconds(observed_intervals)
     summary = {
         'health_score': health_score,
         'sample_count': total_rows,
@@ -938,13 +990,17 @@ def compute_hardware_analytics(
 
     insights = _build_hardware_insights(summary, gpu_profiles, host_profiles, unacked_crit, unacked_warn)
 
-    # Available filter options
+    # Available filter options (exclude demo/simulated when include_simulated=False regardless of ENABLE_DEMO)
     seen_nodes: dict[str, str] = {}
     for n in db.scalars(select(Node).order_by(Node.name)).all():
-        if n.mode == 'demo' and not include_simulated and os.getenv('ENABLE_DEMO', 'true').lower() != 'true':
+        is_sim = (n.mode == 'demo') or bool((n.metrics or {}).get('simulated'))
+        if is_sim and not include_simulated:
             continue
         seen_nodes[n.id] = n.name
-    for nid, nname in db.execute(select(HardwareSample.node_id, HardwareSample.node_name).distinct()).all():
+    hist_nodes_q = select(HardwareSample.node_id, HardwareSample.node_name).distinct()
+    if not include_simulated:
+        hist_nodes_q = hist_nodes_q.where(HardwareSample.simulated.is_(False))
+    for nid, nname in db.execute(hist_nodes_q).all():
         seen_nodes.setdefault(nid, nname)
 
     available_gpu_indices = sorted({g['gpu_index'] for g in gpu_profiles} | {idx for _, idx in live_gpu_map.keys()})
@@ -960,6 +1016,7 @@ def compute_hardware_analytics(
             'gpu_vram_crit_pct': GPU_VRAM_CRIT_PCT,
         },
         'summary': summary,
+        'sensor_series_meta': list(sensor_meta.values()),
         'gpu_series_meta': gpu_series_meta,
         'timeseries': timeseries,
         'thermal_curve': thermal_curve,
@@ -1028,6 +1085,7 @@ def export_hardware_csv(
         'Avg VRAM (%)', 'Max VRAM (%)', 'Avg VRAM (GiB)',
         'Avg Temp (C)', 'Max Temp (C)', 'Avg Fan (%)', 'Avg SM Clock (MHz)',
         'Avg CPU (%)', 'Avg RAM (%)', 'Avg Power (W)', 'Samples',
+        *[f"Sensor (C) {m['full_label']}" for m in data['sensor_series_meta']],
     ])
     for pt in data['timeseries']:
         writer.writerow([
@@ -1035,5 +1093,6 @@ def export_hardware_csv(
             pt['avg_vram_pct'], pt['max_vram_pct'], pt['avg_vram_gb'],
             pt['avg_temp_c'], pt['max_temp_c'], pt['avg_fan_pct'], pt['avg_clock_mhz'],
             pt['avg_cpu_pct'], pt['avg_ram_pct'], pt['avg_power_w'], pt['samples'],
+            *[pt['sensor_temps'].get(m['key']) for m in data['sensor_series_meta']],
         ])
     return buf.getvalue(), f'hardware-telemetry-{range_key}.csv'

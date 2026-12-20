@@ -517,9 +517,17 @@ def test_discovery_without_port_checks_runtime_apis(client, remote_transport):
 
 
 @pytest.mark.parametrize('address', ['http://worker.test', 'https://worker.test', 'http://[::1]'])
-def test_discovery_accepts_hostnames_and_ipv6(client, remote_transport, address):
+def test_discovery_accepts_hostnames_and_ipv6(client, remote_transport, monkeypatch, address):
+    if '[::1]' in address:
+        monkeypatch.setenv('GCC_ALLOW_LOOPBACK_CONNECTIONS', 'true')
     response = client.post('/api/connections/test', json={'url': address})
     assert response.json()['ok']
+
+
+@pytest.mark.parametrize('url', ['http://127.0.0.1', 'http://[::1]', 'http://localhost', 'http://169.254.169.254'])
+def test_discovery_rejects_loopback_and_cloud_metadata_by_default(client, monkeypatch, url):
+    monkeypatch.delenv('GCC_ALLOW_LOOPBACK_CONNECTIONS', raising=False)
+    assert client.post('/api/connections/test', json={'url': url}).status_code == 422
 
 
 def test_discovery_explicit_custom_port(client, remote_transport):
@@ -918,3 +926,69 @@ def test_comfyui_inference_job_and_load_options_via_central_api(client):
     assert load_res.status_code == 201, load_res.text
     assert load_res.json()['parameters']['weight_dtype'] == 'fp8_e4m3fn_fast'
     assert 'fp8_e4m3fn_fast' in load_res.json()['name']
+
+
+def test_remote_scan_without_agent_and_no_heartbeat_duplicates(client, monkeypatch):
+    import json
+    from app import db, ssh_setup
+    from app.models import HardwareSample, Node, PowerSample
+    from unittest.mock import MagicMock
+
+    monkeypatch.setattr(db, 'Session', main.Session)
+    transport = MagicMock()
+    monkeypatch.setattr(ssh_setup.ssh_runtime, 'active_transport', lambda host: transport)
+    with main.Session.begin() as session:
+        for host in ('one', 'two'):
+            session.add(Node(id=host, name=host, mode='host', connection_host=host,
+                             metrics={'remote': True, 'gpus': []}))
+    hardware = {'cpu': 'CPU', 'cpu_percent': 23, 'disk_percent': 43,
+                'gpus': [{'name': 'GPU', 'index': 0, 'power_w': 45, 'fan_speed_pct': 35}]}
+    for host in ('one', 'two'):
+        ssh_setup.update_inventory(host, dict(hardware=hardware, units=[], other_models={}), None)
+    monkeypatch.setattr(ssh_setup, 'run', lambda *a, **kw: [json.dumps(hardware)])
+    ssh_setup.refresh_hardware('one')
+    for _ in range(2):
+        response = client.put('/api/agent/nodes/one', headers=AUTH, json={
+            'name': 'one', 'mode': 'host', 'metrics': {'remote': True, 'gpus': []}})
+        assert response.status_code == 200
+    nodes = client.get('/api/nodes').json()
+    assert all(n['metrics']['gpus'][0]['fan_speed_pct'] == 35 for n in nodes)
+    analytics = client.get('/api/hardware/analytics').json()
+    assert {h['node_id'] for h in analytics['host_profiles']} == {'one', 'two'}
+    ssh_setup.record_hardware_error('one', 'unreachable')
+    failed = client.get('/api/nodes').json()[0]['metrics']
+    assert failed['gpus'] == [] and failed['ssh_inventory']['hardware']['gpus'] == []
+    with main.Session() as session:
+        for model in (HardwareSample, PowerSample):
+            assert session.query(model).filter_by(node_id='one').count() == 2
+            assert session.query(model).filter_by(node_id='two').count() == 1
+
+
+@pytest.mark.parametrize('kind', ['legacy', 'stream', 'unconfirmed'])
+def test_lmstudio_timeout_recovery_on_idle_claim(client, kind):
+    register_host(client)
+    new_job(client, model='lmstudio:test', prompt='first')
+    job = claim(client, 'host')
+    next_job = new_job(client, model='lmstudio:test', prompt='next')
+    message = 'LM Studio 超過執行時間，保留工作槽。' if kind == 'legacy' else 'unknown'
+    phase = 'lmstudio_stream_timeout' if kind == 'stream' else 'generating'
+    assert report(client, job, status='unknown', message=message, runtime_state={'phase': phase}).is_success
+    assert claim(client, 'host') is None
+    with main.Session.begin() as db:
+        db.get(Job, job['id']).lease_until = now() - timedelta(seconds=1)
+    picked = claim(client, 'host')
+    if kind == 'unconfirmed':
+        assert picked is None
+        return
+    assert picked['id'] == next_job['id']
+    with main.Session() as db:
+        old = db.get(Job, job['id'])
+        assert old.status == 'failed' and old.finished_at and not old.lease_until
+
+
+def test_lmstudio_off_translated_only_for_worker(client):
+    register_host(client)
+    job = new_job(client, model='lmstudio:test', prompt='Hi', reasoning_effort='off')
+    assert claim(client, 'host')['parameters']['reasoning_effort'] == 'none'
+    with main.Session() as db:
+        assert db.get(Job, job['id']).parameters['reasoning_effort'] == 'off'

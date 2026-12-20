@@ -25,6 +25,8 @@ from app.db import Base, engine
 
 AGENT_TOKEN = 'ext-api-test-agent-token'
 AGENT_HEADERS = {'X-Agent-Token': AGENT_TOKEN}
+INTERNAL_MCP_SECRET = 'mcp-internal-test-secret'
+INTERNAL_MCP_HEADERS = {'X-GCC-Internal-Token': INTERNAL_MCP_SECRET}
 
 
 def _make_png(width: int = 16, height: int = 12) -> bytes:
@@ -53,6 +55,7 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setenv('GCC_ARTIFACTS_DIR', str(tmp_path))
     monkeypatch.setenv('ENABLE_REMOTE_WORKERS', 'false')
     monkeypatch.setenv('AGENT_TOKEN', AGENT_TOKEN)
+    monkeypatch.setenv('MCP_INTERNAL_SECRET', INTERNAL_MCP_SECRET)
     monkeypatch.setenv('ENABLE_DEMO', 'true')
     monkeypatch.delenv('MCP_API_KEY', raising=False)
     monkeypatch.delenv('EXTERNAL_API_KEY', raising=False)
@@ -60,7 +63,7 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setenv('EXTERNAL_API_REQUIRE_AUTH', 'false')
     monkeypatch.setenv('MCP_DEFAULT_ROLE', 'admin')
     monkeypatch.setenv('EXTERNAL_API_DEFAULT_ROLE', 'admin')
-    monkeypatch.delenv('GCC_WEBHOOK_BLOCK_PRIVATE', raising=False)
+    monkeypatch.setenv('GCC_WEBHOOK_BLOCK_PRIVATE', 'false')
 
     with TestClient(main.app) as client:
         yield client, tmp_path
@@ -221,8 +224,11 @@ def test_unified_auth_scopes_rbac_and_source_locking(env):
     assert client.get('/api/v1/models', headers={'Authorization': f"Bearer {api_only['token']}"}).status_code == 200
     assert client.get('/v1/models', headers={'X-API-Key': api_only['token']}).status_code == 200
 
+    # AGENT_TOKEN is strictly rejected on /api/mcp/tokens/verify (401)
+    assert client.post('/api/mcp/tokens/verify', headers=AGENT_HEADERS, json={'token': api_only['token']}).status_code == 401
+
     # Rejected by MCP verify with reason == 'protocol_not_allowed'
-    mcp_v = client.post('/api/mcp/tokens/verify', headers=AGENT_HEADERS, json={'token': api_only['token']})
+    mcp_v = client.post('/api/mcp/tokens/verify', headers=INTERNAL_MCP_HEADERS, json={'token': api_only['token']})
     assert mcp_v.status_code == 200
     assert mcp_v.json()['valid'] is False
     assert mcp_v.json()['reason'] == 'protocol_not_allowed'
@@ -235,7 +241,7 @@ def test_unified_auth_scopes_rbac_and_source_locking(env):
     }).json()
     assert mcp_only['token'].startswith('gcc_mcp_')
     assert mcp_only['source_tag'] == 'mcp:claude-desktop'
-    mcp_v_ok = client.post('/api/mcp/tokens/verify', headers=AGENT_HEADERS, json={'token': mcp_only['token']}).json()
+    mcp_v_ok = client.post('/api/mcp/tokens/verify', headers=INTERNAL_MCP_HEADERS, json={'token': mcp_only['token']}).json()
     assert mcp_v_ok['valid'] is True
     assert mcp_v_ok['allowed_apis'] == ['mcp']
     assert client.get('/v1/models', headers={'Authorization': f"Bearer {mcp_only['token']}"}).status_code == 403
@@ -247,7 +253,7 @@ def test_unified_auth_scopes_rbac_and_source_locking(env):
         'role': 'read',
         'allowed_apis': ['mcp', 'api'],
     }).json()
-    assert client.post('/api/mcp/tokens/verify', headers=AGENT_HEADERS, json={'token': dual['token']}).json()['valid'] is True
+    assert client.post('/api/mcp/tokens/verify', headers=INTERNAL_MCP_HEADERS, json={'token': dual['token']}).json()['valid'] is True
     assert client.get('/v1/models', headers={'Authorization': f"Bearer {dual['token']}"}).status_code == 200
     assert client.get('/api/v1/models', headers={'Authorization': f"Bearer {dual['token']}"}).status_code == 200
 
@@ -923,6 +929,16 @@ def test_webhook_secret_redaction_and_delivery_hooks(env, monkeypatch):
     assert sent_json['event'] == 'job.completed'
     assert sent_json['job_id'] == job1_id
     assert 'webhook_secret' not in req.content.decode('utf-8')
+
+
+def test_webhook_ssrf_blocks_private_loopback_and_dns_errors(monkeypatch):
+    monkeypatch.setenv('GCC_WEBHOOK_BLOCK_PRIVATE', 'true')
+    for bad in ('http://127.0.0.1/hook', 'http://10.0.0.5/hook', 'http://100.64.0.1/hook', 'http://[::ffff:127.0.0.1]/hook'):
+        with pytest.raises(ValueError):
+            webhooks.validate_webhook_url(bad)
+    monkeypatch.setattr(webhooks.socket, 'getaddrinfo', lambda *a, **kw: (_ for _ in ()).throw(OSError('dns fail')))
+    with pytest.raises(ValueError):
+        webhooks.validate_webhook_url('https://hooks.example.invalid/hook')
 
 
 # ---------------------------------------------------------------------------
