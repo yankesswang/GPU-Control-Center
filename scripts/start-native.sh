@@ -13,20 +13,52 @@ run=$state/run
 logs=$state/logs
 mkdir -p "$run" "$logs"
 
+umask 077
 if [[ ! -f .env ]]; then
-  umask 077
   cp .env.example .env
-  python3 - <<'PY'
-from pathlib import Path
-import secrets
-p = Path('.env')
-p.write_text(p.read_text().replace('replace-with-random-password', secrets.token_hex(24)).replace('replace-with-random-agent-token', secrets.token_hex(32)))
-PY
-  umask 022
 fi
+python3 - <<'PY'
+from pathlib import Path
+import os
+import re
+import secrets
+
+p = Path('.env')
+text = p.read_text(encoding='utf-8')
+updated = text.replace('replace-with-random-password', secrets.token_hex(24)).replace('replace-with-random-agent-token', secrets.token_hex(32))
+
+lines = updated.splitlines()
+needed = {
+    'WEB_AUTH_SECRET': secrets.token_hex(32),
+    'HOST_AUTH_SECRET': secrets.token_hex(32),
+    'MCP_INTERNAL_SECRET': secrets.token_hex(32),
+}
+found = {}
+for idx, line in enumerate(lines):
+    m = re.match(r'^([A-Z0-9_]+)=(.*)$', line)
+    if m and m.group(1) in needed:
+        key, val = m.group(1), m.group(2).strip().strip('"').strip("'")
+        found[key] = (idx, val)
+
+for key, generated in needed.items():
+    if key in found:
+        idx, val = found[key]
+        if not val or val.startswith('replace-with-'):
+            lines[idx] = f'{key}={generated}'
+    else:
+        lines.append(f'{key}={generated}')
+
+out = '\n'.join(lines) + '\n'
+if out != text:
+    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w', encoding='utf-8') as f:
+        f.write(out)
+PY
+umask 022
 set -a; source .env; set +a
 WEB_PORT=${WEB_PORT:-5180} API_PORT=${API_PORT:-8088} DB_PORT=${DB_PORT:-5440} MCP_PORT=${MCP_PORT:-8090}
 export REMOTE_WORKER_API_URL=${REMOTE_WORKER_API_URL:-http://127.0.0.1:$API_PORT}
+export TRUSTED_PROXIES=${TRUSTED_PROXIES:-127.0.0.1,::1}
 POSTGRES_DB=${POSTGRES_DB:-inference} POSTGRES_USER=${POSTGRES_USER:-inference}
 
 # --- one-time toolchain setup ---------------------------------------------
@@ -89,18 +121,22 @@ fi
 
 # --- PostgreSQL ------------------------------------------------------------
 if [[ ! -f $pgdata/PG_VERSION ]]; then
-  pwfile=$(mktemp); printf '%s' "$POSTGRES_PASSWORD" >"$pwfile"
+  pwfile=$(mktemp)
+  trap 'rm -f "${pwfile:-}"' EXIT
+  chmod 600 "$pwfile"
+  printf '%s' "$POSTGRES_PASSWORD" >"$pwfile"
   initdb -D "$pgdata" -U "$POSTGRES_USER" --pwfile="$pwfile" --auth=scram-sha-256 -E UTF8 >"$logs/initdb.log"
   rm -f "$pwfile"
+  trap - EXIT
 fi
 if ! pg_ctl -D "$pgdata" status >/dev/null 2>&1; then
   pg_ctl -D "$pgdata" -l "$logs/postgres.log" -w -t 30 \
     -o "-p $DB_PORT -c listen_addresses=127.0.0.1 -k $run" start
 fi
 export PGPASSWORD=$POSTGRES_PASSWORD
-if ! psql -h 127.0.0.1 -p "$DB_PORT" -U "$POSTGRES_USER" -d postgres -tAc \
-     "select 1 from pg_database where datname='$POSTGRES_DB'" | grep -q 1; then
-  createdb -h 127.0.0.1 -p "$DB_PORT" -U "$POSTGRES_USER" "$POSTGRES_DB"
+if ! psql -h 127.0.0.1 -p "$DB_PORT" -U "$POSTGRES_USER" -d postgres -v dbname="$POSTGRES_DB" -tA \
+     <<<"SELECT 1 FROM pg_database WHERE datname = :'dbname';" | grep -qx '1'; then
+  createdb -h 127.0.0.1 -p "$DB_PORT" -U "$POSTGRES_USER" -- "$POSTGRES_DB"
 fi
 unset PGPASSWORD
 

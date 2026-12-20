@@ -41,9 +41,17 @@ def _sanitize_model_path(raw_path: str) -> tuple[str, str | None]:
         rel = norm[idx + len('/models/'):].lstrip('/')
         if '/' in rel:
             folder, rest = rel.split('/', 1)
-            if rest and '..' not in rest.split('/'):
+            if (
+                folder
+                and folder not in ('.', '..')
+                and rest
+                and not any(part in ('', '.', '..') for part in rest.split('/'))
+            ):
                 return rest[:180], folder
-    return os.path.basename(norm)[:180], None
+    base = os.path.basename(norm)
+    if base in ('', '.', '..'):
+        return '', None
+    return base[:180], None
 
 
 def _infer_role(fn_name: str, folder: str | None, model_class: str) -> str:
@@ -124,9 +132,12 @@ def collect_loaded_models_snapshot() -> dict:
                 gpu_index = None
             is_cpu = bool(mm.is_device_cpu(device)) if device is not None else True
 
-            total_bytes = max(0, int(loaded_model.model_memory()))
-            vram_bytes = 0 if is_cpu else max(0, int(loaded_model.model_loaded_memory()))
-            offloaded_bytes = max(0, int(loaded_model.model_offloaded_memory()))
+            total_bytes = max(0, int(loaded_model.model_memory())) if hasattr(loaded_model, 'model_memory') else 0
+            vram_bytes = 0 if is_cpu else (max(0, int(loaded_model.model_loaded_memory())) if hasattr(loaded_model, 'model_loaded_memory') else 0)
+            if hasattr(loaded_model, 'model_offloaded_memory'):
+                offloaded_bytes = max(0, int(loaded_model.model_offloaded_memory()))
+            else:
+                offloaded_bytes = max(0, total_bytes - vram_bytes)
             ram_bytes = max(0, int(patcher.loaded_ram_size())) if hasattr(patcher, 'loaded_ram_size') else 0
             is_dynamic = bool(patcher.is_dynamic()) if hasattr(patcher, 'is_dynamic') else False
             currently_used = bool(getattr(loaded_model, 'currently_used', False))

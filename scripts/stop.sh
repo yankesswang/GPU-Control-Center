@@ -1,17 +1,23 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-# Native development: reload just the API without touching PostgreSQL or workers.
-if [[ ${1:-} == --native-api ]]; then
-  pidfile=${GCC_NATIVE_HOME:-$HOME/.local/share/gpu-control-center}/run/api.pid
+# Native development: reload the API or host agent without stopping PostgreSQL.
+if [[ ${1:-} == --native-api || ${1:-} == --native-agent ]]; then
+  service=${1#--native-}
+  pidfile=${GCC_NATIVE_HOME:-$HOME/.local/share/gpu-control-center}/run/$service.pid
   [[ -f $pidfile ]] || exit 0
   pid=$(cat "$pidfile")
   [[ $pid =~ ^[1-9][0-9]*$ ]] || exit 1
   if kill -0 "$pid" 2>/dev/null; then
-    [[ $(ps -p "$pid" -o command=) == "$PWD/backend/.venv/bin/python -m uvicorn app.main:app "* ]] || exit 1
+    command_line=$(ps -p "$pid" -o command=)
+    if [[ $service == agent ]]; then
+      [[ $command_line == "$PWD/backend/.venv/bin/python -m app.agent --mode host" ]] || exit 1
+    else
+      [[ $command_line == "$PWD/backend/.venv/bin/python -m uvicorn app.main:app "* ]] || exit 1
+    fi
     kill -INT "$pid"
     for _ in {1..100}; do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
-    if kill -0 "$pid" 2>/dev/null; then echo "API still shutting down"; exit 1; fi
+    if kill -0 "$pid" 2>/dev/null; then echo "$service still shutting down"; exit 1; fi
   fi
   rm -f "$pidfile"
   exit 0
