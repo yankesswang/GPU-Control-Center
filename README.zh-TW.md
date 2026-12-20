@@ -224,7 +224,10 @@ COMFYUI_URL=http://127.0.0.1:8188
 ```
 
 #### 新增其他運算主機
-- **新增裝置**：在本機控制台開啟「運算總覽 → 新增裝置」，輸入主機名稱、區網 IPv4、帳號和密碼，按「建立連線」（SSH 連接埠 22）。與主機端核對指紋後登入，系統會辨識 Linux systemd、Windows 服務或 macOS launchd。選擇「啟動」可啟動已註冊且名稱受支援的服務，例如 ollama、comfyui。Linux 系統服務在一般啟動失敗時會嘗試 `sudo -n`，不會傳送密碼給 sudo。驗證成功就以指定名稱新增主機。模型服務可連線前，主機顯示離線且不接任務。SSH 密碼不保存。遠端控制台需要 HTTPS 和控制台登入。
+- **單機安裝、集中監控**：只需在中央主機安裝 GPU Control Center。逐台透過「新增裝置」連線並完成 SSH 偵測，既有主機可從「管理應用」登入。中央端會在 SSH 連線期間定期讀取硬體，將每次成功掃描寫入歷史紀錄。有 GPU 功率讀值時才記錄用電。遠端不需安裝 GCC Agent，也不必啟動模型服務。只加入模型 API 的主機只能回報服務狀態。
+  - Linux 需有 Python 3，Windows 使用 PowerShell 和 CIM。NVIDIA 詳細指標需能執行 `nvidia-smi`。macOS 使用系統工具讀取主機負載和可用的 Apple GPU 使用率。感測器未提供的數值會留空。
+  - 未儲存登入的 SSH 連線有效期為 30 分鐘。在 macOS 中央主機可選擇記住登入，透過鑰匙圈自動重連。掃描失敗或超過 60 秒沒有更新時，舊讀值不再作為即時資料。
+- **新增裝置**：在本機控制台開啟「運算總覽 → 新增裝置」，輸入主機名稱、區網 IPv4、帳號和密碼，按「建立連線」（SSH 連接埠 22）。與主機端核對指紋後登入，系統會辨識 Linux systemd、Windows 服務或 macOS launchd。選擇「啟動」可啟動已註冊且名稱受支援的服務，例如 ollama、comfyui。Linux 系統服務在一般啟動失敗時會嘗試 `sudo -n`，不會傳送密碼給 sudo。驗證成功就以指定名稱新增主機。主機連線狀態與可執行的模型服務分開判斷。預設不保存 SSH 密碼。遠端控制台需要 HTTPS 和控制台登入。
 - **混合機隊／遠端原生 Host Agent（含完整 GPU／統一記憶體／功耗監控）**：透過 SSH Tunnel 或 Tailscale 指向中央 API，即可把 Linux、macOS Apple Silicon（如 Mac Studio）或 Windows RTX 工作站納入同一機隊：
   ```bash
   ssh -N -L 8088:127.0.0.1:8088 使用者@中央主機
