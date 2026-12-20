@@ -49,12 +49,13 @@ router = APIRouter()
 
 TERMINAL_STATUSES = frozenset({'completed', 'failed', 'cancelled', 'unknown'})
 VALID_SLA_CLASSES = frozenset({'realtime', 'interactive', 'standard', 'batch', 'background'})
-TEXT_RUNTIMES = frozenset({'lmstudio', 'ollama', 'vllm', 'llamacpp'})
+TEXT_RUNTIMES = frozenset({'lmstudio', 'ollama', 'vllm', 'llamacpp', 'mlx'})
 RUNTIME_SORT_ORDER: dict[str, int] = {
     'lmstudio': 0,
     'ollama': 1,
     'vllm': 2,
     'llamacpp': 3,
+    'mlx': 4,
     'comfyui': 4,
     'demo': 5,
 }
@@ -259,7 +260,7 @@ def _online_nodes_snapshot() -> tuple[list[Node], dict[str, str]]:
         metrics = n.metrics if isinstance(n.metrics, dict) else {}
         if n.connection_host and not any(
             isinstance(metrics.get(p), dict) and metrics[p].get('status') == 'online'
-            for p in ('lmstudio', 'ollama', 'comfyui', 'vllm', 'llamacpp')
+            for p in ('lmstudio', 'ollama', 'comfyui', 'vllm', 'llamacpp', 'mlx')
         ):
             continue
         online_nodes.append(n)
@@ -1482,7 +1483,7 @@ def api_v1_info(caller: ApiCaller = Depends(require_api_role('read'))):
 
 @router.get('/api/v1/models', tags=['External API v1'])
 def api_v1_models(
-    runtime: Literal['ollama', 'lmstudio', 'comfyui', 'vllm', 'llamacpp', 'demo'] | None = None,
+    runtime: Literal['ollama', 'lmstudio', 'comfyui', 'vllm', 'llamacpp', 'mlx', 'demo'] | None = None,
     model_type: str | None = None,
     only_available: bool = False,
     include_hidden: bool = False,

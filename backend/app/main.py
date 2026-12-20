@@ -75,7 +75,7 @@ from .host_auth import (
 )
 from .metrics import PROMETHEUS_CONTENT_TYPE, render_prometheus_metrics, verify_metrics_access
 from .remote_connections import supervise_remote_connections
-from . import web_auth
+from . import web_auth, ssh_setup
 from sqlalchemy.exc import IntegrityError
 
 ACTIVE = ('running', 'cancelling', 'unknown')
@@ -110,7 +110,7 @@ def node_dict(node, request: Request | None = None):
     data['auth_unlocked'] = expires_at is not None
     data['auth_unlock_expires_at'] = expires_at
     data['status'] = 'offline' if node.last_seen < now() - timedelta(seconds=20) else ('maintenance' if node.maintenance else 'online')
-    if node.connection_host and not any(node.metrics.get(p, {}).get('status') == 'online' for p in ('lmstudio', 'ollama', 'comfyui', 'vllm', 'llamacpp')):
+    if node.connection_host and not node.metrics.get('ssh_online') and not any(node.metrics.get(p, {}).get('status') == 'online' for p in ('lmstudio', 'ollama', 'comfyui', 'vllm', 'llamacpp', 'mlx')):
         data['status'] = 'offline'
     return data
 
@@ -155,6 +155,7 @@ async def lifespan(app):
 
 app = FastAPI(title='GPU Control Center', version='0.1.0', lifespan=lifespan)
 app.add_middleware(web_auth.WebAuthMiddleware)
+app.include_router(ssh_setup.router)
 
 
 def agent_auth(x_agent_token: str = Header(default='')):
@@ -294,7 +295,7 @@ class SchedulerSimulateInput(BaseModel):
 class ModelSpec(BaseModel):
     id: str = Field(min_length=1, max_length=100)
     name: str = Field(min_length=1, max_length=100)
-    runtime: Literal['ollama', 'lmstudio', 'comfyui', 'vllm', 'llamacpp']
+    runtime: Literal['ollama', 'lmstudio', 'comfyui', 'vllm', 'llamacpp', 'mlx']
     model_type: str = Field(default='llm', max_length=30)
     runtime_model: str = Field(min_length=1, max_length=90)
     capability: str = Field(min_length=1, max_length=100)
@@ -316,7 +317,7 @@ class Maintenance(BaseModel):
 
 
 class RuntimePreference(BaseModel):
-    runtime: Literal['lmstudio', 'ollama', 'vllm', 'llamacpp']
+    runtime: Literal['lmstudio', 'ollama', 'vllm', 'llamacpp', 'mlx']
 
 
 class ModelAliasUpdate(BaseModel):
@@ -604,6 +605,28 @@ async def test_connection(body: ConnectionInput):
     return await discover_services(body.url)
 
 
+@app.post('/api/connections/ssh/register', dependencies=[Depends(ssh_setup.guard)])
+def register_ssh_host(body: ssh_setup.Registration, request: Request):
+    # Authenticate before looking up any existing host. Never persist SSH secrets.
+    host = ssh_setup.connect(body, request)
+    with Session.begin() as db:
+        existing = db.scalar(select(Node).where(Node.connection_host == host))
+        if existing:
+            return {'id': existing.id, 'name': existing.name, 'created': False}
+        node = Node(id=host, name=body.name or host, mode='host', connection_host=host,
+                    connection_services={}, metrics={'remote': True, 'simulated': False, 'gpus': []})
+        try:
+            with db.begin_nested():
+                db.add(node)
+                db.flush()
+        except IntegrityError:
+            existing = db.scalar(select(Node).where(Node.connection_host == host))
+            if existing:
+                return {'id': existing.id, 'name': existing.name, 'created': False}
+            raise HTTPException(409, '此 IP 已被其他主機用作名稱。') from None
+        return {'id': node.id, 'name': node.name, 'created': True}
+
+
 @app.post('/api/connections', status_code=201)
 async def add_connection(body: AddConnectionInput, request: Request):
     discovered = await discover_services(body.url)
@@ -620,7 +643,7 @@ async def add_connection(body: AddConnectionInput, request: Request):
                 raise HTTPException(409, '此主機名稱或位址已加入。')
             password_hash = hash_password(body.password) if body.password else None
             default_rt = next(
-                (p for p in ('lmstudio', 'ollama', 'vllm', 'llamacpp') if p in services),
+                (p for p in ('lmstudio', 'ollama', 'vllm', 'llamacpp', 'mlx') if p in services),
                 'lmstudio',
             )
             node = Node(id=body.name, name=body.name, mode='host', connection_host=host,
@@ -725,7 +748,7 @@ def default_runtime(node_id: str, body: RuntimePreference, request: Request):
 @app.patch('/api/nodes/{node_id}/model-aliases')
 def update_model_alias(node_id: str, body: ModelAliasUpdate, request: Request):
     provider = body.model.split(':', 1)[0] if ':' in body.model else ''
-    if provider not in ('ollama', 'lmstudio', 'comfyui', 'vllm', 'llamacpp') or not body.model.split(':', 1)[1].strip():
+    if provider not in ('ollama', 'lmstudio', 'comfyui', 'vllm', 'llamacpp', 'mlx') or not body.model.split(':', 1)[1].strip():
         raise HTTPException(422, 'Unsupported model identifier')
     with Session.begin() as db:
         node = db.get(Node, node_id, with_for_update=True)
@@ -747,7 +770,7 @@ def update_hidden_models(node_id: str, body: HiddenModelsUpdate, request: Reques
         if not isinstance(mid, str) or len(mid) > 100 or ':' not in mid:
             return False
         provider, rest = mid.split(':', 1)
-        return provider in ('ollama', 'lmstudio', 'comfyui', 'vllm', 'llamacpp') and bool(rest.strip())
+        return provider in ('ollama', 'lmstudio', 'comfyui', 'vllm', 'llamacpp', 'mlx') and bool(rest.strip())
 
     if any(not valid_model_id(m) for m in body.hide + body.unhide):
         raise HTTPException(422, 'Unsupported model identifier')
@@ -790,7 +813,7 @@ def model_action(node_id: str, body: ModelAction, request: Request):
                 400,
                 'vLLM and llama-server manage model lifecycle at server startup; dynamic load/unload is not supported (vLLM 與 llama-server 於啟動時管理模型，不支援動態載入/卸載)。',
             )
-        if provider not in ('ollama', 'lmstudio', 'comfyui'):
+        if provider not in ('ollama', 'lmstudio', 'comfyui', 'mlx'):
             raise HTTPException(422, 'Unsupported runtime')
         if node.mode != 'host' or provider + '.model_control' not in node.capabilities:
             raise HTTPException(409, '請更新主機 Agent 以支援模型載入與卸載。')
@@ -816,6 +839,8 @@ def model_action(node_id: str, body: ModelAction, request: Request):
         if body.gpu_indices is not None:
             if body.action != 'load':
                 raise HTTPException(422, '只有載入模型時可以指定 GPU。')
+            if provider == 'mlx':
+                raise HTTPException(422, 'MLX 使用統一記憶體，無法指定 GPU。')
             if provider == 'ollama':
                 raise HTTPException(422, 'Ollama 目前的連線方式不支援逐模型指定 GPU。')
             if provider == 'comfyui':
@@ -903,7 +928,7 @@ def create_job(body: JobInput):
     else:
         if body.model not in catalog:
             raise HTTPException(422, 'Unknown model; select one from /api/models')
-        if catalog[body.model].get('runtime') not in ('demo', 'ollama', 'lmstudio', 'vllm', 'llamacpp'):
+        if catalog[body.model].get('runtime') not in ('demo', 'ollama', 'lmstudio', 'vllm', 'llamacpp', 'mlx'):
             raise HTTPException(422, 'Unsupported runtime for text inference')
         if catalog[body.model].get('model_type', 'llm') != 'llm':
             raise HTTPException(422, '此模型不支援文字推論，僅提供載入與卸載。')
@@ -1138,6 +1163,17 @@ def heartbeat(node_id: str, body: Heartbeat):
             raise HTTPException(409, '主機識別名稱已由另一種連線方式使用。')
         ts = now()
         values = dict(id=node_id, **body.model_dump(), last_seen=ts, maintenance=False)
+        if existing and existing.connection_host:
+            # Keep historical names separate from inference capabilities and live placement.
+            values['metrics']['ssh_remembered'] = bool(existing.metrics.get('ssh_remembered'))
+            if 'ssh_inventory' in existing.metrics:
+                values['metrics']['ssh_inventory'] = existing.metrics['ssh_inventory']
+            snapshot = existing.metrics.get('lmstudio_snapshot')
+            if body.metrics.get('lmstudio', {}).get('status') == 'online':
+                snapshot = {'source': 'API', 'at': ts.isoformat(),
+                            'names': [m.name for m in body.model_catalog if m.runtime == 'lmstudio']}
+            if snapshot:
+                values['metrics']['lmstudio_snapshot'] = snapshot
         update = {k: v for k, v in values.items() if k not in ('id', 'maintenance')}
         db.execute(insert(Node).values(**values).on_conflict_do_update(index_elements=['id'], set_=update))
         record_power_sample(db, node_id=node_id, node_name=body.name, mode=body.mode, metrics=body.metrics, recorded_at=ts)

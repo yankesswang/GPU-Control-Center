@@ -1,3 +1,5 @@
+import { RemoteModels } from './RemoteModels';
+import { ModelActivity } from './ModelActivity';
 import {useEffect, useMemo, useState} from 'react';
 import {
   CheckSquare, CircleNotch, Database, DotsSixVertical, DownloadSimple, Eject, Eye, EyeSlash, FunnelSimple, LockSimple, MagnifyingGlass, SlidersHorizontal, Star, WarningCircle, X,
@@ -89,13 +91,14 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
   const baseProvider: LlmRuntime = providerOverride || (node.default_runtime as LlmRuntime) || 'lmstudio';
   const provider: LlmRuntime = localProvider || baseProvider;
   const runtime=node.metrics[provider];
-  const isServerManaged = provider === 'vllm' || provider === 'llamacpp';
+  const isServerManaged = (provider === 'mlx' && !node.capabilities.includes('mlx.model_control')) || provider === 'vllm' || provider === 'llamacpp';
   const isDirectLlama = provider==='lmstudio' && runtime?.backend==='direct_llama';
   const isDiskOnly = provider==='lmstudio' && runtime?.backend==='disk_only';
   const providerName = provider==='lmstudio'
     ? (isDirectLlama ? t('LM Studio（直載）', 'LM Studio (Direct)') : 'LM Studio')
     : provider==='ollama'
       ? 'Ollama'
+      : provider==='mlx' ? 'MLX'
       : provider==='vllm'
         ? 'vLLM'
         : 'llama.cpp';
@@ -218,13 +221,20 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
   const hiddenCount = hiddenModelsList.length;
 
   const vllmOnline = node.metrics.vllm?.status === 'online' || node.metrics.vllm?.loaded_models_status === 'online';
+  const mlxOnline = node.metrics.mlx?.status === 'online' || node.metrics.mlx?.loaded_models_status === 'online';
   const llamacppOnline = node.metrics.llamacpp?.status === 'online' || node.metrics.llamacpp?.loaded_models_status === 'online';
   const vllmCatalogCount = (node.model_catalog || []).filter(m => m.runtime === 'vllm').length;
+  const mlxCatalogCount = (node.model_catalog || []).filter(m => m.runtime === 'mlx').length;
   const llamacppCatalogCount = (node.model_catalog || []).filter(m => m.runtime === 'llamacpp').length;
   const vllmLoadedCount = vllmOnline
     ? (Array.isArray(node.metrics.vllm?.loaded_models) && node.metrics.vllm.loaded_models.length > 0
       ? node.metrics.vllm.loaded_models.length
       : (vllmCatalogCount || node.metrics.vllm?.models || 0))
+    : null;
+  const mlxLoadedCount = mlxOnline
+    ? (Array.isArray(node.metrics.mlx?.loaded_models)
+      ? node.metrics.mlx.loaded_models.length
+      : (mlxCatalogCount || node.metrics.mlx?.models || 0))
     : null;
   const llamacppLoadedCount = llamacppOnline
     ? (Array.isArray(node.metrics.llamacpp?.loaded_models) && node.metrics.llamacpp.loaded_models.length > 0
@@ -232,6 +242,7 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
       : (llamacppCatalogCount || node.metrics.llamacpp?.models || 0))
     : null;
   const hasVllm = vllmOnline || vllmCatalogCount > 0 || provider === 'vllm';
+  const hasMlx = mlxOnline || mlxCatalogCount > 0 || provider === 'mlx';
   const hasLlamaCpp = llamacppOnline || llamacppCatalogCount > 0 || provider === 'llamacpp';
 
   const runtimes: {id:LlmRuntime; label:string; online:boolean; loaded:number | null; serverManaged?:boolean}[] = [
@@ -256,6 +267,13 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
       loaded: vllmLoadedCount,
       serverManaged: true,
     }] : []),
+    ...(hasMlx ? [{
+      id: 'mlx' as const,
+      label: 'MLX',
+      online: mlxOnline,
+      loaded: mlxLoadedCount,
+      serverManaged: !node.capabilities.includes('mlx.model_control'),
+    }] : []),
     ...(hasLlamaCpp ? [{
       id: 'llamacpp' as const,
       label: 'llama.cpp',
@@ -273,7 +291,7 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
         text: active.status==='unknown'
           ? t('上次操作狀態待確認，已保留主機工作槽。', 'Previous operation state unconfirmed; host slot reserved.')
           : active.parameters.model_action
-            ? t(`${active.name}：${active.status==='queued' ? '等待 Agent 派送' : '正在處理，請稍候'}。`, `${active.name}: ${active.status==='queued' ? 'waiting for agent dispatch' : 'in progress, please wait'}.`)
+            ? <ModelActivity key={active.id} job={active} node={node}/>
             : t('主機正在執行推論，完成後即可操作模型。', 'Host is running inference; model controls unlock after completion.'),
       }
     : syncing
@@ -368,7 +386,7 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
           ) : resident ? (
             <div className="gcc-clean-row-sub">
               <span className="is-live">{t('已載入', 'Loaded')}</span>
-              <span>{formatObserved(resident)}</span>
+              <span>{provider==='mlx' && gpus.some(g => g.unified_memory) ? t('統一記憶體', 'Unified memory') : formatObserved(resident)}</span>
               {provider==='ollama' && <span>{size(resident.vram_bytes)}</span>}
               {provider==='lmstudio' && canPickGpu && <span>{formatConfigured(resident.configured_placement)}</span>}
               {provider==='lmstudio' && formatLoadConfigSummary(resident.load_config).map(tag => (
@@ -457,7 +475,7 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
             aria-label={t(`卸載 ${model.displayName}`, `Unload ${model.displayName}`)}
             onClick={()=>onAction(node, model.id, 'unload')}
           >
-            {operation==='unload' ? <CircleNotch size={14} className="gcc-spin"/> : <Eject size={14}/>}
+            <Eject size={14}/>
             {operation==='unload' ? t('卸載中', 'Unloading') : t('卸載', 'Unload')}
           </button>}
         </> : <button
@@ -467,7 +485,7 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
           aria-label={`${resident ? t('卸載', 'Unload') : t('載入', 'Load')} ${model.displayName}`}
           onClick={()=>onAction(node, model.id, resident ? 'unload' : 'load')}
         >
-          {operation ? <CircleNotch size={14} className="gcc-spin"/> : resident ? <Eject size={14}/> : <DownloadSimple size={14}/>}
+          {operation ? (operation==='load' ? <DownloadSimple size={14}/> : <Eject size={14}/>) : resident ? <Eject size={14}/> : <DownloadSimple size={14}/>}
           {operation ? (active?.status==='queued' ? t('等待中', 'Queued') : operation==='load' ? t('載入中', 'Loading') : t('卸載中', 'Unloading')) : resident ? t('卸載', 'Unload') : t('載入', 'Load')}
         </button>}
       </div>
@@ -552,7 +570,7 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
 
     {node.mode!=='demo' && hideRuntimeSwitch && !compact && (hasVllm || hasLlamaCpp) && (
       <div className="gcc-model-filter-drawer" role="group" aria-label={t('檢視其他執行器模型', 'Inspect additional runtimes')}>
-        {runtimes.filter(rt => rt.id === baseProvider || rt.id === 'vllm' || rt.id === 'llamacpp').map(rt => {
+        {runtimes.filter(rt => rt.id === baseProvider || rt.id === 'mlx' || rt.id === 'vllm' || rt.id === 'llamacpp').map(rt => {
           const activeRt = provider === rt.id;
           return <button
             key={rt.id}
@@ -630,14 +648,14 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
             {onUnlockHost && <button type="button" className="gcc-button gcc-btn-sm gcc-auth-btn is-locked" disabled={busy} onClick={()=>onUnlockHost(node)}>{t('解鎖', 'Unlock')}</button>}
           </div>}
           {statusBanner && <div role="status" className={`gcc-model-op-banner gcc-model-op-banner--${statusBanner.tone}`}>
-            {statusBanner.tone==='info' ? <CircleNotch size={15} className="gcc-spin"/> : <WarningCircle size={15}/>}
+            {statusBanner.tone==='info' ? (typeof statusBanner.text === 'string' && <CircleNotch size={15} className="gcc-spin"/>) : <WarningCircle size={15}/>}
             <span>{statusBanner.text}</span>
             {statusBanner.dismissible && <button type="button" className="gcc-icon-button gcc-banner-close" aria-label={t('關閉訊息', 'Dismiss message')} onClick={()=>setDismissedErrorId(statusBanner.id)}><X size={14}/></button>}
           </div>}
         </div>
       ) : null}
 
-      {!known && !models.size && <p className="gcc-comfy-empty-pad">{runtime?.loaded_models_status==='unavailable' || runtime?.status==='unavailable' || runtime?.status==='offline' ? t(`${providerName} 目前未連線或尚未啟動。`, `${providerName} is currently offline or not running.`) : t('等待 Agent 回報模型清單。', 'Waiting for host agent to report models.')}</p>}
+      {!known && !models.size && (provider==='lmstudio' && node.connection_host ? <RemoteModels node={node} scan/> : <p className="gcc-comfy-empty-pad">{runtime?.loaded_models_status==='unavailable' || runtime?.status==='unavailable' || runtime?.status==='offline' ? t(`${providerName} 目前未連線或尚未啟動。`, `${providerName} is currently offline or not running.`) : t('等待 Agent 回報模型清單。', 'Waiting for host agent to report models.')}</p>)}
 
       {compact ? (
         <ul className="gcc-clean-list">{visibleModels.map(renderModelRow)}</ul>

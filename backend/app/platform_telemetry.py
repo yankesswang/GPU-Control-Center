@@ -34,8 +34,16 @@ def _int_or_none(value: Any) -> int | None:
     return None
 
 
-def collect_nvidia_gpus() -> list[dict[str, Any]]:
-    """Query NVIDIA GPUs via `nvidia-smi` (works on both Linux and Windows)."""
+def _first_line(text: str | None, limit: int = 240) -> str | None:
+    for line in (text or '').splitlines():
+        cleaned = ' '.join(line.split())
+        if cleaned and cleaned.isprintable():
+            return cleaned[:limit]
+    return None
+
+
+def collect_nvidia_gpus_with_status() -> tuple[list[dict[str, Any]], str | None, bool]:
+    """Query NVIDIA GPUs via `nvidia-smi` (works on both Linux and Windows) with error details."""
     gpus: list[dict[str, Any]] = []
     query = (
         'index,uuid,name,utilization.gpu,memory.used,memory.total,temperature.gpu,'
@@ -49,8 +57,17 @@ def collect_nvidia_gpus() -> list[dict[str, Any]]:
             timeout=4,
             check=True,
         )
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return gpus
+    except subprocess.CalledProcessError as exc:
+        combined = (exc.stderr or '') + '\n' + (exc.stdout or '')
+        mismatch = 'driver/library version mismatch' in combined.lower()
+        detail = _first_line(combined) or f'nvidia-smi exited with code {exc.returncode}'
+        return gpus, detail, mismatch
+    except subprocess.TimeoutExpired:
+        return gpus, 'nvidia-smi timed out', False
+    except FileNotFoundError:
+        return gpus, 'nvidia-smi not found', False
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return gpus, _first_line(str(exc)) or type(exc).__name__, False
 
     for line in result.stdout.strip().splitlines():
         parts = [p.strip() for p in line.split(',')]
@@ -82,6 +99,15 @@ def collect_nvidia_gpus() -> list[dict[str, Any]]:
                 pstate=parts[12] if parts[12] and not parts[12].startswith('[') else None,
             )
         gpus.append(gpu_entry)
+    if not gpus:
+        detail = _first_line(result.stdout)
+        return gpus, detail, False
+    return gpus, None, False
+
+
+def collect_nvidia_gpus() -> list[dict[str, Any]]:
+    """Query NVIDIA GPUs via `nvidia-smi` (works on both Linux and Windows)."""
+    gpus, _, _ = collect_nvidia_gpus_with_status()
     return gpus
 
 
@@ -101,6 +127,8 @@ def parse_apple_displays_json(
         return []
     if not isinstance(payload, dict):
         return []
+    hardware = payload.get('SPHardwareDataType')
+    model_name = hardware[0].get('machine_name') if isinstance(hardware, list) and hardware and isinstance(hardware[0], dict) else None
     displays = payload.get('SPDisplaysDataType')
     if not isinstance(displays, list):
         return []
@@ -125,6 +153,7 @@ def parse_apple_displays_json(
                 uuid=None,
                 name=model or 'Apple Silicon GPU',
                 vendor='apple',
+                mac_model=model_name if isinstance(model_name, str) else None,
                 unified_memory=True,
                 cores=cores,
                 utilization=None,
@@ -137,29 +166,41 @@ def parse_apple_displays_json(
     return gpus
 
 
-def collect_apple_silicon_gpus(memory: Any) -> list[dict[str, Any]]:
-    """Collect Apple Silicon GPU info on macOS via `system_profiler`."""
+def collect_apple_silicon_gpus_with_status(memory: Any) -> tuple[list[dict[str, Any]], str | None]:
+    """Collect Apple Silicon GPU info on macOS via `system_profiler` with error details."""
     try:
         result = subprocess.run(
-            ['system_profiler', 'SPDisplaysDataType', '-json'],
+            ['system_profiler', 'SPDisplaysDataType', 'SPHardwareDataType', '-json'],
             capture_output=True,
             text=True,
             timeout=4,
             check=True,
         )
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return []
+    except subprocess.CalledProcessError as exc:
+        detail = _first_line((exc.stderr or '') + '\n' + (exc.stdout or ''))
+        return [], detail or f'system_profiler exited with code {exc.returncode}'
+    except subprocess.TimeoutExpired:
+        return [], 'system_profiler timed out'
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return [], _first_line(str(exc)) or type(exc).__name__
     memory_total_mb = round(memory.total / 1024**2, 1)
     memory_used_mb = round(memory.used / 1024**2, 1)
-    return parse_apple_displays_json(result.stdout, memory_total_mb, memory_used_mb)
+    return parse_apple_displays_json(result.stdout, memory_total_mb, memory_used_mb), None
+
+
+def collect_apple_silicon_gpus(memory: Any) -> list[dict[str, Any]]:
+    """Collect Apple Silicon GPU info on macOS via `system_profiler`."""
+    gpus, _ = collect_apple_silicon_gpus_with_status(memory)
+    return gpus
 
 
 def collect_host_metrics() -> dict[str, Any]:
     """Collect host CPU, memory, disk, and GPU telemetry across Linux, macOS, and Windows."""
     memory = psutil.virtual_memory()
-    gpus = collect_nvidia_gpus()
+    gpus, gpu_error, nvml_mismatch = collect_nvidia_gpus_with_status()
     if not gpus and sys.platform == 'darwin':
-        gpus = collect_apple_silicon_gpus(memory)
+        gpus, gpu_error = collect_apple_silicon_gpus_with_status(memory)
+        nvml_mismatch = False
 
     cpu_temp_c = None
     try:
@@ -196,6 +237,8 @@ def collect_host_metrics() -> dict[str, Any]:
         ram_total_gb=round(memory.total / 1024**3, 1),
         disk_percent=disk_percent,
         gpus=gpus,
+        gpu_error=gpu_error,
+        nvml_mismatch=nvml_mismatch,
         platform_os=platform.system().lower(),
         platform_arch=platform.machine().lower(),
         simulated=False,

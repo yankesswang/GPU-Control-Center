@@ -39,10 +39,11 @@
   --color-overlay: oklch(7% 0.009 215 / 0.80);
   --color-transparent: transparent;
 
-  /* Bilingual Typography Stack: Inter + Noto Sans TC + JetBrains Mono */
-  --font-display: 'Inter Variable', 'Inter', 'Noto Sans TC Variable', 'Noto Sans TC', 'Noto Sans CJK TC', 'PingFang TC', 'Microsoft JhengHei', system-ui, sans-serif;
-  --font-body: 'Inter Variable', 'Inter', 'Noto Sans TC Variable', 'Noto Sans TC', 'Noto Sans CJK TC', 'PingFang TC', 'Microsoft JhengHei', system-ui, sans-serif;
-  --font-mono: 'JetBrains Mono Variable', 'JetBrains Mono', 'Noto Sans TC Variable', 'Noto Sans TC', 'Noto Sans CJK TC', ui-monospace, SFMono-Regular, monospace;
+  /* Shared UI typography, with native Traditional Chinese on Apple devices. */
+  --font-cjk: 'PingFang TC', 'Noto Sans TC Variable', 'Noto Sans TC', 'Noto Sans CJK TC', 'Microsoft JhengHei';
+  --font-body: 'Geist Variable', var(--font-cjk), system-ui, sans-serif;
+  --font-display: var(--font-body);
+  --font-mono: 'JetBrains Mono Variable', 'JetBrains Mono', var(--font-cjk), ui-monospace, SFMono-Regular, monospace;
   --font-outlier: var(--font-mono);
 
   /* 4px Spacing & Type Scale (Density 7/10 — disciplined dashboard rhythm) */
@@ -54,7 +55,8 @@
   --space-lg: 1.75rem;
   --space-xl: 2.5rem;
   --space-2xl: 3.5rem;
-  --text-xs: 0.75rem;
+  --text-caption: 0.75rem;
+  --text-xs: 0.8125rem;
   --text-sm: 0.875rem;
   --text-base: 0.9375rem;
   --text-lg: 1.0625rem;

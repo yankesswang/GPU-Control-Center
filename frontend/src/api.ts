@@ -14,11 +14,11 @@ export interface ComfyActiveModel {
   currently_used?: boolean;
   memory_source?: 'comfyui_internal' | string;
 }
-export type LlmRuntime = 'lmstudio' | 'ollama' | 'vllm' | 'llamacpp';
+export type LlmRuntime = 'lmstudio' | 'ollama' | 'vllm' | 'llamacpp' | 'mlx';
 export type RuntimeKind = LlmRuntime | 'comfyui';
 
-export interface GpuProcess { pid: number | null; label: string; category: 'comfyui' | 'lmstudio' | 'ollama' | 'vllm' | 'llamacpp' | 'external' | string; memory_used_mb: number | null; models?: ComfyActiveModel[] }
-export interface GPU { index?: number; uuid?: string; name: string; vendor?: string; unified_memory?: boolean; cores?: number | null; utilization: number | null; memory_used_mb: number | null; memory_total_mb: number | null; temperature_c: number | null; power_w: number | null; other_processes?: GpuProcess[] }
+export interface GpuProcess { pid: number | null; label: string; category: 'comfyui' | 'lmstudio' | 'ollama' | 'vllm' | 'llamacpp' | 'mlx' | 'external' | string; memory_used_mb: number | null; models?: ComfyActiveModel[] }
+export interface GPU { index?: number; uuid?: string; name: string; vendor?: string; mac_model?: string | null; unified_memory?: boolean; cores?: number | null; utilization: number | null; memory_used_mb: number | null; memory_total_mb: number | null; temperature_c: number | null; power_w: number | null; other_processes?: GpuProcess[] }
 export interface ObservedGpu { index: number; memory_used_mb: number | null }
 export interface ConfiguredPlacement { mode: 'pinned' | 'auto' | 'cpu'; gpu_indices: number[]; main_gpu?: number | null; disabled_gpus?: number[]; split_strategy?: string | null; ratio?: number | string | null }
 export interface LmStudioLoadConfig {
@@ -38,7 +38,7 @@ export interface ComfyLoadOptions {
   clip_device?: 'default' | 'cpu';
 }
 export interface LoadedModel { instance_id?: string; name: string; size_bytes: number | null; vram_bytes: number | null; configured_placement?: ConfiguredPlacement | null; load_config?: LmStudioLoadConfig | null; observed_gpus?: ObservedGpu[]; observed_status?: 'observed' | 'cpu_only' | 'unmatched' | 'ambiguous' | 'unavailable' }
-export interface Node { connection_host?:string|null; connection_services?:Record<string,string>; auth_required?:boolean; auth_unlocked?:boolean; auth_unlock_expires_at?:string|null; id: string; name: string; mode: 'demo' | 'host'; default_runtime: LlmRuntime; model_aliases?: Record<string, string>; hidden_models?: string[]; status: string; maintenance: boolean; last_seen: string; capabilities: string[]; model_catalog?: Model[]; metrics: {simulated?: boolean; cpu_percent?: number; ram_percent?: number; ram_total_gb?: number; gpus?: GPU[]; ollama?: RuntimeStatus; lmstudio?: RuntimeStatus; vllm?: RuntimeStatus; llamacpp?: RuntimeStatus; comfyui?: ComfyStatus} }
+export interface Node { connection_host?:string|null; connection_services?:Record<string,string>; auth_required?:boolean; auth_unlocked?:boolean; auth_unlock_expires_at?:string|null; id: string; name: string; mode: 'demo' | 'host'; default_runtime: LlmRuntime; model_aliases?: Record<string, string>; hidden_models?: string[]; status: string; maintenance: boolean; last_seen: string; capabilities: string[]; model_catalog?: Model[]; metrics: {ssh_inventory?:import('./components/RemoteInventory').HostInventory; lmstudio_snapshot?:{source:string;at:string;names:string[]}; ssh_online?:boolean; ssh_remembered?:boolean; simulated?: boolean; gpu_error?: string | null; nvml_mismatch?: boolean; cpu_percent?: number; ram_percent?: number; ram_total_gb?: number; gpus?: GPU[]; ollama?: RuntimeStatus; lmstudio?: RuntimeStatus; mlx?: RuntimeStatus; vllm?: RuntimeStatus; llamacpp?: RuntimeStatus; comfyui?: ComfyStatus} }
 export type SlaClass = 'realtime' | 'interactive' | 'standard' | 'batch' | 'background';
 export interface GeneratedImageArtifact {
   artifact_id?: string;
@@ -52,7 +52,7 @@ export interface GeneratedImageArtifact {
   b64_json?: string;
 }
 export interface Job { id: string; name: string; source: string; model: string; priority: number; steps: number; status: string; progress: number; node_id: string | null; created_at: string; started_at: string | null; finished_at: string | null; error: string | null; parameters: {prompt?:string; system_prompt?:string; negative_prompt?:string; max_tokens?:number; temperature?:number; top_p?:number; top_k?:number; min_p?:number; repeat_penalty?:number; presence_penalty?:number; frequency_penalty?:number; stop?:string[]|string; num_ctx?:number; reasoning_effort?:string; think?:boolean; load_config?:LmStudioLoadConfig; model_action?:'load'|'unload'; target_node_id?:string; gpu_indices?:number[]; replace?:boolean; sla_class?:SlaClass; deadline_seconds?:number; preferred_node_id?:string; fallback_models?:string[]; allow_defer?:boolean; original_model?:string; task_type?:string; width?:number; height?:number; steps?:number; cfg?:number; sampler_name?:string; scheduler?:string; denoise?:number; batch_size?:number; weight_dtype?:string; clip_name?:string; clip_type?:string; clip_device?:string; vae_name?:string; lora_name?:string; lora_strength_model?:number; lora_strength_clip?:number; gpu_index?:number; seed?:number; messages?:unknown[]; webhook_url?:string}; runtime_state: {phase?:string; text?:string; thinking?:string; tokens_generated?:number; chunks_received?:number; prompt_id?:string; task_type?:string; image_count?:number}; result: Record<string, unknown> | null; events?: {id: number; message: string; created_at: string}[] }
-export interface RuntimeStatus {status: string; backend?: 'lmstudio_app' | 'direct_llama' | 'disk_only' | 'vllm' | 'llamacpp' | string; catalog_source?: 'api' | 'disk'; models_dir?: string; models: number; gpu_placement_supported?: boolean; loaded_models_status?: string; loaded_models?: LoadedModel[] | null}
+export interface RuntimeStatus {status: string; backend?: 'lmstudio_app' | 'direct_llama' | 'disk_only' | 'vllm' | 'llamacpp' | 'mlx' | string; catalog_source?: 'api' | 'disk'; models_dir?: string; models: number; gpu_placement_supported?: boolean; loaded_models_status?: string; loaded_models?: LoadedModel[] | null}
 export interface ComfyStatus {status: string; version?:string; catalog_source?: 'api' | 'disk'; models_dir?: string; gpu_placement_supported?:boolean; loaded_models_telemetry?:string; loaded_models?:ComfyActiveModel[]; queue_status:string; models_status:string; running?:{id:string}[]; pending?:{id:string}[]; active_models?:ComfyActiveModel[]; active_models_source?:string; model_groups?:{folder:string;status:string;count?:number;files:string[];truncated?:boolean}[]; devices?:{name:string;vram_total:number;vram_free:number}[]}
 export interface Model { model_type?: string; display_name?: string; hidden?: boolean; size_bytes?: number | null; max_context_length?: number | null; id: string; name: string; runtime: string; description: string; capability: string; available: boolean; nodes: string[] }
 export const modelDisplayName = (node: Node, modelId: string, fallback: string) => node.model_aliases?.[modelId]?.trim() || fallback;
@@ -293,7 +293,7 @@ export function syncModelObservations(nodes: Node[], jobs: Job[]) {
 
   for (const node of nodes) {
     if (node.mode === 'demo' || node.status === 'offline') continue;
-    for (const provider of ['lmstudio', 'ollama', 'vllm', 'llamacpp'] as const) {
+    for (const provider of ['lmstudio', 'ollama', 'vllm', 'llamacpp', 'mlx'] as const) {
       for (const m of (node.metrics[provider]?.loaded_models || [])) {
         const modelId = `${provider}:${m.name}`;
         const obsMb = (m.observed_gpus || []).reduce((s, g) => s + (g.memory_used_mb ?? 0), 0);
@@ -422,7 +422,7 @@ export async function api<T>(path: string, method = 'GET', body?: unknown): Prom
     credentials: 'same-origin',
     headers: body === undefined ? {} : {'Content-Type': 'application/json'},
     body: body === undefined ? undefined : JSON.stringify(body),
-    signal: AbortSignal.timeout(12000),
+    signal: AbortSignal.timeout(path.startsWith('/connections/ssh/') ? 35000 : 12000),
   });
   if (!response.ok) {
     const error = await response.json().catch(() => ({} as Record<string, unknown>));

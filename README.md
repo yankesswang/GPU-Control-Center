@@ -227,7 +227,7 @@ Then install and start the native host agent for your OS (reads hardware telemet
 ```
 
 #### Add Additional Compute Hosts
-- **Zero-install LAN discovery (fastest)**: In the Web Console → **Compute Hosts → Add Host**, enter a name and IP (e.g., `10.8.22.92`). The backend probes ports `1234` (LM Studio), `11434` (Ollama), `8188` (ComfyUI), `8000` (vLLM), and `8080` (llama.cpp) in parallel and brings the host under central scheduling immediately.
+- **Add Device**: Open Overview → Add Device on localhost and enter a host name, private IPv4 address and SSH credentials (port 22), then select Connect. Verify the host fingerprint before signing in. The console detects Linux systemd, Windows services, or macOS launchd. Choose Start for a supported registered service such as ollama or comfyui. Linux system units may use noninteractive `sudo -n` if direct start fails. Successful SSH authentication registers the host with your chosen name. It remains offline for scheduling until a model service is reachable. SSH passwords are not saved. Remote consoles require HTTPS and console authentication.
 - **Hybrid & Remote Native Host Agent (full GPU/unified-memory/power telemetry)**: Forward port `8088` over SSH (or Tailscale) and run the native agent on any Linux, macOS Apple Silicon (e.g., Mac Studio), or Windows RTX workstation:
   ```bash
   ssh -N -L 8088:127.0.0.1:8088 user@central-host

@@ -71,9 +71,9 @@ def _compute_node_status(node: Node, online_cutoff) -> str:
         status = 'maintenance'
     else:
         status = 'online'
-    if node.connection_host and not any(
+    if node.connection_host and not metrics_dict.get('ssh_online') and not any(
         isinstance(metrics_dict.get(provider), dict) and metrics_dict[provider].get('status') == 'online'
-        for provider in ('lmstudio', 'ollama', 'comfyui', 'vllm', 'llamacpp')
+        for provider in ('lmstudio', 'ollama', 'comfyui', 'vllm', 'llamacpp', 'mlx')
     ):
         status = 'offline'
     return status
@@ -276,7 +276,7 @@ def render_prometheus_metrics(db) -> str:
                     if power_w is not None and power_w >= 0:
                         builder.add('gcc_gpu_power_draw_watts', power_w, gpu_labels)
 
-            for runtime in ('lmstudio', 'ollama', 'vllm', 'llamacpp'):
+            for runtime in ('lmstudio', 'ollama', 'vllm', 'llamacpp', 'mlx'):
                 rt_info = metrics_dict.get(runtime)
                 if isinstance(rt_info, dict):
                     loaded = rt_info.get('loaded_models')

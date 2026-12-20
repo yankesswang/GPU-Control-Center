@@ -1,3 +1,4 @@
+import { ModelActivity } from './ModelActivity';
 import {useMemo, useState} from 'react';
 import { CheckSquare, CircleNotch, Cpu, Database, DotsSixVertical, DownloadSimple, Eject, Eye, EyeSlash, FlowArrow, Queue, SlidersHorizontal, Stack, Star, WarningCircle, X } from '@phosphor-icons/react';
 import { estimateModelVram, formatBytes, modelDisplayName, useFavoriteModels, useModelMemory, type Job, type Node } from '../api';
@@ -154,7 +155,7 @@ export function ComfyPanel({node,jobs,busy,onAction,onRename,onHiddenChange}:{no
   const isUnloadingAll=active?.model==='comfyui:*' && active.parameters.model_action==='unload';
 
   const statusBanner = active?.model.startsWith('comfyui:')
-    ? { id: active.id, dismissible: false, tone: 'info' as const, text: t(`${active.name}：${active.status==='queued' ? '等待 Agent 派送' : '正在處理，請稍候'}。`, `${active.name}: ${active.status==='queued' ? 'waiting for agent dispatch' : 'in progress, please wait'}.`) }
+    ? { id: active.id, dismissible: false, tone: 'info' as const, text: active.parameters.model_action ? <ModelActivity key={active.id} job={active} node={node}/> : active.name }
     : latest?.status==='failed' && dismissedErrorId !== latest.id
       ? { id: latest.id, dismissible: true, tone: 'error' as const, text: t(`ComfyUI 操作失敗：${latest.error || '請查看任務紀錄。'}`, `ComfyUI operation failed: ${latest.error ? translateApiText(latest.error) : 'see job log.'}`) }
       : null;
@@ -306,7 +307,7 @@ export function ComfyPanel({node,jobs,busy,onAction,onRename,onHiddenChange}:{no
             aria-label={t(`卸載 ${displayName}`, `Unload ${displayName}`)}
             onClick={()=>onAction(node, modelId, 'unload')}
           >
-            {operation==='unload' ? <CircleNotch size={14} className="gcc-spin"/> : <Eject size={14}/>}
+            <Eject size={14}/>
             {operation==='unload' ? t('卸載中', 'Unloading') : t('卸載', 'Unload')}
           </button>}
         </> : <button
@@ -316,7 +317,7 @@ export function ComfyPanel({node,jobs,busy,onAction,onRename,onHiddenChange}:{no
           aria-label={`${isLoaded ? t('卸載', 'Unload') : t('預載', 'Preload')} ${displayName}`}
           onClick={()=>onAction(node, modelId, isLoaded ? 'unload' : 'load', undefined, !isLoaded && shouldReplace)}
         >
-          {operation ? <CircleNotch size={14} className="gcc-spin"/> : isLoaded ? <Eject size={14}/> : <DownloadSimple size={14}/>}
+          {operation ? (operation==='load' ? <DownloadSimple size={14}/> : <Eject size={14}/>) : isLoaded ? <Eject size={14}/> : <DownloadSimple size={14}/>}
           {operation ? (operation==='load' ? t('載入中', 'Loading') : t('卸載中', 'Unloading')) : isLoaded ? t('卸載', 'Unload') : t('預載', 'Preload')}
         </button>}
       </div>
@@ -344,7 +345,7 @@ export function ComfyPanel({node,jobs,busy,onAction,onRename,onHiddenChange}:{no
 
     {!comfy || (comfy.status!=='online' && !allGroups.length) ? <p className="gcc-comfy-empty-pad">{comfy ? t('無法連接 ComfyUI，且未偵測到磁碟模型目錄。', 'Unable to reach ComfyUI and no disk model directory detected.') : t('等待 Agent 讀取 ComfyUI。', 'Waiting for host agent to inspect ComfyUI.')}</p> : <>
       {statusBanner && <div className="gcc-model-banner-wrap"><div role="status" className={`gcc-model-op-banner gcc-model-op-banner--${statusBanner.tone}`}>
-        {statusBanner.tone==='info' ? <CircleNotch size={15} className="gcc-spin"/> : <WarningCircle size={15}/>}
+        {statusBanner.tone==='info' ? (typeof statusBanner.text === 'string' && <CircleNotch size={15} className="gcc-spin"/>) : <WarningCircle size={15}/>}
         <span>{statusBanner.text}</span>
         {statusBanner.dismissible && <button type="button" className="gcc-icon-button gcc-banner-close" aria-label={t('關閉訊息', 'Dismiss message')} onClick={()=>setDismissedErrorId(statusBanner.id)}><X size={14}/></button>}
       </div></div>}

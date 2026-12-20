@@ -38,7 +38,7 @@ def _build_catalog_spec(
     max_context_length: int | None,
 ) -> dict[str, Any]:
     model_type = _classify_model_type(model_id)
-    label = 'vLLM' if runtime == 'vllm' else ('llama.cpp' if runtime == 'llamacpp' else runtime)
+    label = 'vLLM' if runtime == 'vllm' else ('llama.cpp' if runtime == 'llamacpp' else runtime.upper())
     full_id = f'{runtime}:{model_id}'
     return {
         'id': full_id,
@@ -65,6 +65,19 @@ def _build_runtime_info(runtime: str, specs: list[dict[str, Any]]) -> dict[str, 
             for s in specs
         ],
     }
+
+
+def mlx_inventory(client: httpx.Client, model: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Only advertise the configured model. MLX also lists incomplete HF cache entries."""
+    response = client.get('/v1/models', timeout=3.0)
+    response.raise_for_status()
+    data = response.json()
+    if not isinstance(data, dict) or not isinstance(data.get('data'), list):
+        raise ValueError('Invalid MLX model inventory')
+    if not any(isinstance(m, dict) and m.get('id') == model for m in data['data']):
+        raise ValueError('Configured MLX model missing')
+    specs = [_build_catalog_spec('mlx', model, None)]
+    return specs, _build_runtime_info('mlx', specs)
 
 
 def vllm_inventory(
@@ -294,7 +307,7 @@ def generate_openai_compat(
     model_full = job['model']
     raw_model = model_full.split(':', 1)[1] if ':' in model_full else model_full
     params = job.get('parameters') if isinstance(job.get('parameters'), dict) else {}
-    label = 'vLLM' if runtime_name == 'vllm' else ('llama.cpp' if runtime_name == 'llamacpp' else runtime_name)
+    label = 'vLLM' if runtime_name == 'vllm' else ('llama.cpp' if runtime_name == 'llamacpp' else runtime_name.upper())
 
     messages = _build_messages(job, params)
     payload: dict[str, Any] = {

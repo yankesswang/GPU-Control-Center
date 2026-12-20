@@ -224,7 +224,7 @@ COMFYUI_URL=http://127.0.0.1:8188
 ```
 
 #### 新增其他運算主機
-- **GUI 免安裝區網探索（最快）**：前往 **「運算主機 → 新增主機」** 輸入名稱與 IP（如 `10.8.22.92`），系統平行探測 `1234`（LM Studio）、`11434`（Ollama）、`8188`（ComfyUI）、`8000`（vLLM）與 `8080`（llama.cpp）並即時納入中央管理。
+- **新增裝置**：在本機控制台開啟「運算總覽 → 新增裝置」，輸入主機名稱、區網 IPv4、帳號和密碼，按「建立連線」（SSH 連接埠 22）。與主機端核對指紋後登入，系統會辨識 Linux systemd、Windows 服務或 macOS launchd。選擇「啟動」可啟動已註冊且名稱受支援的服務，例如 ollama、comfyui。Linux 系統服務在一般啟動失敗時會嘗試 `sudo -n`，不會傳送密碼給 sudo。驗證成功就以指定名稱新增主機。模型服務可連線前，主機顯示離線且不接任務。SSH 密碼不保存。遠端控制台需要 HTTPS 和控制台登入。
 - **混合機隊／遠端原生 Host Agent（含完整 GPU／統一記憶體／功耗監控）**：透過 SSH Tunnel 或 Tailscale 指向中央 API，即可把 Linux、macOS Apple Silicon（如 Mac Studio）或 Windows RTX 工作站納入同一機隊：
   ```bash
   ssh -N -L 8088:127.0.0.1:8088 使用者@中央主機

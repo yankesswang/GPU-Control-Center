@@ -148,6 +148,7 @@ def test_collect_host_metrics_nvidia_adds_vendor_and_unified_flag(monkeypatch):
 def test_collect_host_metrics_darwin_uses_apple_silicon_fallback(monkeypatch):
     apple_json = json.dumps(
         {
+            'SPHardwareDataType': [{'machine_name': 'MacBook Pro'}],
             'SPDisplaysDataType': [
                 {'sppci_model': 'Apple M3 Max', 'sppci_vendor': 'Apple', 'sppci_cores': 40}
             ]
@@ -157,7 +158,7 @@ def test_collect_host_metrics_darwin_uses_apple_silicon_fallback(monkeypatch):
     def fake_run(cmd, **_kwargs):
         if cmd[0] == 'nvidia-smi':
             raise FileNotFoundError('no nvidia-smi on macOS')
-        assert cmd == ['system_profiler', 'SPDisplaysDataType', '-json']
+        assert cmd == ['system_profiler', 'SPDisplaysDataType', 'SPHardwareDataType', '-json']
         return subprocess.CompletedProcess(cmd, 0, stdout=apple_json, stderr='')
 
     fake_mem = SimpleNamespace(percent=50.0, used=64 * 1024**3, total=128 * 1024**3)
@@ -174,8 +175,34 @@ def test_collect_host_metrics_darwin_uses_apple_silicon_fallback(monkeypatch):
     assert len(metrics['gpus']) == 1
     assert metrics['gpus'][0]['vendor'] == 'apple'
     assert metrics['gpus'][0]['unified_memory'] is True
+    assert metrics['gpus'][0]['mac_model'] == 'MacBook Pro'
     assert metrics['gpus'][0]['cores'] == 40
     assert metrics['gpus'][0]['memory_total_mb'] == 131072.0
+    assert metrics['gpu_error'] is None
+    assert metrics['nvml_mismatch'] is False
+
+
+def test_collect_host_metrics_captures_nvml_mismatch(monkeypatch):
+    def fake_run(cmd, **_kwargs):
+        raise subprocess.CalledProcessError(
+            1,
+            cmd,
+            output='Failed to initialize NVML: Driver/library version mismatch\n',
+            stderr='',
+        )
+
+    fake_mem = SimpleNamespace(percent=20.0, used=8 * 1024**3, total=32 * 1024**3)
+    monkeypatch.setattr(platform_telemetry.sys, 'platform', 'linux')
+    monkeypatch.setattr(platform_telemetry.platform, 'system', lambda: 'Linux')
+    monkeypatch.setattr(platform_telemetry.platform, 'machine', lambda: 'x86_64')
+    monkeypatch.setattr(platform_telemetry.subprocess, 'run', fake_run)
+    monkeypatch.setattr(psutil, 'virtual_memory', lambda: fake_mem)
+    monkeypatch.setattr(psutil, 'cpu_percent', lambda: 5.0)
+
+    metrics = platform_telemetry.collect_host_metrics()
+    assert metrics['gpus'] == []
+    assert metrics['nvml_mismatch'] is True
+    assert metrics['gpu_error'] == 'Failed to initialize NVML: Driver/library version mismatch'
 
 
 # ---------------------------------------------------------------------------

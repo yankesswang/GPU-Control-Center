@@ -5,7 +5,7 @@ import {
   DesktopTower, DownloadSimple, FlowArrow, Gauge, GitBranch, Image, Info, Lightning, ListBullets, PlugsConnected, Plus,
   Queue, SignOut, SlidersHorizontal, Stack, WarningCircle, X,
 } from '@phosphor-icons/react';
-import '@fontsource-variable/inter';
+import '@fontsource-variable/geist';
 import '@fontsource-variable/jetbrains-mono';
 import '@fontsource-variable/noto-sans-tc';
 import {
@@ -53,7 +53,7 @@ function App() {
   const [query,setQuery] = useState('');
   const [busy,setBusy] = useState(false);
   const [manualRefresh,setManualRefresh] = useState(false);
-  const [modelTabByNode, setModelTabByNode] = useState<Record<string, 'lmstudio' | 'ollama' | 'comfyui' | 'vllm' | 'llamacpp'>>({});
+  const [modelTabByNode, setModelTabByNode] = useState<Record<string, 'lmstudio' | 'ollama' | 'comfyui' | 'vllm' | 'llamacpp' | 'mlx'>>({});
   const [jobsTab, setJobsTab] = useState<'queue' | 'scheduler'>('queue');
   const [monitorTab, setMonitorTab] = useState<'history' | 'energy'>('history');
   const [connectTab, setConnectTab] = useState<'hosts' | 'mcp'>('hosts');
@@ -317,7 +317,15 @@ function App() {
         <div className="gcc-page-head">
           <h1>{currentPage.title}</h1>
           <div className="gcc-page-actions">
-            {page==='connect' && connectTab==='hosts' && <button className="gcc-button gcc-button--primary" disabled={!data || !!error} onClick={() => setAddingHost(true)}><Plus size={18}/>{t('新增主機', 'Add Host')}</button>}
+            {(page === 'overview' || (page === 'connect' && connectTab === 'hosts')) && (
+              <button
+                className={page === 'overview' ? 'gcc-button' : 'gcc-button gcc-button--primary'}
+                disabled={!data || !!error}
+                onClick={() => setAddingHost(true)}
+              >
+                <DesktopTower size={18} />{t('新增裝置', 'Add Device')}
+              </button>
+            )}
             {(page==='overview' || page==='models' || page==='jobs') && <button className="gcc-button gcc-button--primary" onClick={() => setCreating(true)}><Plus size={18} />{t('開始推論', 'New Job')}</button>}
           </div>
         </div>
@@ -361,7 +369,7 @@ function App() {
                 <CircleNotch size={18} className="gcc-spin"/>
                 <div>
                   <strong>{t('正在執行推論', 'Running Inference')}: {activeJobs[0].name}</strong>
-                  <div><span>{activeJobs[0].model.replace(/^(ollama|lmstudio|comfyui|vllm|llamacpp):/,'')}</span></div>
+                  <div><span>{activeJobs[0].model.replace(/^(ollama|lmstudio|comfyui|vllm|llamacpp|mlx):/,'')}</span></div>
                 </div>
               </div>
               <button type="button" className="gcc-button gcc-btn-sm" onClick={() => openJob(activeJobs[0].id)}>{t('查看輸出', 'Inspect')}<ArrowRight size={13}/></button>
@@ -383,14 +391,16 @@ function App() {
               const lmsModels = node.metrics.lmstudio?.loaded_models || [];
               const ollamaModels = node.metrics.ollama?.loaded_models || [];
               const vllmModels = node.metrics.vllm?.loaded_models || [];
+              const mlxModels = node.metrics.mlx?.loaded_models || [];
               const llamacppModels = node.metrics.llamacpp?.loaded_models || [];
               const hasVllm = node.metrics.vllm?.status === 'online' || (node.model_catalog || []).some(m => m.runtime === 'vllm');
+              const hasMlx = node.metrics.mlx?.status === 'online' || (node.model_catalog || []).some(m => m.runtime === 'mlx');
               const hasLlamacpp = node.metrics.llamacpp?.status === 'online' || (node.model_catalog || []).some(m => m.runtime === 'llamacpp');
               const comfyActive = node.metrics.comfyui?.active_models || [];
               const comfyActiveCount = comfyActive.length + (node.metrics.comfyui?.running?.length || 0);
-              const defaultRt = (['ollama', 'lmstudio', 'vllm', 'llamacpp'].includes(node.default_runtime) ? node.default_runtime : 'lmstudio') as 'lmstudio' | 'ollama' | 'vllm' | 'llamacpp';
+              const defaultRt = (['ollama', 'lmstudio', 'vllm', 'llamacpp', 'mlx'].includes(node.default_runtime) ? node.default_runtime : 'lmstudio') as 'lmstudio' | 'ollama' | 'vllm' | 'llamacpp' | 'mlx';
               const activeRuntimeTab = modelTabByNode[node.id] || defaultRt;
-              const handleRuntimeTab = (next: 'lmstudio' | 'ollama' | 'comfyui' | 'vllm' | 'llamacpp') => {
+              const handleRuntimeTab = (next: 'lmstudio' | 'ollama' | 'comfyui' | 'vllm' | 'llamacpp' | 'mlx') => {
                 setModelTabByNode(prev => ({ ...prev, [node.id]: next }));
                 if (next !== 'comfyui' && node.default_runtime !== next) {
                   void action(`/nodes/${node.id}/default-runtime`, 'PATCH', { runtime: next });
@@ -426,6 +436,13 @@ function App() {
                       label: 'vLLM',
                       icon: <Stack size={15} />,
                       badge: vllmModels.length > 0 ? vllmModels.length : (node.metrics.vllm?.status === 'online' ? t('在線', 'ON') : null),
+                      badgeTone: 'accent' as const,
+                    }] : []),
+                    ...(hasMlx ? [{
+                      id: 'mlx' as const,
+                      label: 'MLX',
+                      icon: <Stack size={15} />,
+                      badge: mlxModels.length > 0 ? mlxModels.length : (node.metrics.mlx?.status === 'online' ? t('在線', 'ON') : null),
                       badgeTone: 'accent' as const,
                     }] : []),
                     ...(hasLlamacpp ? [{
@@ -556,7 +573,7 @@ function App() {
         </>}
       </main>
     </div>
-    {addingHost && <AddHost nodes={data?.nodes || []} onAdded={refresh} onClose={() => setAddingHost(false)}/>}
+    {addingHost && <AddHost onAdded={refresh} onClose={() => setAddingHost(false)}/>}
     {unlockTarget && <HostUnlockDialog node={unlockTarget.node} pendingLabel={unlockTarget.pendingAction?.label} onClose={() => setUnlockTarget(null)} onUnlocked={async () => {const pending = unlockTarget.pendingAction; setUnlockTarget(null); await refresh(); if (pending) await pending.run();}}/>}
     {passwordTarget && <HostPasswordSettingsDialog node={passwordTarget} onClose={() => setPasswordTarget(null)} onUpdated={refresh}/>}
     {creating && (() => {

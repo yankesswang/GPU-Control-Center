@@ -6,7 +6,7 @@ run=$state/run
 if systemctl --user is-active --quiet gpu-control-center-agent.service 2>/dev/null; then
   systemctl --user stop gpu-control-center-agent.service
 fi
-for name in agent web mcp api; do
+for name in agent mlx web mcp api; do
   pidfile=$run/$name.pid
   [[ -f $pidfile ]] || continue
   pid=$(cat "$pidfile")
@@ -18,6 +18,10 @@ for name in agent web mcp api; do
   fi
   rm -f "$pidfile"
 done
-if [[ -x $state/env/bin/pg_ctl ]] && "$state/env/bin/pg_ctl" -D "$state/pgdata" status >/dev/null 2>&1; then
-  "$state/env/bin/pg_ctl" -D "$state/pgdata" stop -m fast -w -t 20
+pg_ctl_bin=$state/env/bin/pg_ctl
+if [[ ! -x $pg_ctl_bin ]] && command -v brew >/dev/null 2>&1; then
+  pg_ctl_bin=$(brew --prefix postgresql@17 2>/dev/null)/bin/pg_ctl
+fi
+if [[ -x $pg_ctl_bin ]] && "$pg_ctl_bin" -D "$state/pgdata" status >/dev/null 2>&1; then
+  "$pg_ctl_bin" -D "$state/pgdata" stop -m fast -w -t 20
 fi

@@ -15,7 +15,7 @@ import httpx
 
 log = logging.getLogger('agent.vram_handoff')
 
-_LLM_RUNTIMES = frozenset({'ollama', 'lmstudio', 'vllm', 'llamacpp'})
+_LLM_RUNTIMES = frozenset({'ollama', 'lmstudio', 'vllm', 'llamacpp', 'mlx'})
 
 
 def handoff_enabled() -> bool:
