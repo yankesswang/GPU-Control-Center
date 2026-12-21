@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {buildPolicyPayload, buildSimulationBody, customHostOrder, moveHost, withSourceWeight} from '../src/components/schedulerPayload.ts';
+import {buildPolicyPayload, buildSimulationBody, customHostOrder, moveHost, selectPolicyPreset, withSourceWeight} from '../src/components/schedulerPayload.ts';
 
 const policy = {
   mode: 'balanced', weight_priority: '1.5', weight_aging: 1, weight_deadline: 2.5, weight_fairness: 2.2,
@@ -66,4 +66,20 @@ test('moveHost swaps neighbours and ignores out-of-range moves', () => {
   assert.deepEqual(moveHost(['a', 'b', 'c'], 'c', -1), ['a', 'c', 'b']);
   assert.deepEqual(moveHost(['a', 'b'], 'a', -1), ['a', 'b']);
   assert.deepEqual(moveHost(['a', 'b'], 'x', 1), ['a', 'b']);
+});
+
+
+test('staging a preset preserves host preferences and final tuning is saved without reapplying it', () => {
+  const original = {...policy, host_preference: 'custom', host_preference_order: ['a', 'b'], weight_host_preference: 5};
+  const presets = {compute_first: {weights: {weight_compute: 4.5, weight_idle: 1.5, defer_batch_on_peak_tariff: false}}};
+  const staged = selectPolicyPreset(original, 'compute_first', presets);
+  assert.equal(original.mode, 'balanced');
+  assert.equal(staged.mode, 'compute_first');
+  assert.equal(staged.weight_compute, 4.5);
+  assert.deepEqual(staged.host_preference_order, ['a', 'b']);
+  assert.equal(staged.weight_host_preference, 5);
+  const body = buildPolicyPayload({...staged, weight_compute: 3.5}, false);
+  assert.equal(body.apply_preset, false);
+  assert.equal(body.weight_compute, 3.5);
+  assert.equal(body.host_preference, 'custom');
 });

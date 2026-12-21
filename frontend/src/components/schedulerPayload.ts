@@ -1,5 +1,5 @@
 // Request bodies sent by the Scheduler panel, kept pure so they can be unit-tested.
-import type { SchedulerPolicy, SlaClass } from '../api';
+import type { SchedulerPolicy, SchedulerPolicyMode, SchedulerPolicyPreset, SlaClass } from '../api';
 
 /** PUT /api/scheduler/policy body. Numeric fields are coerced; newer optional weights fall back to server defaults. */
 export function buildPolicyPayload(nextPolicy: SchedulerPolicy, applyPreset: boolean) {
@@ -93,4 +93,9 @@ export function withSourceWeight(weights: Record<string, number> | undefined, na
   const val = Number(rawWeight);
   if (!key || !Number.isFinite(val) || val < 0.1 || val > 10) return null;
   return { ...(weights || {}), [key]: Number(val.toFixed(2)) };
+}
+
+/** Stage the API-provided preset locally so later tuning survives the final save. */
+export function selectPolicyPreset(policy: SchedulerPolicy, mode: SchedulerPolicyMode, presets: Record<SchedulerPolicyMode, SchedulerPolicyPreset> | undefined): SchedulerPolicy {
+  return { ...policy, ...presets?.[mode]?.weights, mode };
 }

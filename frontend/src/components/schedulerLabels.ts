@@ -164,3 +164,15 @@ export function actionLabel(action: string, t: (zh: string, en: string) => strin
       return action;
   }
 }
+
+
+/** Plain-language labels for the scheduler's existing policy modes. */
+export const SCHEDULING_GOALS: Record<SchedulerPolicyMode, { zh: string; en: string; descZh: string; descEn: string }> = {
+  balanced: { zh: '綜合平衡（推薦）', en: 'Balanced (recommended)', descZh: '綜合模型是否已載入、主機負載與速度，適合一般使用。', descEn: 'Balance loaded models, host load and speed for everyday use.' },
+  compute_first: { zh: '運算速度優先', en: 'Prioritize speed', descZh: '更重視算力與過往實測速度，偏向選擇運算較快的主機。', descEn: 'Favor hosts with more compute power and faster measured performance.' },
+  idle_first: { zh: '分散主機負載', en: 'Spread the load', descZh: '更重視主機是否空閒，減少任務集中在同一台。', descEn: 'Favor idle hosts to reduce work piling up on one machine.' },
+  throughput_warm: { zh: '減少模型切換', en: 'Reduce model switching', descZh: '偏好已載入所需模型或可沿用快取的主機，減少重新載入。', descEn: 'Favor loaded models and reusable caches to reduce reloads.' },
+  latency_first: { zh: '即時互動優先', en: 'Prioritize interactive work', descZh: '更重視即時請求、截止時間與短任務，縮短互動等待。', descEn: 'Favor realtime requests, deadlines and short jobs to reduce interactive waits.' },
+  fair_share: { zh: '各服務公平分配', en: 'Share across services', descZh: '避免單一服務長期佔用資源，讓其他服務也有執行機會。', descEn: 'Give other services a turn when one service submits a large workload.' },
+  thermal_eco: { zh: '溫控與離峰執行', en: 'Favor cooler, off-peak work', descZh: '更重視溫度與資源餘裕，尖峰電價時暫緩可延後的背景任務。', descEn: 'Favor cooler hosts and resource headroom; defer eligible background work at peak tariffs.' },
+};

@@ -110,7 +110,7 @@ export function SchedulerPanel({
         </div>
       )}
 
-      <SchedulerSummary state={state} draft={draft} />
+      <SchedulerSummary state={state} />
 
       <SchedulerPolicyCard
         state={state}
@@ -118,7 +118,7 @@ export function SchedulerPanel({
         dirty={dirty}
         saving={saving}
         onUpdate={updateDraft}
-        onSave={(policy, applyPreset) => void savePolicy(policy, applyPreset)}
+        onSave={policy => void savePolicy(policy)}
         onReset={() => { setDraft(state.policy); setDirty(false); }}
       />
 

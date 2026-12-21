@@ -1,22 +1,21 @@
 import { DesktopTower, Lightning, Queue, SlidersHorizontal } from '@phosphor-icons/react';
-import { type SchedulerPolicy, type SchedulerState } from '../api';
+import { type SchedulerState } from '../api';
 import { useI18n } from '../i18n';
+import { SCHEDULING_GOALS } from './schedulerLabels';
 
 /** Active mode, ready hosts, queue depth and tariff tier. */
-export function SchedulerSummary({ state, draft }: { state: SchedulerState; draft: SchedulerPolicy }) {
-  const { isZh, t } = useI18n();
-  const presets = draft.presets || state.policy.presets;
-  const activePresetMeta = presets?.[draft.mode];
+export function SchedulerSummary({ state }: { state: SchedulerState }) {
+  const { t } = useI18n();
+  const activeGoal = SCHEDULING_GOALS[state.policy.mode];
   return (
     <div className="gcc-summary" aria-label={t('排程概況', 'Scheduler summary')}>
       <div className="gcc-stat gcc-stat--online gcc-stat--text is-highlighted">
         <span>
           <span className="gcc-stat-icon" aria-hidden="true"><SlidersHorizontal size={15} /></span>
-          {t('排程模式', 'Active Mode')}
+          {t('已套用排程目標', 'Applied scheduling goal')}
         </span>
         <div>
-          <strong>{activePresetMeta ? (isZh ? activePresetMeta.label_zh.split('（')[0] : activePresetMeta.label_en.split(' (')[0]) : draft.mode}</strong>
-          <span>{draft.mode}</span>
+          <strong>{t(activeGoal.zh, activeGoal.en).split('（')[0].split(' (')[0]}</strong>
         </div>
       </div>
       <div className={`gcc-stat gcc-stat--running${state.cluster.ready_nodes > 0 ? ' is-highlighted' : ''}`}>
@@ -26,7 +25,7 @@ export function SchedulerSummary({ state, draft }: { state: SchedulerState; draf
         </span>
         <div>
           <strong>{state.cluster.ready_nodes}</strong>
-          <span>/ {state.cluster.online_nodes} {t('在線', 'online')}</span>
+          <span>{t(`台可接單 · ${state.cluster.online_nodes} 台在線`, `ready · ${state.cluster.online_nodes} online`)}</span>
         </div>
       </div>
       <div className={`gcc-stat gcc-stat--queued${state.cluster.queued_jobs > 0 ? ' is-highlighted' : ''}`}>

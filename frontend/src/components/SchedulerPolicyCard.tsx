@@ -1,16 +1,16 @@
 import { useState } from 'react';
-import { ArrowDown, ArrowUp, CircleNotch, FloppyDisk, Plus, Scales, SlidersHorizontal, Trash, TreeStructure } from '@phosphor-icons/react';
+import { ArrowDown, ArrowUp, CircleNotch, FloppyDisk, Plus, Scales, SlidersHorizontal, Trash } from '@phosphor-icons/react';
 import { type HostPreferenceMode, type SchedulerPolicy, type SchedulerState } from '../api';
 import { useI18n } from '../i18n';
-import { MODE_ORDER } from './schedulerLabels';
-import { customHostOrder, moveHost, withSourceWeight } from './schedulerPayload';
+import { MODE_ORDER, SCHEDULING_GOALS } from './schedulerLabels';
+import { customHostOrder, moveHost, selectPolicyPreset, withSourceWeight } from './schedulerPayload';
 
 const HOST_PREFERENCE_OPTIONS: { key: HostPreferenceMode; zh: string; en: string; descZh: string; descEn: string }[] = [
-  { key: 'auto', zh: '自動', en: 'Automatic', descZh: '不指定主機，完全依上方策略評分。', descEn: 'No host bias; the preset above decides.' },
-  { key: 'local_first', zh: '本機優先', en: 'Local First', descZh: '優先用本機／區網主機，忙碌時才送遠端。', descEn: 'Prefer local hosts; use remote hosts when they are busy.' },
-  { key: 'remote_first', zh: '遠端優先', en: 'Remote First', descZh: '優先用遠端主機，保留本機資源。', descEn: 'Prefer remote hosts and keep local resources free.' },
-  { key: 'compute_first', zh: '算力優先', en: 'Fastest First', descZh: '依算力／實測速度排名，最快的主機優先。', descEn: 'Rank hosts by compute and measured speed; fastest first.' },
-  { key: 'custom', zh: '自訂順序', en: 'Custom Order', descZh: '自己排定主機順序，越上面越優先。', descEn: 'Set your own host order; higher is preferred.' },
+  { key: 'auto', zh: '不指定偏好', en: 'No preference', descZh: '不指定主機，完全依上方策略評分。', descEn: 'No host bias; the preset above decides.' },
+  { key: 'local_first', zh: '偏好本機主機', en: 'Prefer local hosts', descZh: '替本機／區網主機加分，仍綜合其他條件選機。', descEn: 'Add a preference for local hosts alongside other scoring factors.' },
+  { key: 'remote_first', zh: '偏好遠端主機', en: 'Prefer remote hosts', descZh: '替遠端主機加分，減少使用本機資源的機會。', descEn: 'Add a bonus for remote hosts to reduce use of local resources.' },
+  { key: 'compute_first', zh: '偏好高算力主機', en: 'Prefer faster hosts', descZh: '依算力／實測速度排名額外加分，可與上方速度目標疊加。', descEn: 'Add a speed-ranked bonus, including on top of the speed goal above.' },
+  { key: 'custom', zh: '自訂偏好排序', en: 'Custom preference ranking', descZh: '越上面的主機加分越多，不保證依序派工。', descEn: 'Higher-ranked hosts get a larger bonus; this is not a strict dispatch order.' },
 ];
 
 /** Preset modes, host preference, tunable weights/guardrails and per-service fair-share weights for the draft policy. */
@@ -20,7 +20,7 @@ export function SchedulerPolicyCard({ state, draft, dirty, saving, onUpdate, onS
   dirty: boolean;
   saving: boolean;
   onUpdate: (patch: Partial<SchedulerPolicy>) => void;
-  onSave: (policy: SchedulerPolicy, applyPreset: boolean) => void;
+  onSave: (policy: SchedulerPolicy) => void;
   onReset: () => void;
 }) {
   const { isZh, t } = useI18n();
@@ -50,64 +50,48 @@ export function SchedulerPolicyCard({ state, draft, dirty, saving, onUpdate, onS
     <article className="gcc-mcp-card">
       <div className="gcc-panel-head">
         <h2><SlidersHorizontal size={18} /> {t('排程策略', 'Scheduling Policy')}</h2>
-        <div className="gcc-sched-actions">
-          {dirty && (
-            <button
-              type="button"
-              className="gcc-button gcc-button--quiet gcc-btn-sm"
-              disabled={saving}
-              onClick={onReset}
-            >
-              {t('還原', 'Reset')}
-            </button>
-          )}
-          <button
-            type="button"
-            className="gcc-button gcc-button--primary gcc-btn-sm"
-            disabled={saving || !dirty}
-            onClick={() => onSave(draft, false)}
-          >
-            {saving ? <CircleNotch size={15} className="gcc-spin" /> : <FloppyDisk size={15} />}
-            {t('儲存自訂設定', 'Save Custom')}
-          </button>
+        <span className="gcc-sched-save-state">{dirty ? t('有尚未儲存的變更', 'Unsaved changes') : t('目前設定已套用', 'Settings applied')}</span>
+      </div>
+
+      <section className="gcc-sched-step" aria-labelledby="gcc-sched-goal-title">
+        <h3 id="gcc-sched-goal-title"><b aria-hidden="true">1</b>{t('選擇排程目標', 'Choose a scheduling goal')}</h3>
+        <p>{t('先決定分配任務時要重視什麼。選擇後可繼續調整，儲存才會生效。', 'Choose what matters most when assigning work. Changes take effect only after saving.')}</p>
+        <div className="gcc-sched-presets" role="group" aria-label={t('排程預設策略', 'Scheduler presets')}>
+          {MODE_ORDER.map(modeKey => {
+            const meta = SCHEDULING_GOALS[modeKey];
+            const active = draft.mode === modeKey;
+            return (
+              <button
+                key={modeKey}
+                type="button"
+                className={`gcc-sched-preset${active ? ' is-active' : ''}`}
+                aria-pressed={active}
+                disabled={saving}
+                onClick={() => onUpdate(selectPolicyPreset(draft, modeKey, presets))}
+              >
+                <strong>{t(meta.zh, meta.en)}</strong>
+                <span>{t(meta.descZh, meta.descEn)}</span>
+              </button>
+            );
+          })}
         </div>
-      </div>
 
-      <div className="gcc-sched-presets" role="radiogroup" aria-label={t('排程預設策略', 'Scheduler presets')}>
-        {MODE_ORDER.map(modeKey => {
-          const meta = presets?.[modeKey];
-          const active = draft.mode === modeKey;
-          return (
-            <button
-              key={modeKey}
-              type="button"
-              className={`gcc-sched-preset${active ? ' is-active' : ''}`}
-              aria-pressed={active}
-              disabled={saving}
-              onClick={() => onSave({ ...draft, mode: modeKey }, true)}
-            >
-              <strong>{meta ? (isZh ? meta.label_zh : meta.label_en) : modeKey}</strong>
-              <span>{meta ? (isZh ? meta.description_zh : meta.description_en) : ''}</span>
-            </button>
-          );
-        })}
-      </div>
+      </section>
 
-      <section className="gcc-sched-hostpref" aria-labelledby="gcc-hostpref-title">
-        <h3 id="gcc-hostpref-title"><TreeStructure size={15} /> {t('主機優先順序', 'Host Preference')}</h3>
+      <section className="gcc-sched-step gcc-sched-hostpref" aria-labelledby="gcc-hostpref-title">
+        <h3 id="gcc-hostpref-title"><b aria-hidden="true">2</b>{t('設定主機偏好', 'Set a host preference')}</h3>
         <p>{t(
-          '疊加在上方策略之上。偏好的主機忙碌、離線或觸發保護時，任務仍會自動改派其他主機。調整後請按「儲存自訂設定」。',
-          'Applied on top of the preset above. When the preferred host is busy, offline or guarded, work still overflows to other hosts. Select Save Custom to apply.',
+          '在排程目標之外，替偏好的主機額外加分。其他主機仍可能因整體評分較高而接單；離線、忙碌或受保護的主機仍須符合派工條件。',
+          'Add a host bonus on top of the scheduling goal. Another host can still win on total score. Availability and resource protections still apply.',
         )}</p>
-        <div className="gcc-sched-presets gcc-sched-hostpref-modes" role="radiogroup" aria-label={t('主機優先順序', 'Host preference')}>
+        <div className="gcc-sched-presets gcc-sched-hostpref-modes" role="group" aria-label={t('主機偏好', 'Host preference')}>
           {HOST_PREFERENCE_OPTIONS.map(opt => {
             const active = hostMode === opt.key;
             return (
               <button
                 key={opt.key}
                 type="button"
-                role="radio"
-                aria-checked={active}
+                aria-pressed={active}
                 className={`gcc-sched-preset${active ? ' is-active' : ''}`}
                 disabled={saving}
                 onClick={() => onUpdate(opt.key === 'custom'
@@ -123,21 +107,24 @@ export function SchedulerPolicyCard({ state, draft, dirty, saving, onUpdate, onS
         {hostMode !== 'auto' && (
           <label className="gcc-sched-slider">
             <div>
-              <span>{t('偏好強度（越高越堅持偏好主機）', 'Preference strength (higher sticks to the preferred host)')}</span>
+              <span>{t('偏好加分強度', 'Host preference weight')}</span>
               <code>{hostStrength.toFixed(1)}</code>
             </div>
             <input
               type="range"
+              disabled={saving}
               min={0}
               max={10}
               step={0.5}
               value={hostStrength}
               onChange={e => onUpdate({ weight_host_preference: Number(e.target.value) })}
             />
+            <small>{t('0 = 不加分；10 = 加分最強。數值越高，主機偏好對整體評分的影響越大。', '0 = no bonus; 10 = strongest bonus. Higher values give host preference more influence on the total score.')}</small>
           </label>
         )}
         {hostMode === 'custom' && (
-          <ol className="gcc-sched-hostpref-order">
+          <ol className="gcc-sched-hostpref-order" aria-label={t('偏好加分排序', 'Host bonus ranking')}>
+            {hostOrder.length === 0 && <li>{t('尚無主機，註冊主機後即可設定排序。', 'Register a host to set a preference ranking.')}</li>}
             {hostOrder.map((nodeId, idx) => {
               const node = nodesById.get(nodeId);
               const name = node?.name ?? nodeId;
@@ -146,12 +133,12 @@ export function SchedulerPolicyCard({ state, draft, dirty, saving, onUpdate, onS
                   <b>{idx + 1}</b>
                   <span>{name}</span>
                   <em>{node?.is_remote ? t('遠端', 'Remote') : t('本機', 'Local')}{node && !node.online ? ` · ${t('離線', 'Offline')}` : ''}</em>
-                  <button type="button" className="gcc-icon-button" disabled={idx === 0}
+                  <button type="button" className="gcc-icon-button" disabled={saving || idx === 0}
                     aria-label={t(`上移 ${name}`, `Move ${name} up`)} title={t('上移', 'Move up')}
                     onClick={() => onUpdate({ host_preference_order: moveHost(hostOrder, nodeId, -1) })}>
                     <ArrowUp size={14} aria-hidden="true" />
                   </button>
-                  <button type="button" className="gcc-icon-button" disabled={idx === hostOrder.length - 1}
+                  <button type="button" className="gcc-icon-button" disabled={saving || idx === hostOrder.length - 1}
                     aria-label={t(`下移 ${name}`, `Move ${name} down`)} title={t('下移', 'Move down')}
                     onClick={() => onUpdate({ host_preference_order: moveHost(hostOrder, nodeId, 1) })}>
                     <ArrowDown size={14} aria-hidden="true" />
@@ -165,7 +152,7 @@ export function SchedulerPolicyCard({ state, draft, dirty, saving, onUpdate, onS
 
       <details className="gcc-disclosure">
         <summary><Scales size={17} /> {t('進階權重、護欄與服務公平權重設定', 'Advanced Weights, Guardrails & Per-Service Weights')}</summary>
-        <div className="gcc-sched-tuning">
+        <fieldset className="gcc-sched-tuning" disabled={saving}>
           <div className="gcc-sched-weight-grid">
             {[
               { key: 'weight_warm_affinity', zh: '常駐模型熱命中權重', en: 'Warm Affinity' },
@@ -381,8 +368,30 @@ export function SchedulerPolicyCard({ state, draft, dirty, saving, onUpdate, onS
               </div>
             )}
           </div>
-        </div>
+        </fieldset>
       </details>
+      <section className="gcc-sched-step gcc-sched-review" aria-labelledby="gcc-sched-review-title">
+        <h3 id="gcc-sched-review-title"><b aria-hidden="true">3</b>{t('確認並儲存', 'Review and save')}</h3>
+        <p>{t('本次設定：', 'Selected settings: ')}<strong>{t(SCHEDULING_GOALS[draft.mode].zh, SCHEDULING_GOALS[draft.mode].en)}</strong>
+          {' · '}{HOST_PREFERENCE_OPTIONS.find(opt => opt.key === hostMode)?.[isZh ? 'zh' : 'en']}
+          {hostMode !== 'auto' && hostStrength > 0 && t(`（加分強度 ${hostStrength.toFixed(1)}）`, ` (weight ${hostStrength.toFixed(1)})`)}
+        </p>
+        <p>{hostMode === 'auto' || hostStrength === 0
+          ? t('依排程目標與資源保護條件選機，不額外套用主機偏好。', 'Hosts are selected by the scheduling goal and resource protections, without a host preference bonus.')
+          : hostMode === 'custom' && hostOrder.length > 0
+            ? t(`額外偏好「${nodesById.get(hostOrder[0])?.name ?? hostOrder[0]}」，其他主機仍可能因整體評分較高而接單。`, `Adds a preference for “${nodesById.get(hostOrder[0])?.name ?? hostOrder[0]}”; another host can still win on total score.`)
+            : t('主機偏好會額外加分，最後依整體評分與可用狀態選機。', 'The host preference adds a bonus; total score and availability determine the selected host.')}</p>
+        <div className="gcc-sched-save-row">
+          <span className="gcc-sched-save-state" role="status">{dirty ? t('尚未套用，儲存後才會影響後續派工。', 'Not applied yet. Save to update subsequent dispatches.') : t('已儲存，後續派工使用目前設定。', 'Saved. Subsequent dispatches use these settings.')}</span>
+          <div className="gcc-sched-actions">
+            {dirty && <button type="button" className="gcc-button gcc-button--quiet gcc-btn-sm" disabled={saving} onClick={onReset}>{t('放棄變更', 'Discard changes')}</button>}
+            <button type="button" className="gcc-button gcc-button--primary gcc-btn-sm" disabled={saving || !dirty} onClick={() => onSave(draft)}>
+              {saving ? <CircleNotch size={15} className="gcc-spin" /> : <FloppyDisk size={15} />}
+              {saving ? t('儲存中…', 'Saving…') : t('儲存並套用', 'Save and apply')}
+            </button>
+          </div>
+        </div>
+      </section>
     </article>
   );
 }
