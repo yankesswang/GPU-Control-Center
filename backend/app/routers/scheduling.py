@@ -128,7 +128,8 @@ def scheduler_timeline(
             for dec in db.scalars(select(SchedulerDecision).where(
                 SchedulerDecision.job_id.in_(chunk), SchedulerDecision.action.in_(TIMELINE_DECISION_ACTIONS),
             )).all():
-                decisions.setdefault(dec.job_id, []).append(dec)
+                if dec.job_id is not None:
+                    decisions.setdefault(dec.job_id, []).append(dec)
         demo_nodes = {n.id for n in db.scalars(select(Node).where(Node.mode == 'demo')).all()}
         items = []
         for j in jobs:

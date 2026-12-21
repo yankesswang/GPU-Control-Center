@@ -23,7 +23,6 @@ from .evaluation import (
 from .node_state import CandidateEval, GpuSlotInfo, NodeState, ServiceUsage, _normalize_cluster_compute_scores, compute_service_usage, evaluate_node_state, mark_comfy_demand
 from .policy import (
     ACTIVE_STATUSES,
-    BAND_LOW,
     BAND_NAMES,
     _ensure_utc,
     effective_band,

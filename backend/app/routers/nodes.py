@@ -217,7 +217,7 @@ async def retest_connection(node_id: str, request: Request):
             if node.ssh_auto_connect and node.ssh_username else None
         )
     checks = await asyncio.gather(*(probe_service(p, url) for p, url in sorted(services.items())))
-    ssh_result = {'attempted': False, 'connected': False, 'code': None}
+    ssh_result: dict[str, bool | str | None] = {'attempted': False, 'connected': False, 'code': None}
     if ssh_target_info is not None:
         host, username, port = ssh_target_info
         ssh_result['attempted'] = True

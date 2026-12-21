@@ -79,7 +79,6 @@ class OpenAIChatRequest(BaseModel):
     allow_defer: bool | None = None
     session_id: str | None = Field(default=None, max_length=128)
     timeout_seconds: float | None = Field(default=None, ge=5.0, le=1800.0)
-    context_overflow: Literal['reject', 'truncate'] | None = None
     webhook_url: str | None = Field(default=None, max_length=1000)
     webhook_secret: str | None = Field(default=None, max_length=256)
 

@@ -348,7 +348,7 @@ def main():
             return
         with ThreadPoolExecutor(max_workers=min(8, len(targets))) as pool:
             results = list(pool.map(lambda i: port_reachable(remote_host, i['port']), targets))
-        for inst, ok in zip(targets, results):
+        for inst, ok in zip(targets, results, strict=True):
             inst['reachable'] = ok
 
     def remote_direct_inventory(state: dict) -> tuple[list[dict], dict]:

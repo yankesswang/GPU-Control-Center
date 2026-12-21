@@ -260,7 +260,7 @@ def hardware():
                 continue
             gpu = {'index': int(row[0]), 'name': row[1], 'vendor': 'nvidia'}
             for key, value in zip(('memory_total_mb','memory_used_mb','utilization','temperature_c','power_w',
-                                   'power_limit_w','fan_speed_pct','clock_sm_mhz','clock_mem_mhz'), row[2:]):
+                                   'power_limit_w','fan_speed_pct','clock_sm_mhz','clock_mem_mhz'), row[2:], strict=False):
                 try:
                     gpu[key] = float(value)
                 except ValueError:

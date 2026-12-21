@@ -123,25 +123,26 @@ def remote_llama_instances(node_id: str, body: LlamaInstanceRequest):
             job = db.get(Job, body.job_id) if body.job_id else None
             # A load attempt may also stop the instance it started (timeout or failed start).
             allowed = ('load',) if body.action == 'instance_load' else ('load', 'unload')
-            active = (job is not None and job.node_id == node_id and job.attempt_id == body.attempt_id
-                      and job.status == 'running')
+            if job is None or job.node_id != node_id or job.attempt_id != body.attempt_id or job.status != 'running':
+                raise ApiError(409, 'attempt_not_active', 'Model action attempt is no longer active.')
+            gpu_indices = body.gpu_indices or []
             if body.replica:
                 # An inference request may start (or stop its failed start of) an instance only on the GPU it was
                 # assigned, and unload there an idle instance of another model the scheduler chose to evict.
                 from ..scheduler.node_state import replica_model_id
                 target = f'lmstudio:{body.model}'
-                active = (active and not (job.parameters or {}).get('model_action')
-                          and job.assigned_gpu_index is not None and bool(body.gpu_indices)
-                          and body.gpu_indices[0] == job.assigned_gpu_index)
+                active = (not (job.parameters or {}).get('model_action')
+                          and job.assigned_gpu_index is not None and bool(gpu_indices)
+                          and gpu_indices[0] == job.assigned_gpu_index)
                 if active and replica_model_id(job.model) != target:
                     others = db.scalars(select(Job).where(
                         Job.node_id == node_id, Job.status.in_(ACTIVE), Job.assigned_gpu_index == job.assigned_gpu_index,
                     )).all()
-                    active = (body.action == 'instance_unload' and len(body.gpu_indices) == 1
+                    active = (body.action == 'instance_unload' and len(gpu_indices) == 1
                               and not any(replica_model_id(o.model) == target for o in others))
             else:
-                active = (active and job.model == f'lmstudio:{body.model}'
-                          and job.parameters.get('model_action') in allowed)
+                active = (job.model == f'lmstudio:{body.model}'
+                          and (job.parameters or {}).get('model_action') in allowed)
             if not active:
                 raise ApiError(409, 'attempt_not_active', 'Model action attempt is no longer active.')
     try:
@@ -265,11 +266,13 @@ def claim(node_id: str, x_remote_host: str | None = Header(default=None),
                 for h in shared
             )
             metrics = node.metrics if isinstance(node.metrics, dict) else {}
-            lms = metrics.get('lmstudio') if isinstance(metrics.get('lmstudio'), dict) else {}
+            raw_lms = metrics.get('lmstudio')
+            lms = raw_lms if isinstance(raw_lms, dict) else {}
             # Instances of several models may share a card, so a card in use can still take work: VRAM decides.
             instance_capable = lms.get('backend') == 'direct_llama' and lms.get('cuda_replicas') is True
             instance_host = bool(node.connection_host) and remote_instance_host(metrics)
-            node_gpus = metrics.get('gpus') if isinstance(metrics.get('gpus'), list) else []
+            raw_gpus = metrics.get('gpus')
+            node_gpus = raw_gpus if isinstance(raw_gpus, list) else []
             busy_gpus = {h.assigned_gpu_index for h in active_holders if h.assigned_gpu_index is not None}
             if shared and confined:
                 busy_gpus |= set(shared_gpus or ()) | set(comfy_gpus or ())
@@ -278,7 +281,7 @@ def claim(node_id: str, x_remote_host: str | None = Header(default=None),
                 and (instance_capable or len(busy_gpus) < len(node_gpus))
             )
             replica_busy = any(is_direct_replica_holder(h) for h in active_holders)
-            can_batch = (bool(shared) and node_has_free_llm_batch_slot(node.metrics, active_holders)) or replica_busy
+            can_batch = (bool(shared) and node_has_free_llm_batch_slot(node.metrics, list(active_holders))) or replica_busy
             if not (gpu_free or can_batch):
                 return {'job': None}
         picked = select_job_for_claim(db, node)

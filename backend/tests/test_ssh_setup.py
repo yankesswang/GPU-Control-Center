@@ -119,9 +119,10 @@ def test_ssh_registration_without_runtime(monkeypatch):
         assert worker_environment(node)['OLLAMA_URL'] == 'http://192.168.1.2:11434'
 
 
-def test_remote_installed_without_listener(monkeypatch):
+def test_remote_installed_without_listener(monkeypatch, tmp_path):
     from app import linux_apps as apps
     commands = []
+    monkeypatch.setattr(apps, 'HOME', tmp_path)
     monkeypatch.setattr(apps.shutil, 'which', lambda binary, **kw: '/usr/bin/'+binary if binary in ('systemd-run', 'ollama') else None)
     monkeypatch.setattr(apps, 'listening', lambda port: False)
     def execute(*args):

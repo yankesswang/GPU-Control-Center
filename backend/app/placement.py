@@ -885,8 +885,8 @@ def attach_gpu_other_processes(
                 if category == 'comfyui' and comfy_restricted else {}
             )
 
-            def _physical(local: Any) -> Any:
-                return physical_of_local.get(local, local) if isinstance(local, int) and physical_of_local else local
+            def _physical(local: Any, mapping: dict[int, int] = physical_of_local) -> Any:
+                return mapping.get(local, local) if isinstance(local, int) and mapping else local
 
             comfy_torch_vram = {_physical(k): v for k, v in comfy_torch_vram_local.items()}
             if category == 'comfyui':
