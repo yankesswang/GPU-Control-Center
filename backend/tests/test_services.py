@@ -1006,13 +1006,13 @@ def test_external_script_using_comfyui_venv_is_not_mislabeled_as_comfyui():
 
     proc = {
         'pid': 839070,
-        'process_name': '/home/trx50/ComfyUI/.venv/bin/python',
-        'cmdline': '/home/trx50/ComfyUI/.venv/bin/python /home/trx50/Project/digital_KOL/scripts/sam_server.py',
-        'cwd': '/home/trx50/Project/digital_KOL',
+        'process_name': '/opt/ComfyUI/.venv/bin/python',
+        'cmdline': '/opt/ComfyUI/.venv/bin/python /opt/projects/custom-app/scripts/sam_server.py',
+        'cwd': '/opt/projects/custom-app',
     }
     label, category = summarize_process_entry(proc)
     assert category == 'external'
-    assert 'digital_KOL' in label
+    assert 'custom-app' in label
     assert 'sam_server.py' in label
 
 

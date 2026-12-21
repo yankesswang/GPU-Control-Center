@@ -15,7 +15,7 @@
 
 **English** | [繁體中文](README.zh-TW.md)
 
-[Try in 30s (No GPU)](#try-in-30-seconds-no-gpu-required) · [30-Second Examples](#use-it-your-way) · [Scheduling Algorithm](#how-the-dynamic-scheduling-algorithm-works) · [Benchmark](#reproducible-contention-benchmark) · [How It Compares](#how-it-compares) · [API Docs](docs/external-api.en.md) · [MCP Guide](docs/mcp.en.md)
+[Try in 30s (No GPU)](#try-in-30-seconds-no-gpu-required) · [Quick Start](#self-hosted-quick-start-real-gpus) · [30-Second Examples](#use-it-your-way) · [Scheduling Algorithm](#how-the-dynamic-scheduling-algorithm-works) · [Benchmark](#reproducible-contention-benchmark) · [How It Compares](#how-it-compares) · [API Docs](docs/external-api.en.md) · [MCP Guide](docs/mcp.en.md)
 
 </div>
 
@@ -55,7 +55,7 @@
     </td>
     <td width="50%" valign="top">
       <img src="docs/assets/mcp-and-api-hub.png" alt="API & MCP Hub — Scoped RBAC Tokens & Client Snippets" width="100%" />
-      <p align="center"><sub><strong>6. API & MCP Hub</strong> — 18 API endpoints, 23 MCP tools, RBAC tokens & one-click Claude Code / SDK configs</sub></p>
+      <p align="center"><sub><strong>6. API & MCP Hub</strong> — 20+ API endpoints, 23 MCP tools, RBAC tokens & one-click Claude Code / SDK configs</sub></p>
     </td>
   </tr>
 </table>
@@ -279,9 +279,8 @@ Confirm your local runtime URLs in `.env` (`OLLAMA_URL`, `LMSTUDIO_URL`, `COMFYU
 
 **Add more hosts in seconds**:
 - **Zero-install LAN discovery**: Web Console → **Compute Hosts → Add Host** → enter IP (probes `:1234`, `:11434`, `:8188`, `:8000`, `:8080` in parallel).
-- **Agentless SSH telemetry**: Overview → **Set Up Remote Connection** (managed Ed25519 keypair + `known_hosts` verification across Linux/macOS/Windows).
+- **Agentless SSH onboarding & telemetry**: Overview → **Add Device** (private IPv4 + SSH port 22 with host fingerprint verification) or **Set Up Remote Connection** (managed Ed25519 keypair + `known_hosts`) — monitors Linux, macOS, and Windows hardware telemetry and can start registered services (`ollama`, `comfyui`, etc.) without installing a remote agent; passwords are not saved by default, and remote consoles require HTTPS + Web Auth.
 - **Remote native agent**: Forward `:8088` over SSH or Tailscale and run `./scripts/connect-host.sh http://127.0.0.1:8088 gpu-worker-02`.
-- **Add Device**: Open Overview → Add Device on localhost and enter a host name, private IPv4 address and SSH credentials (port 22), then select Connect. Verify the host fingerprint before signing in. The console detects Linux systemd, Windows services, or macOS launchd. Choose Start for a supported registered service such as ollama or comfyui. Linux system units may use noninteractive `sudo -n` if direct start fails. Successful SSH authentication registers the host with your chosen name. It remains offline for scheduling until a model service is reachable. SSH passwords are not saved. Remote consoles require HTTPS and console authentication.
 
 ### 3. Connect Clients (Cursor, Claude Desktop, Grafana)
 
@@ -362,7 +361,7 @@ Before exposing beyond loopback, issue an RBAC token (or set `MCP_REQUIRE_AUTH=t
 │   /api, /v1, /mcp, /metrics) │ /v1   │  OpenAI + Anthropic + REST ·     │      └────────────────────┘
 │  5 Workspaces · Optional Auth│       │  Energy & Cloud ROI · SSH · Disk │
 └──────────────────────────────┘       └────────────────┬─────────────────┘
-                                                        │ SQLAlchemy + Alembic (0001–0022)
+                                                        │ SQLAlchemy + Alembic (0001–0034)
                                                         ▼
                                        ┌──────────────────────────────────┐
                                        │  PostgreSQL 17 (:5440)           │
@@ -423,8 +422,9 @@ backend/app/openai_runtimes.py     vLLM & llama.cpp (llama-server) chat, tool ca
 backend/app/local_runtime.py       Direct GGUF / ComfyUI disk discovery & agent-managed llama-server execution
 backend/app/energy.py              GPU power sampling, TOU tariff billing, Cloud API savings ROI & reconciliation
 backend/app/metrics.py             Prometheus /metrics exposition collector
-backend/migrations/                Alembic PostgreSQL migrations (0001–0022)
+backend/migrations/                Alembic PostgreSQL migrations (0001–0034)
 mcp-package/                       Standalone MCP stdio bridge & `gpucc` CLI (`gpu-control-center-mcp`)
+client-package/                    Lightweight Python client SDK (`gpu-control-center-client`) with idempotent job helpers
 skills/gpu-control-center/         Built-in Claude Code / Codex Agent Skill (`SKILL.md`)
 deploy/grafana/dashboard.json      Ready-to-import Grafana dashboard for Prometheus `/metrics`
 integrations/comfyui/              Optional ComfyUI internal VRAM & loaded-model telemetry extension

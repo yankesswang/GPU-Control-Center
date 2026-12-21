@@ -1,7 +1,5 @@
 # GPU Control Center
 
-@/home/trx50/.codex/RTK.md
-
 - This is the development repository for GPU Control Center.
 - Keep queue ownership and task transitions in the central API. MCP and GUI call the same API; do not create parallel task state in either client.
 - Demo metrics and demo execution must remain explicitly labeled simulated. The native host agent currently executes real Ollama jobs. Do not claim GPU placement or hard VRAM reservation; the scheduler currently grants one slot per host.

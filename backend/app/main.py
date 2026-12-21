@@ -160,7 +160,7 @@ async def lifespan(app):
     database.engine.dispose()
 
 
-app = FastAPI(title='GPU Control Center', version='0.1.0', lifespan=lifespan)
+app = FastAPI(title='GPU Control Center', version='0.3.0', lifespan=lifespan)
 app.add_middleware(web_auth.WebAuthMiddleware)
 install_error_handlers(app)
 

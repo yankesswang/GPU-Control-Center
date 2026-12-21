@@ -15,7 +15,7 @@
 
 [English](README.md) | **繁體中文**
 
-[30 秒免顯卡體驗](#30-秒立即體驗免-gpu) · [30 秒上手範例](#三種最順手的接入方式) · [動態排程演算法](#動態排程演算法怎麼自動幫你派工) · [壓測實測](#可重現多應用搶卡基準測試) · [工具比較](#與其他工具的差異) · [API 指南](docs/external-api.md) · [MCP 指南](docs/mcp.md)
+[30 秒免顯卡體驗](#30-秒立即體驗免-gpu) · [快速開始](#自託管快速開始真實-gpu) · [30 秒上手範例](#三種最順手的接入方式) · [動態排程演算法](#動態排程演算法怎麼自動幫你派工) · [壓測實測](#可重現多應用搶卡基準測試) · [工具比較](#與其他工具的差異) · [API 指南](docs/external-api.md) · [MCP 指南](docs/mcp.md)
 
 </div>
 
@@ -55,7 +55,7 @@
     </td>
     <td width="50%" valign="top">
       <img src="docs/assets/mcp-and-api-hub.png" alt="API 與 MCP 接入中心 — RBAC Token 與一鍵複製設定" width="100%" />
-      <p align="center"><sub><strong>6. API 與 MCP 接入中心</strong> — 18 個 API 端點、23 個 MCP 工具、RBAC Token 與一鍵複製設定</sub></p>
+      <p align="center"><sub><strong>6. API 與 MCP 接入中心</strong> — 20+ 個 API 端點、23 個 MCP 工具、RBAC Token 與一鍵複製設定</sub></p>
     </td>
   </tr>
 </table>
@@ -277,12 +277,8 @@ docker compose -f compose.ghcr.yaml up -d
 
 **快速納管更多主機**：
 - **零安裝區網探測**：Web Console → **運算主機 → 新增主機** → 輸入 IP（並行探測 `:1234`、`:11434`、`:8188`、`:8000`、`:8080`）。
-- **免安裝 SSH Key 遠端遙測**：總覽頁 → **設定遠端連線**（集中管理 Ed25519 金鑰與 `known_hosts` 驗證，支援 Linux/macOS/Windows）。
+- **免安裝 SSH 遠端納管與遙測**：總覽頁 → **新增裝置**（輸入區網 IPv4 與 SSH 帳密並核對指紋）或 **設定遠端連線**（集中管理 Ed25519 金鑰與 `known_hosts`）——不需在遠端安裝 Agent 即可監控 Linux / macOS / Windows 硬體遙測並啟動已註冊服務（如 `ollama`、`comfyui`）；預設不保存 SSH 密碼，遠端控制台需搭配 HTTPS 與控制台登入。
 - **跨主機原生 Agent**：透過 SSH 或 Tailscale 轉發 `:8088` 後執行 `./scripts/connect-host.sh http://127.0.0.1:8088 gpu-worker-02`。
-- **單機安裝、集中監控**：只需在中央主機安裝 GPU Control Center。逐台透過「新增裝置」連線並完成 SSH 偵測，既有主機可從「管理應用」登入。中央端會在 SSH 連線期間定期讀取硬體，將每次成功掃描寫入歷史紀錄。有 GPU 功率讀值時才記錄用電。遠端不需安裝 GCC Agent，也不必啟動模型服務。只加入模型 API 的主機只能回報服務狀態。
-  - Linux 需有 Python 3，Windows 使用 PowerShell 和 CIM。NVIDIA 詳細指標需能執行 `nvidia-smi`。macOS 使用系統工具讀取主機負載和可用的 Apple GPU 使用率。感測器未提供的數值會留空。
-  - 未儲存登入的 SSH 連線有效期為 30 分鐘。在 macOS 中央主機可選擇記住登入，透過鑰匙圈自動重連。掃描失敗或超過 60 秒沒有更新時，舊讀值不再作為即時資料。
-- **新增裝置**：在本機控制台開啟「運算總覽 → 新增裝置」，輸入主機名稱、區網 IPv4、帳號和密碼，按「建立連線」（SSH 連接埠 22）。與主機端核對指紋後登入，系統會辨識 Linux systemd、Windows 服務或 macOS launchd。選擇「啟動」可啟動已註冊且名稱受支援的服務，例如 ollama、comfyui。Linux 系統服務在一般啟動失敗時會嘗試 `sudo -n`，不會傳送密碼給 sudo。驗證成功就以指定名稱新增主機。主機連線狀態與可執行的模型服務分開判斷。預設不保存 SSH 密碼。遠端控制台需要 HTTPS 和控制台登入。
 
 ### 3. 常見客戶端與 Grafana 設定
 
@@ -363,7 +359,7 @@ WEB_AUTH_TTL_SECONDS=43200
 │   /api, /v1, /mcp, /metrics) │ /v1   │  OpenAI + Anthropic + REST ·     │      └────────────────────┘
 │  5 大工作區 · 可選登入保護   │       │  電費與省錢 ROI · SSH · 磁碟空間 │
 └──────────────────────────────┘       └────────────────┬─────────────────┘
-                                                        │ SQLAlchemy + Alembic (0001–0022)
+                                                        │ SQLAlchemy + Alembic (0001–0034)
                                                         ▼
                                        ┌──────────────────────────────────┐
                                        │  PostgreSQL 17 (:5440)           │
@@ -424,8 +420,9 @@ backend/app/openai_runtimes.py     vLLM 與 llama.cpp (llama-server) 對話、To
 backend/app/local_runtime.py       磁碟 GGUF / ComfyUI 掃描與 Agent 納管 llama-server 推論
 backend/app/energy.py              GPU 功耗採樣、TOU 電價帳單、雲端 API 省錢 ROI 與帳單核對
 backend/app/metrics.py             Prometheus /metrics 指標輸出
-backend/migrations/                Alembic PostgreSQL 遷移腳本（0001–0022）
+backend/migrations/                Alembic PostgreSQL 遷移腳本（0001–0034）
 mcp-package/                       獨立 MCP stdio 橋接與 `gpucc` CLI（`gpu-control-center-mcp`）
+client-package/                    輕量 Python Client SDK（`gpu-control-center-client`），支援冪等送單與等待取消
 skills/gpu-control-center/         內建 Claude Code / Codex Agent Skill（`SKILL.md`）
 deploy/grafana/dashboard.json      開箱即用 Grafana 儀表板（對應 `/metrics`）
 integrations/comfyui/              選用 ComfyUI 內部顯存與已載入模型遙測擴充
