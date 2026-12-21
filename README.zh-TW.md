@@ -4,7 +4,7 @@
 
 ### 別再讓 Claude Code、聊天機器人與 ComfyUI 互搶你的本機顯卡了。
 
-**免搬模型、直連既有 Ollama / LM Studio / ComfyUI / vLLM / llama.cpp — 跨 Linux、macOS Apple Silicon 與 Windows 的自託管 OpenAI（`/v1`）＋ Anthropic（`/v1/messages`）＋ MCP 中央排程、`gpucc` CLI，以及真實電費 vs. 雲端省錢儀表板。**
+免搬模型、直連既有 **Ollama / LM Studio / ComfyUI / vLLM / llama.cpp** —— 一個自託管的 **OpenAI · Anthropic · MCP 閘道**、**Fair-Share 排程器**與**真實電費省錢儀表板**。
 
 [![CI](https://github.com/yankesswang/GPU-Control-Center/actions/workflows/ci.yml/badge.svg)](https://github.com/yankesswang/GPU-Control-Center/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -141,16 +141,17 @@ img = client.images.generate(model="comfyui:auto", prompt="minimalist dark works
 - **統一閘道（`/v1` ＋ `/api/v1` ＋ `/mcp`）**：
   - **OpenAI 相容**：`/v1/models`、`/v1/chat/completions`（SSE 串流、多模態視覺、`json_object`/`json_schema`、**Tool Calling** `tools`/`tool_choice`、`"model": "auto"` 與智慧能力別名 `auto:coding` / `auto:reasoning` / `auto:vision` / `auto:fast`）、**`/v1/embeddings`**（`float` 與 `base64`），以及由 ComfyUI 執行的 `/v1/images/generations`。
   - **Anthropic 相容**：**`POST /v1/messages`**（同步與 SSE 串流、`thinking`、`tool_use`/`tool_result`，以及 `claude-*` 別名自動對應本機 `auto`）與 `/v1/messages/count_tokens`。
-  - **生產級原生 REST**：非同步任務（`wait: false`）、自訂 ComfyUI API Workflow（`input_images` ＋ `overrides`）、即時 SSE（`/api/v1/jobs/{id}/stream`）、`Idempotency-Key` 冪等防重送與 **HMAC-SHA256 簽章 Webhook**（`X-GCC-Signature`）。
+  - **生產級原生 REST 與 Python SDK**：非同步任務（`wait: false`）、自訂 ComfyUI API Workflow（`input_images` ＋ `overrides`）、即時 SSE（`/api/v1/jobs/{id}/stream`）、`Idempotency-Key` 冪等防重送、**HMAC-SHA256 簽章 Webhook**（`X-GCC-Signature`），以及輕量 **`gpu-control-center-client` Python SDK**（[`client-package/`](client-package/)）。
   - **Agent 原生 MCP 中心**：**23 個 RBAC 分級工具**（`read`/`infer`/`admin`）、3 個 Resources（`gpu://overview`、`gpu://nodes`、`gpu://models`）、2 個 Prompts、Streamable HTTP ＋ `uvx` stdio 橋接（`mcp-package/`）、`gpucc` CLI 與內建 Agent Skill。
-- **動態 Fair-Share 排程引擎（單一 PostgreSQL 佇列）**：
-  - 綜合 **5 級 SLA**（`realtime` → `background`）、**多來源 Fair-Share 權重**、等待老化、期限急迫度、短任務優先、**Peak-EWMA TTFT 與吞吐學習**、**KV-Cache 前綴／工作階段局部性**、**逐節點與逐模型熔斷器**、**主機回應性保護**（RAM / Linux PSI / 逐卡 VRAM / 顯示輸出卡 / 高溫）、**有界自動閒置模型回收**與 **Dry-Run 試算模擬**（`/explain`）。
+- **動態 Fair-Share 排程引擎與即時派工總覽（單一 PostgreSQL 佇列）**：
+  - 綜合 **5 級 SLA**（`realtime` → `background`）與**優先級分帶**、**多來源 Fair-Share 權重**、等待老化、期限急迫度、短任務優先、**Peak-EWMA TTFT 與吞吐學習**、**KV-Cache 前綴／工作階段局部性**、**逐節點與逐模型熔斷器**、**載入故障轉移**、**主機回應性與磁碟保護**（RAM / Linux PSI / 逐卡 VRAM / 顯示輸出卡 / 高溫 / 磁碟空間）、**有界自動閒置模型回收**與 **Dry-Run 試算模擬**（`/explain`）。
+  - **即時 2D/3D Dispatch Floor（派工視圖）**與白話**引導式排程策略控制台**，即時查看機隊路由、派工日誌與微調排程目標。
 - **跨平台多執行器工作台**：
-  - 直接納管既有 **Ollama**、**LM Studio**（含 Agent 直接管理 `llama-server` GGUF 推論）、**ComfyUI**、**vLLM** 與 **llama.cpp**，支援 **Linux**、**macOS Apple Silicon** 與 **Windows**；內建零安裝區網探測、**持久化 Ed25519 SSH Key 遠端遙測**、拖曳指定 GPU 載入、安全的**磁碟與模型檔案空間清理**、選用**協作式 VRAM 交接（`AUTO_VRAM_HANDOFF=true`）**與每主機 `scrypt` 操作密碼鎖。
-- **真實時間電價帳單、自架省錢 ROI 與 Grafana**：
+  - 直接納管既有 **Ollama**、**LM Studio**（含 Agent 直接管理多卡 `llama-server` GGUF 副本、實測模型 VRAM 紀錄與選用 MTP 預測解碼）、**ComfyUI**、**vLLM** 與 **llama.cpp**，支援 **Linux**、**macOS Apple Silicon** 與 **Windows**；內建零安裝區網探測、免安裝 **SSH 遠端遙測與服務自動啟動**、**單卡「為我保留（Reserve for me）」開關**、拖曳指定 GPU 載入、**隨時手動卸載模型**、安全的**磁碟與模型空間清理**、選用**協作式 VRAM 交接（`AUTO_VRAM_HANDOFF=true`）**與每主機 `scrypt` 操作密碼鎖。
+- **真實時間電價帳單、自架省錢 ROI、硬體遙測與 Grafana**：
   - **彈性電價引擎**：支援單一固定電價、台電 6 級累進、2/3 段時間電價（TOU），內建 `TW / US / EU / UK / JP / CN` 預設方案、基本月費、稅率、7×24 熱力圖、逐卡／逐模型成本歸因與 CSV 匯出。
-  - **實測電費 vs. 雲端 API 省錢試算**：自動彙整區間內完成的本機 LLM tokens、embeddings 與 ComfyUI 生圖數量，對照可在電價設定中選擇範本（OpenAI／Anthropic／Google 官方定價）或自訂的 USD 雲端參考費率，於監控面板與 MCP `get_energy_analytics` 即時呈現淨省金額與節省倍率。
-  - **Prometheus `/metrics` ＋ 開箱即用 Grafana 儀表板**：直接匯入 [`deploy/grafana/dashboard.json`](deploy/grafana/dashboard.json) 即可上線監控。
+  - **實測電費 vs. 雲端 API 省錢試算**：自動彙整區間內完成的本機 LLM tokens、embeddings 與 ComfyUI 生圖數量，對照可自訂或套用範本（OpenAI／Anthropic／Google 定價）的 USD 雲端參考費率，於監控面板與 MCP `get_energy_analytics` 即時呈現淨省金額與節省倍率。
+  - **硬體歷史、感測器告警與 Grafana**：長期 GPU/CPU 溫度與 VRAM 曲線、主機感測器溫度、控制台內系統通知與維運日誌（Ops Log），加上 **Prometheus `/metrics`** 與開箱即用 [`deploy/grafana/dashboard.json`](deploy/grafana/dashboard.json)。
 
 ---
 

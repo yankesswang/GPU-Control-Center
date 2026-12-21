@@ -4,7 +4,7 @@
 
 ### Stop your AI agents, chatbots, and ComfyUI from fighting over your local GPUs.
 
-**One self-hosted OpenAI (`/v1`) + Anthropic (`/v1/messages`) + MCP gateway, Fair-Share scheduler, `gpucc` CLI, and real electricity-cost vs. cloud-savings dashboard for your existing Ollama, LM Studio, ComfyUI, vLLM & llama.cpp hosts — across Linux, macOS Apple Silicon, and Windows.**
+One self-hosted **OpenAI · Anthropic · MCP gateway**, **Fair-Share scheduler**, and **power-cost ROI dashboard** for your existing **Ollama, LM Studio, ComfyUI, vLLM & llama.cpp** machines.
 
 [![CI](https://github.com/yankesswang/GPU-Control-Center/actions/workflows/ci.yml/badge.svg)](https://github.com/yankesswang/GPU-Control-Center/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -141,16 +141,17 @@ img = client.images.generate(model="comfyui:auto", prompt="minimalist dark works
 - **Unified Gateway (`/v1` + `/api/v1` + `/mcp`)**:
   - **OpenAI-compatible**: `/v1/models`, `/v1/chat/completions` (SSE streaming, multimodal vision, `json_object`/`json_schema`, **Tool Calling** `tools`/`tool_choice`, `"model": "auto"` + smart capability aliases `auto:coding` / `auto:reasoning` / `auto:vision` / `auto:fast`), **`/v1/embeddings`** (`float` & `base64`), and `/v1/images/generations` via ComfyUI.
   - **Anthropic-compatible**: **`POST /v1/messages`** (sync + SSE streaming, `thinking`, `tool_use`/`tool_result`, automatic `claude-*` alias fallback to local `auto`) + `/v1/messages/count_tokens`.
-  - **Production REST**: Async jobs (`wait: false`), custom ComfyUI API workflows (`input_images` + `overrides`), live SSE (`/api/v1/jobs/{id}/stream`), `Idempotency-Key`, and **HMAC-SHA256 signed webhooks** (`X-GCC-Signature`).
+  - **Production REST & Python SDK**: Async jobs (`wait: false`), custom ComfyUI API workflows (`input_images` + `overrides`), live SSE (`/api/v1/jobs/{id}/stream`), `Idempotency-Key`, **HMAC-SHA256 signed webhooks** (`X-GCC-Signature`), and lightweight **`gpu-control-center-client` Python SDK** ([`client-package/`](client-package/)).
   - **Agent-Native MCP Hub**: **23 RBAC MCP tools** (`read`/`infer`/`admin`), 3 resources (`gpu://overview`, `gpu://nodes`, `gpu://models`), 2 prompts, Streamable HTTP + `uvx` stdio bridge (`mcp-package/`), `gpucc` CLI, and built-in Agent Skill.
-- **Dynamic Fair-Share Scheduler (Single PostgreSQL Source of Truth)**:
-  - Combines **5 SLA classes** (`realtime` → `background`), **per-source Fair-Share weights**, wait aging, deadline urgency, SJF bias, **Peak-EWMA TTFT & throughput**, **KV-cache prefix / session locality**, **per-node & per-model circuit breakers**, **host responsiveness guards** (RAM / Linux PSI / per-card VRAM / display-GPU / thermal), **automatic bounded idle-model recovery**, and **explainable Dry-Run simulations** (`/explain`).
+- **Dynamic Fair-Share Scheduler & Live Dispatch Floor (Single PostgreSQL Source of Truth)**:
+  - Combines **5 SLA classes** (`realtime` → `background`) & **priority bands**, **per-source Fair-Share weights**, wait aging, deadline urgency, SJF bias, **Peak-EWMA TTFT & throughput**, **KV-cache prefix / session locality**, **per-node & per-model circuit breakers**, **load failover**, **host responsiveness & disk guards** (RAM / Linux PSI / per-card VRAM / display-GPU / thermal / disk), **automatic bounded idle-model recovery**, and **explainable Dry-Run simulations** (`/explain`).
+  - **Live 2D/3D Dispatch Floor** & plain-language **Step-by-Step Policy Console** to visualize active fleet routing, inspect dispatch logs, and tune scheduling goals.
 - **Cross-Platform Multi-Runtime Workbench**:
-  - Connects to existing **Ollama**, **LM Studio** (+ direct agent-managed `llama-server` GGUF execution), **ComfyUI**, **vLLM**, and **llama.cpp** across **Linux**, **macOS Apple Silicon**, and **Windows** — with zero-install LAN auto-discovery, persistent **Ed25519 SSH Key remote telemetry**, drag-to-GPU placement for LM Studio & ComfyUI, safe **disk & model file storage cleanup**, opt-in **Cooperative VRAM Handoff (`AUTO_VRAM_HANDOFF=true`)**, and per-host `scrypt` operation passwords.
-- **Real Electricity Billing, Cloud Savings ROI & Grafana**:
+  - Connects to existing **Ollama**, **LM Studio** (+ direct agent-managed `llama-server` GGUF replicas with measured VRAM tracking & optional MTP draft decoding), **ComfyUI**, **vLLM**, and **llama.cpp** across **Linux**, **macOS Apple Silicon**, and **Windows** — with zero-install LAN auto-discovery, agentless **SSH remote telemetry & runtime auto-start**, **per-GPU "Reserve for me" toggle**, drag-to-GPU placement, **manual unload anywhere**, safe **disk & model storage cleanup**, opt-in **Cooperative VRAM Handoff (`AUTO_VRAM_HANDOFF=true`)**, and per-host `scrypt` operation passwords.
+- **Real Electricity Billing, Cloud Savings ROI, Hardware Telemetry & Grafana**:
   - **Flexible tariff engine**: Flat, 6-tier Progressive Block, and 2/3-tier Time-of-Use (TOU) with regional presets (`TW / US / EU / UK / JP / CN`), standing charges, VAT, 7×24 heatmaps, per-GPU/per-model attribution, and CSV export.
-  - **Local Electricity vs. Cloud API Savings ROI**: Automatically compares completed local LLM tokens, embeddings, and ComfyUI images against USD reference API rates chosen in the tariff dialog (OpenAI / Anthropic / Google list-price presets, or custom) right in the Monitor workspace and MCP `get_energy_analytics`.
-  - **Prometheus `/metrics` + Ready-to-Import Grafana Dashboard**: Import [`deploy/grafana/dashboard.json`](deploy/grafana/dashboard.json) directly into Grafana.
+  - **Local Electricity vs. Cloud API Savings ROI**: Automatically compares completed local LLM tokens, embeddings, and ComfyUI images against editable USD reference API rates (OpenAI / Anthropic / Google presets or custom) right in the Monitor workspace and MCP `get_energy_analytics`.
+  - **Hardware History, Sensor Alerts & Grafana**: Long-term GPU/CPU thermal & VRAM timelines, host sensor temperatures, in-console system notifications & Ops Log, plus **Prometheus `/metrics`** and ready-to-import [`deploy/grafana/dashboard.json`](deploy/grafana/dashboard.json).
 
 ---
 
