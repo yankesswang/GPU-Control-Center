@@ -36,7 +36,7 @@ EXPECTED_TOOLS = {
 
 
 async def main():
-    url = os.getenv('MCP_URL', 'http://mcp:8001/mcp')
+    url = os.getenv('MCP_URL', 'http://127.0.0.1:8001/mcp')
     token = os.getenv('MCP_API_KEY', '').strip()
     headers = {'Authorization': f'Bearer {token}'} if token else None
 
