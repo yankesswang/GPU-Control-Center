@@ -9,9 +9,11 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import desc, func, inspect, select, text
+from sqlalchemy import delete, desc, func, inspect, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from .config import demo_enabled
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+
+from .host_telemetry import host_telemetry
 from .models import (
     DEFAULT_TIERED_RATES,
     DEFAULT_TOU_SCHEDULE,
@@ -22,6 +24,7 @@ from .models import (
     TariffSetting,
     now,
 )
+from .node_status import compute_node_status
 
 RANGE_SPECS: dict[str, tuple[timedelta | None, int]] = {
     # range_key: (lookback_delta, bucket_seconds)
@@ -634,16 +637,130 @@ def _finite_number(val: Any) -> float | None:
     return f if math.isfinite(f) else None
 
 
-def get_or_create_tariff(db) -> TariffSetting:
-    setting = db.get(TariffSetting, 'default')
+def get_or_create_tariff(db, for_update: bool = False) -> TariffSetting:
+    stmt = select(TariffSetting).where(TariffSetting.id == 'default')
+    if for_update:
+        stmt = stmt.with_for_update()
+    setting = db.scalar(stmt)
     if setting is None:
+        dialect = db.bind.dialect.name if db.bind is not None else 'postgresql'
+        insert_fn = sqlite_insert if dialect == 'sqlite' else pg_insert
         db.execute(
-            pg_insert(TariffSetting)
+            insert_fn(TariffSetting)
             .values(**_default_tariff_values_from_env())
             .on_conflict_do_nothing(index_elements=['id'])
         )
-        setting = db.get(TariffSetting, 'default')
+        setting = db.scalar(stmt)
     return setting
+
+
+def prune_old_power_samples(db, retention_days: int = 365, limit: int = 5000) -> int:
+    """Batch-delete PowerSample rows older than `retention_days` (<= 0 disables pruning)."""
+    if retention_days <= 0 or limit <= 0:
+        return 0
+    cutoff = now() - timedelta(days=int(retention_days))
+    subq = (
+        select(PowerSample.id)
+        .where(PowerSample.recorded_at < cutoff)
+        .order_by(PowerSample.recorded_at.asc(), PowerSample.id.asc())
+        .limit(int(limit))
+    )
+    res = db.execute(delete(PowerSample).where(PowerSample.id.in_(subq)))
+    return int(res.rowcount or 0)
+
+
+def _union_interval_seconds(intervals: list[tuple[float, float]]) -> float:
+    """Return total wall-clock seconds covered by the union of [start, end] intervals."""
+    if not intervals:
+        return 0.0
+    sorted_iv = sorted(intervals, key=lambda pair: pair[0])
+    total = 0.0
+    cur_start, cur_end = sorted_iv[0]
+    for start, end in sorted_iv[1:]:
+        if start <= cur_end:
+            if end > cur_end:
+                cur_end = end
+        else:
+            total += cur_end - cur_start
+            cur_start, cur_end = start, end
+    total += cur_end - cur_start
+    return max(0.0, total)
+
+
+def _local_bucket_key(ts: datetime, bucket_s: int, tz_offset_hours: float) -> tuple[int, datetime, datetime]:
+    """Align bucket boundaries to the configured local timezone offset."""
+    epoch_s = int(ts.timestamp())
+    tz_offset_s = int(round(float(tz_offset_hours) * 3600.0))
+    local_epoch_s = epoch_s + tz_offset_s
+    b_local_epoch = (local_epoch_s // bucket_s) * bucket_s
+    b_key = b_local_epoch - tz_offset_s
+    b_utc = datetime.fromtimestamp(b_key, tz=timezone.utc)
+    b_local = _local_datetime(b_utc, tz_offset_hours)
+    return b_key, b_utc, b_local
+
+
+def _fetch_downsampled_samples(
+    db,
+    model_cls,
+    *,
+    start_utc: datetime | None,
+    node_id: str | None,
+    include_simulated: bool,
+    max_rows: int,
+) -> tuple[list[Any], int, dict[str, float]]:
+    """Fetch samples bounded to `max_rows` using per-node stratified sampling so no node is dropped."""
+    count_q = select(model_cls.node_id, func.count()).group_by(model_cls.node_id)
+    if start_utc is not None:
+        count_q = count_q.where(model_cls.recorded_at >= start_utc)
+    if node_id:
+        count_q = count_q.where(model_cls.node_id == node_id)
+    if not include_simulated:
+        count_q = count_q.where(model_cls.simulated.is_(False))
+
+    node_counts = {nid: int(cnt) for nid, cnt in db.execute(count_q).all()}
+    total_rows = sum(node_counts.values())
+    if total_rows == 0:
+        return [], 0, {}
+
+    if total_rows <= max_rows:
+        stmt = select(model_cls).order_by(model_cls.recorded_at.asc(), model_cls.id.asc())
+        if start_utc is not None:
+            stmt = stmt.where(model_cls.recorded_at >= start_utc)
+        if node_id:
+            stmt = stmt.where(model_cls.node_id == node_id)
+        if not include_simulated:
+            stmt = stmt.where(model_cls.simulated.is_(False))
+        samples = db.scalars(stmt).all()
+        return samples, total_rows, {nid: 1.0 for nid in node_counts}
+
+    stride = max(2, math.ceil(total_rows / max_rows))
+    rn_col = func.row_number().over(
+        partition_by=model_cls.node_id,
+        order_by=[model_cls.recorded_at.asc(), model_cls.id.asc()],
+    ).label('rn')
+    ranked_q = select(model_cls.id.label('sid'), rn_col)
+    if start_utc is not None:
+        ranked_q = ranked_q.where(model_cls.recorded_at >= start_utc)
+    if node_id:
+        ranked_q = ranked_q.where(model_cls.node_id == node_id)
+    if not include_simulated:
+        ranked_q = ranked_q.where(model_cls.simulated.is_(False))
+    ranked_sub = ranked_q.subquery()
+    stmt = (
+        select(model_cls)
+        .join(ranked_sub, model_cls.id == ranked_sub.c.sid)
+        .where(((ranked_sub.c.rn - 1) % stride) == 0)
+        .order_by(model_cls.recorded_at.asc(), model_cls.id.asc())
+    )
+    samples = db.scalars(stmt).all()
+    kept_counts: dict[str, int] = defaultdict(int)
+    for s in samples:
+        kept_counts[s.node_id] += 1
+    scale_by_node = {
+        nid: (node_counts[nid] / kept_counts[nid]) if kept_counts.get(nid, 0) > 0 else float(stride)
+        for nid in node_counts
+    }
+    return samples, total_rows, scale_by_node
 
 
 def _local_datetime(ts: datetime, offset_hours: float) -> datetime:
@@ -1066,10 +1183,13 @@ def _compute_live_power(
     current_cycle_kwh: float | None = None,
 ) -> dict[str, Any]:
     cutoff = now() - timedelta(seconds=20)
-    stmt = select(Node).where(Node.last_seen >= cutoff).order_by(Node.name)
+    stmt = select(Node).order_by(Node.name)
     if node_id:
         stmt = stmt.where(Node.id == node_id)
-    nodes = db.scalars(stmt).all()
+    nodes = [
+        n for n in db.scalars(stmt).all()
+        if compute_node_status(n, cutoff) != 'offline'
+    ]
 
     gpu_w = 0.0
     host_overhead_w = 0.0
@@ -1080,7 +1200,7 @@ def _compute_live_power(
         is_sim = (node.mode == 'demo') or bool((node.metrics or {}).get('simulated'))
         if is_sim and not include_simulated:
             continue
-        gpus = (node.metrics or {}).get('gpus') or []
+        gpus = host_telemetry(node.metrics or {}).get('gpus') or []
         node_gpu_w = 0.0
         has_power = False
         for pos, g in enumerate(gpus):
@@ -1175,11 +1295,13 @@ def _compute_bill_analytics(
     *,
     node_id: str | None,
     telemetry_by_date: dict[str, dict[str, float]],
+    bills: list[ElectricityBill] | None = None,
 ) -> dict[str, Any]:
-    stmt = select(ElectricityBill).order_by(desc(ElectricityBill.billing_date), desc(ElectricityBill.created_at))
-    if node_id:
-        stmt = stmt.where((ElectricityBill.node_id == node_id) | (ElectricityBill.node_id.is_(None)))
-    bills = db.scalars(stmt).all()
+    if bills is None:
+        stmt = select(ElectricityBill).order_by(desc(ElectricityBill.billing_date), desc(ElectricityBill.created_at))
+        if node_id:
+            stmt = stmt.where((ElectricityBill.node_id == node_id) | (ElectricityBill.node_id.is_(None)))
+        bills = db.scalars(stmt).all()
 
     bill_items = []
     for b in bills:
@@ -1270,17 +1392,18 @@ def _build_insights(
                         'metric': f'-{pct:.1f}%',
                     })
                 else:
-                    extra = abs(tou_diff)
-                    off_zh, off_en = _off_peak_hint(tariff)
-                    insights.append({
-                        'id': 'peak_exposure',
-                        'severity': 'warning',
-                        'title_zh': '尖峰時段負載偏高，可透過離峰排程節費',
-                        'title_en': 'High peak-hour exposure — off-peak shifting recommended',
-                        'body_zh': f"目前尖峰用電佔比 {summary['peak_kwh_share_pct']:.1f}%。若將批次推論或訓練移至離峰時段（{off_zh}），可降低約 {summary['shift_50_peak_savings']:.2f} {cur}；改用單一費率亦可少付 {extra:.2f} {cur}。",
-                        'body_en': f"{summary['peak_kwh_share_pct']:.1f}% of energy ran during peak hours. Shifting 50% of peak load to {off_en} saves ~{summary['shift_50_peak_savings']:.2f} {cur}.",
-                        'metric': f"{summary['peak_kwh_share_pct']:.0f}% peak",
-                    })
+                    if tariff.tariff_mode != 'flat':
+                        extra = abs(tou_diff)
+                        off_zh, off_en = _off_peak_hint(tariff)
+                        insights.append({
+                            'id': 'peak_exposure',
+                            'severity': 'warning',
+                            'title_zh': '尖峰時段負載偏高，可透過離峰排程節費',
+                            'title_en': 'High peak-hour exposure — off-peak shifting recommended',
+                            'body_zh': f"目前尖峰用電佔比 {summary['peak_kwh_share_pct']:.1f}%。若將批次推論或訓練移至離峰時段（{off_zh}），可降低約 {summary['shift_50_peak_savings']:.2f} {cur}；改用單一費率亦可少付 {extra:.2f} {cur}。",
+                            'body_en': f"{summary['peak_kwh_share_pct']:.1f}% of energy ran during peak hours. Shifting 50% of peak load to {off_en} saves ~{summary['shift_50_peak_savings']:.2f} {cur}.",
+                            'metric': f"{summary['peak_kwh_share_pct']:.0f}% peak",
+                        })
 
         # 2. Idle power waste insight
         total_idle_cost = sum(g['idle_cost'] for g in gpu_breakdown)
@@ -1389,28 +1512,15 @@ def compute_energy_analytics(
     current_utc = now()
     start_utc = (current_utc - lookback) if lookback is not None else None
 
-    stmt = select(PowerSample).order_by(PowerSample.recorded_at.asc(), PowerSample.id.asc())
-    if start_utc is not None:
-        stmt = stmt.where(PowerSample.recorded_at >= start_utc)
-    if node_id:
-        stmt = stmt.where(PowerSample.node_id == node_id)
-    if not include_simulated:
-        stmt = stmt.where(PowerSample.simulated.is_(False))
-
-    # Count first so huge multi-month datasets stay fast (downsample if > 36,000 raw rows)
-    count_stmt = select(func.count()).select_from(PowerSample)
-    if start_utc is not None:
-        count_stmt = count_stmt.where(PowerSample.recorded_at >= start_utc)
-    if node_id:
-        count_stmt = count_stmt.where(PowerSample.node_id == node_id)
-    if not include_simulated:
-        count_stmt = count_stmt.where(PowerSample.simulated.is_(False))
-    total_rows = int(db.scalar(count_stmt) or 0)
-
-    stride = max(1, total_rows // 30000) if total_rows > 30000 else 1
-    if stride > 1:
-        stmt = stmt.where((PowerSample.id % stride) == 0)
-    samples = db.scalars(stmt).all()
+    # Stratified per-node sampling keeps huge multi-month datasets fast without dropping nodes.
+    samples, total_rows, scale_by_node = _fetch_downsampled_samples(
+        db,
+        PowerSample,
+        start_utc=start_utc,
+        node_id=node_id,
+        include_simulated=include_simulated,
+        max_rows=30000,
+    )
 
     if range_key == 'all' and samples:
         span_s = max(1.0, (samples[-1].recorded_at - samples[0].recorded_at).total_seconds())
@@ -1481,16 +1591,16 @@ def compute_energy_analytics(
     flat_equiv_cost = 0.0
     tou_equiv_cost = 0.0
     shift_50_peak_savings = 0.0
-    total_observed_s = 0.0
+    observed_intervals: list[tuple[float, float]] = []
     has_simulated = False
 
-    power_values: list[float] = []
+    sample_power_records: list[tuple[float, str, float, float]] = []
     util_values: list[float] = []
     temp_values: list[float] = []
 
     buckets: dict[int, dict[str, Any]] = {}
-    heatmap_acc: list[list[dict[str, float]]] = [
-        [{'w_sum': 0.0, 'kwh': 0.0, 'cost': 0.0, 'n': 0.0} for _ in range(24)]
+    heatmap_acc: list[list[dict[str, Any]]] = [
+        [{'node_w': {}, 'kwh': 0.0, 'cost': 0.0, 'n': 0} for _ in range(24)]
         for _ in range(7)
     ]
     gpu_acc: dict[tuple[str, int], dict[str, Any]] = {}
@@ -1505,8 +1615,10 @@ def compute_energy_analytics(
         if ts.tzinfo is None:
             ts = ts.replace(tzinfo=timezone.utc)
         local_dt = _local_datetime(ts, tariff.timezone_offset_hours)
-        dt_s = float(s.interval_s) * stride
+        dt_s = float(s.interval_s) * scale_by_node.get(s.node_id, 1.0)
         hours = dt_s / 3600.0
+        ts_epoch = ts.timestamp()
+        observed_intervals.append((ts_epoch, ts_epoch + dt_s))
 
         gpu_w = max(0.0, float(s.gpu_power_w))
         host_w = base_w
@@ -1545,16 +1657,16 @@ def compute_energy_analytics(
         total_energy_cost += s_cost
         flat_equiv_cost += s_flat_cost
         tou_equiv_cost += s_tou_cost
-        total_observed_s += dt_s
 
         if tier == 'peak' or (tier in ('flat', 'tiered') and is_tou_peak):
             peak_kwh += s_total_kwh
             peak_cost += s_cost
-            off_rate = float(
-                tariff.non_summer_off_peak_rate if (use_seasonal and not is_summer) else tariff.off_peak_rate
-            )
-            if rate > off_rate:
-                shift_50_peak_savings += (s_total_kwh * 0.5) * (rate - off_rate) * tax_mult
+            if tariff.tariff_mode != 'flat':
+                off_rate = float(
+                    tariff.non_summer_off_peak_rate if (use_seasonal and not is_summer) else tariff.off_peak_rate
+                )
+                if rate > off_rate:
+                    shift_50_peak_savings += (s_total_kwh * 0.5) * (rate - off_rate) * tax_mult
         elif tier == 'mid_peak':
             mid_peak_kwh += s_total_kwh
             mid_peak_cost += s_cost
@@ -1562,7 +1674,7 @@ def compute_energy_analytics(
             off_peak_kwh += s_total_kwh
             off_peak_cost += s_cost
 
-        power_values.append(total_w)
+        sample_power_records.append((ts_epoch, s.node_id, total_w, dt_s))
         if s.avg_utilization is not None:
             util_values.append(float(s.avg_utilization))
         if s.avg_temperature_c is not None:
@@ -1573,18 +1685,15 @@ def compute_energy_analytics(
         telemetry_by_date[day_key]['kwh'] += s_total_kwh
         telemetry_by_date[day_key]['cost'] += s_cost
 
-        # Time-series bucket
-        epoch_s = int(ts.timestamp())
-        b_key = (epoch_s // bucket_s) * bucket_s
+        # Time-series bucket (aligned to local timezone)
+        b_key, b_utc, b_local = _local_bucket_key(ts, bucket_s, tariff.timezone_offset_hours)
         b = buckets.get(b_key)
         if b is None:
-            b_utc = datetime.fromtimestamp(b_key, tz=timezone.utc)
-            b_local = _local_datetime(b_utc, tariff.timezone_offset_hours)
             b = {
                 'ts': b_utc.isoformat(),
                 'label': _bucket_label(b_local, bucket_s),
-                'total_w_sum': 0.0,
-                'gpu_w_sum': 0.0,
+                'node_w': {},
+                'node_gpu_w': {},
                 'max_total_w': total_w,
                 'min_total_w': total_w,
                 'kwh': 0.0,
@@ -1600,8 +1709,12 @@ def compute_energy_analytics(
                 'tier': tier,
             }
             buckets[b_key] = b
-        b['total_w_sum'] += total_w
-        b['gpu_w_sum'] += gpu_w
+        nw = b['node_w'].setdefault(s.node_id, [0.0, 0])
+        nw[0] += total_w
+        nw[1] += 1
+        ngw = b['node_gpu_w'].setdefault(s.node_id, [0.0, 0])
+        ngw[0] += gpu_w
+        ngw[1] += 1
         if total_w > b['max_total_w']:
             b['max_total_w'] = total_w
         if total_w < b['min_total_w']:
@@ -1624,10 +1737,12 @@ def compute_energy_analytics(
 
         # 7x24 Heatmap cell (Mon=0..Sun=6)
         cell = heatmap_acc[local_dt.weekday()][local_dt.hour]
-        cell['w_sum'] += total_w
+        cw = cell['node_w'].setdefault(s.node_id, [0.0, 0])
+        cw[0] += total_w
+        cw[1] += 1
         cell['kwh'] += s_total_kwh
         cell['cost'] += s_cost
-        cell['n'] += 1.0
+        cell['n'] += 1
 
         # Node breakdown
         na = node_acc.get(s.node_id)
@@ -1743,7 +1858,22 @@ def compute_energy_analytics(
             if isinstance(toks, (int, float)) and not isinstance(toks, bool) and toks > 0:
                 job_tokens[job_id] = int(toks)
 
-    # Statistical distribution of total power
+    # Statistical distribution of cluster total power
+    if len(node_acc) <= 1:
+        power_values = [rec[2] for rec in sample_power_records]
+    else:
+        max_dt = max((rec[3] for rec in sample_power_records), default=4.0)
+        slot_s = max(10, min(bucket_s, int(round(max_dt))))
+        slot_nodes: dict[int, dict[str, list[float]]] = {}
+        for ts_epoch, nid, tw, _ in sample_power_records:
+            sl = int(ts_epoch // slot_s)
+            pair = slot_nodes.setdefault(sl, {}).setdefault(nid, [0.0, 0.0])
+            pair[0] += tw
+            pair[1] += 1.0
+        power_values = [
+            sum(pair[0] / pair[1] for pair in nodes_map.values())
+            for nodes_map in slot_nodes.values()
+        ]
     sorted_pw = sorted(power_values)
     n_pw = len(sorted_pw)
     mean_w = (sum(sorted_pw) / n_pw) if n_pw else 0.0
@@ -1755,7 +1885,8 @@ def compute_energy_analytics(
     std_w = math.sqrt(variance)
     load_factor = (mean_w / max_w) if max_w > 0 else 0.0
 
-    # Fixed monthly charge (prorated across observed window) + Tax accounting
+    # Fixed monthly charge (prorated across observed wall-clock window) + Tax accounting
+    total_observed_s = _union_interval_seconds(observed_intervals)
     observed_hours = total_observed_s / 3600.0
     prorated_fixed_pre_tax = (
         fixed_monthly * (observed_hours / (30.0 * 24.0))
@@ -1804,7 +1935,6 @@ def compute_energy_analytics(
     timeseries = []
     for k in sorted(buckets.keys()):
         b = buckets[k]
-        cnt = max(1, b['samples'])
         tier = b['tier']
         if tariff.tariff_mode in ('tou_tw', 'tou_custom', 'tou_3tier'):
             tier_weights = [
@@ -1813,11 +1943,13 @@ def compute_energy_analytics(
                 ('off_peak', b['off_peak_kwh']),
             ]
             tier = max(tier_weights, key=lambda item: item[1])[0]
+        avg_total_w = sum(pair[0] / pair[1] for pair in b['node_w'].values() if pair[1] > 0)
+        avg_gpu_w = sum(pair[0] / pair[1] for pair in b['node_gpu_w'].values() if pair[1] > 0)
         timeseries.append({
             'ts': b['ts'],
             'label': b['label'],
-            'avg_total_w': round(b['total_w_sum'] / cnt, 1),
-            'avg_gpu_w': round(b['gpu_w_sum'] / cnt, 1),
+            'avg_total_w': round(avg_total_w, 1),
+            'avg_gpu_w': round(avg_gpu_w, 1),
             'max_total_w': round(b['max_total_w'], 1),
             'min_total_w': round(b['min_total_w'], 1),
             'kwh': round(b['kwh'], 4),
@@ -1836,7 +1968,7 @@ def compute_energy_analytics(
         hours_out = []
         for h_idx in range(24):
             c = heatmap_acc[d_idx][h_idx]
-            avg_hw = (c['w_sum'] / c['n']) if c['n'] > 0 else 0.0
+            avg_hw = sum(pair[0] / pair[1] for pair in c['node_w'].values() if pair[1] > 0) if c['node_w'] else 0.0
             if avg_hw > heatmap_max_w:
                 heatmap_max_w = avg_hw
             sample_local = ref_monday + timedelta(days=d_idx, hours=h_idx)
@@ -1969,13 +2101,39 @@ def compute_energy_analytics(
         },
     }
 
-    # For bill reconciliation, also include telemetry from all time if range_key wasn't 'all'
-    if range_key != 'all':
-        bill_count = int(db.scalar(select(func.count()).select_from(ElectricityBill)) or 0)
-        if bill_count > 0:
+    # Query bills once and bound reconciliation telemetry scan strictly to bill periods
+    bill_stmt = select(ElectricityBill).order_by(desc(ElectricityBill.billing_date), desc(ElectricityBill.created_at))
+    if node_id:
+        bill_stmt = bill_stmt.where((ElectricityBill.node_id == node_id) | (ElectricityBill.node_id.is_(None)))
+    bills = db.scalars(bill_stmt).all()
+
+    if range_key != 'all' and bills:
+        valid_ranges: list[tuple[date, date]] = []
+        for b in bills:
+            ps = _parse_iso_date(b.period_start)
+            pe = _parse_iso_date(b.period_end)
+            if ps and pe and pe >= ps:
+                valid_ranges.append((ps, pe))
+        if valid_ranges:
+            min_p_start = min(ps for ps, _ in valid_ranges)
+            max_p_end = max(pe for _, pe in valid_ranges)
+            tz = timezone(timedelta(hours=float(tariff.timezone_offset_hours)))
+            recon_start_local = datetime(min_p_start.year, min_p_start.month, min_p_start.day, 0, 0, 0, tzinfo=tz)
+            recon_end_local = datetime(max_p_end.year, max_p_end.month, max_p_end.day, 0, 0, 0, tzinfo=tz) + timedelta(days=1)
+            query_start_utc = (
+                _billing_cycle_start_utc(recon_start_local, cycle_months, tariff.timezone_offset_hours)
+                if tariff.tariff_mode == 'tiered'
+                else recon_start_local.astimezone(timezone.utc)
+            )
+            query_end_utc = recon_end_local.astimezone(timezone.utc)
             all_by_date: dict[str, dict[str, float]] = defaultdict(lambda: {'kwh': 0.0, 'cost': 0.0})
-            recon_q = select(PowerSample.recorded_at, PowerSample.interval_s, PowerSample.gpu_power_w).order_by(
-                PowerSample.recorded_at.asc(), PowerSample.id.asc()
+            recon_q = (
+                select(PowerSample.recorded_at, PowerSample.interval_s, PowerSample.gpu_power_w)
+                .where(
+                    PowerSample.recorded_at >= query_start_utc,
+                    PowerSample.recorded_at < query_end_utc,
+                )
+                .order_by(PowerSample.recorded_at.asc(), PowerSample.id.asc())
             )
             if not include_simulated:
                 recon_q = recon_q.where(PowerSample.simulated.is_(False))
@@ -2001,7 +2159,9 @@ def compute_energy_analytics(
                 all_by_date[local_d]['cost'] += r_cost * tax_mult
             telemetry_by_date = all_by_date
 
-    bill_analytics = _compute_bill_analytics(db, tariff, node_id=node_id, telemetry_by_date=telemetry_by_date)
+    bill_analytics = _compute_bill_analytics(
+        db, tariff, node_id=node_id, telemetry_by_date=telemetry_by_date, bills=bills
+    )
     cloud_savings = _compute_cloud_savings(
         db,
         tariff,
@@ -2012,13 +2172,17 @@ def compute_energy_analytics(
     )
     insights = _build_insights(summary, live, tariff, gpu_breakdown, bill_analytics)
 
-    # Available recorded node options (union of registered nodes + historical samples)
+    # Available recorded node options (exclude demo/simulated when include_simulated=False regardless of ENABLE_DEMO)
     seen_nodes: dict[str, str] = {}
     for n in db.scalars(select(Node).order_by(Node.name)).all():
-        if n.mode == 'demo' and not include_simulated and not demo_enabled():
+        is_sim = (n.mode == 'demo') or bool((n.metrics or {}).get('simulated'))
+        if is_sim and not include_simulated:
             continue
         seen_nodes[n.id] = n.name
-    for nid, nname in db.execute(select(PowerSample.node_id, PowerSample.node_name).distinct()).all():
+    hist_nodes_q = select(PowerSample.node_id, PowerSample.node_name).distinct()
+    if not include_simulated:
+        hist_nodes_q = hist_nodes_q.where(PowerSample.simulated.is_(False))
+    for nid, nname in db.execute(hist_nodes_q).all():
         seen_nodes.setdefault(nid, nname)
 
     return {

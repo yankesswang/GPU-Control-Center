@@ -81,6 +81,14 @@ def test_heartbeat_records_hardware_history_and_debounced_alerts(client):
     assert res.status_code == 200
     data = res.json()
     assert data['summary']['sample_count'] == 2
+    for key, seconds in [('15m', 6), ('1h', 30), ('24h', 300)]:
+        result = client.get(f'/api/hardware/analytics?range={key}').json()
+        assert result['bucket_seconds'] == seconds
+        point = result['timeseries'][-1]
+        assert point['avg_temp_c'] == 59.5 and point['max_temp_c'] == 84
+        if seconds < 60:
+            assert point['label'].count(':') == 2
+    assert client.get('/api/hardware/export?range=15m').status_code == 200
     assert data['summary']['has_simulated'] is False
     assert data['summary']['thermal']['max_c'] == 84.0
     assert data['summary']['runtimes_uptime_pct']['lmstudio'] == 100.0
@@ -164,3 +172,24 @@ def test_hardware_events_crud_maintenance_audit_and_csv_export(client):
     # Delete manual note
     assert client.delete(f'/api/hardware/events/{ev_id}').status_code == 200
     assert client.delete(f'/api/hardware/events/{ev_id}').status_code == 404
+
+
+def test_mac_sensor_banks_are_separate_from_gpu_temperatures(client):
+    from app.mac_temperatures import summarize
+
+    banks = summarize([('PMU tdie1', 64), ('PMU tdie2', 85), ('PMU2 tdie3', 45),
+                       ('NAND CH0 temp', 50), ('PMU tcal', 99), ('PMU tdie4', float('nan'))])
+    assert banks == {'PMU tdie': 85, 'PMU2 tdie': 45, 'NAND': 50}
+    for host in ('mac1', 'mac2'):
+        data = {'name': host, 'mode': 'host', 'metrics': {'sensor_temps': banks, 'cpu_percent': 15,
+                'gpus': [{'name': 'Apple M6', 'index': 0, 'vendor': 'apple'}]}}
+        assert client.put('/api/agent/nodes/' + host, headers=AUTH, json=data).status_code == 200
+    url = '/api/hardware/analytics?range=15m'
+    assert len(client.get(url).json()['sensor_series_meta']) == 6
+    result = client.get(url + '&node_id=mac1').json()
+    point = result['timeseries'][-1]
+    assert point['sensor_temps'] == {'mac1#' + k: v for k, v in banks.items()}
+    assert point['avg_temp_c'] is None and point['max_temp_c'] is None
+    assert not result['events']
+    assert not client.get(url + '&gpu_index=0').json()['sensor_series_meta']
+    assert 'mac1 · NAND' in client.get('/api/hardware/export?range=15m').text

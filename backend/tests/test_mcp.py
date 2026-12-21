@@ -29,6 +29,7 @@ def env(monkeypatch):
     monkeypatch.setenv('INTERNAL_API_TOKEN', 'mcp-test-internal-token')
     monkeypatch.delenv('WEB_AUTH_PASSWORD', raising=False)
     monkeypatch.setenv('ENABLE_DEMO', 'true')
+    monkeypatch.delenv('WEB_AUTH_PASSWORD', raising=False)
     monkeypatch.delenv('MCP_API_KEY', raising=False)
     monkeypatch.setenv('MCP_REQUIRE_AUTH', 'false')
     monkeypatch.setenv('MCP_DEFAULT_ROLE', 'admin')

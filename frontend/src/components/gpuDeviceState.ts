@@ -22,13 +22,14 @@ export function runtimeProviderLabel(provider: LlmRuntime, directLlama = false, 
     case 'lmstudio': return directLlama ? directLabel : 'LM Studio';
     case 'ollama': return 'Ollama';
     case 'vllm': return 'vLLM';
+    case 'mlx': return 'MLX';
     case 'llamacpp': return 'llama.cpp';
   }
 }
 
 export function residentsOnGpu(node: Node, gpuIndex: number): GpuResidentItem[] {
   const items: GpuResidentItem[] = [];
-  for (const provider of ['lmstudio', 'ollama', 'vllm', 'llamacpp'] as const) {
+  for (const provider of ['lmstudio', 'ollama', 'vllm', 'llamacpp', 'mlx'] as const) {
     const models = node.metrics[provider]?.loaded_models || [];
     for (const model of models) {
       const obs = model.observed_gpus?.find(g => g.index === gpuIndex);

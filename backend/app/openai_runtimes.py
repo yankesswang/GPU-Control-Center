@@ -6,6 +6,8 @@ Neither runtime exposes dynamic model load/unload over HTTP; models are configur
 from __future__ import annotations
 
 import json
+import math
+import ntpath
 import os
 import time
 from typing import Any, Callable
@@ -41,7 +43,7 @@ def _build_catalog_spec(
     loaded: bool = True,
 ) -> dict[str, Any]:
     model_type = _classify_model_type(model_id)
-    label = 'vLLM' if runtime == 'vllm' else ('llama.cpp' if runtime == 'llamacpp' else runtime)
+    label = 'vLLM' if runtime == 'vllm' else ('llama.cpp' if runtime == 'llamacpp' else runtime.upper())
     full_id = f'{runtime}:{model_id}'
     return {
         'id': full_id,
@@ -81,6 +83,19 @@ def _build_runtime_info(
     if parallel_slots is not None and parallel_slots > 0:
         info['parallel_slots'] = parallel_slots
     return info
+
+
+def mlx_inventory(client: httpx.Client, model: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Only advertise the configured model. MLX also lists incomplete HF cache entries."""
+    response = client.get('/v1/models', timeout=3.0)
+    response.raise_for_status()
+    data = response.json()
+    if not isinstance(data, dict) or not isinstance(data.get('data'), list):
+        raise ValueError('Invalid MLX model inventory')
+    if not any(isinstance(m, dict) and m.get('id') == model for m in data['data']):
+        raise ValueError('Configured MLX model missing')
+    specs = [_build_catalog_spec('mlx', model, None)]
+    return specs, _build_runtime_info('mlx', specs)
 
 
 def vllm_inventory(
@@ -218,7 +233,7 @@ def llamacpp_inventory(
             candidate = (
                 alias.strip()
                 if isinstance(alias, str) and alias.strip()
-                else (os.path.basename(model_path.strip()) if isinstance(model_path, str) and model_path.strip() else '')
+                else (ntpath.basename(model_path.strip()) if isinstance(model_path, str) and model_path.strip() else '')
             )
             specs: list[dict[str, Any]] = []
             if candidate and len(candidate) <= 90:
@@ -396,27 +411,36 @@ def generate_openai_compat(
     model_full = job['model']
     raw_model = model_full.split(':', 1)[1] if ':' in model_full else model_full
     params = job.get('parameters') if isinstance(job.get('parameters'), dict) else {}
-    label = 'vLLM' if runtime_name == 'vllm' else ('llama.cpp' if runtime_name == 'llamacpp' else runtime_name)
+    label = 'vLLM' if runtime_name == 'vllm' else ('llama.cpp' if runtime_name == 'llamacpp' else runtime_name.upper())
 
     messages = _build_messages(job, params)
-    requested_max_tokens = int(params.get('max_tokens', 256))
-    est_prompt_tokens, _ = estimate_prompt_tokens(params)
-    effective_max_tokens, clamped_from = clamp_max_tokens(
-        requested_max_tokens,
-        est_prompt_tokens,
-        context_length,
-    )
+    # An explicit null (or invalid) max_tokens leaves the limit to the runtime; an absent one means 256.
+    requested_max_tokens = _positive_int(params.get('max_tokens', 256))
+    effective_max_tokens: int | None = None
+    clamped_from = None
+    if requested_max_tokens is not None:
+        est_prompt_tokens, _ = estimate_prompt_tokens(params)
+        effective_max_tokens, clamped_from = clamp_max_tokens(
+            requested_max_tokens,
+            est_prompt_tokens,
+            context_length,
+        )
     payload: dict[str, Any] = {
         'model': raw_model,
         'messages': messages,
         'stream': True,
         'stream_options': {'include_usage': True},
-        'max_tokens': effective_max_tokens,
     }
-    for float_key in ('temperature', 'top_p', 'min_p', 'repeat_penalty', 'presence_penalty', 'frequency_penalty'):
+    if effective_max_tokens is not None:
+        payload['max_tokens'] = effective_max_tokens
+    for float_key in ('temperature', 'top_p', 'min_p', 'presence_penalty', 'frequency_penalty'):
         raw_val = params.get(float_key)
-        if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
+        if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool) and math.isfinite(raw_val):
             payload[float_key] = float(raw_val)
+    raw_rp = params.get('repeat_penalty') if params.get('repeat_penalty') is not None else params.get('repetition_penalty')
+    if isinstance(raw_rp, (int, float)) and not isinstance(raw_rp, bool) and math.isfinite(raw_rp):
+        rp_key = 'repetition_penalty' if runtime_name == 'vllm' else 'repeat_penalty'
+        payload[rp_key] = float(raw_rp)
     for int_key in ('top_k', 'seed'):
         raw_val = params.get(int_key)
         if isinstance(raw_val, int) and not isinstance(raw_val, bool):
@@ -445,7 +469,7 @@ def generate_openai_compat(
         payload['cache_prompt'] = True
 
     raw_timeout = params.get('timeout_seconds', 180)
-    if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool) and raw_timeout > 0:
+    if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool) and math.isfinite(raw_timeout) and raw_timeout > 0:
         timeout_s = max(10.0, min(600.0, float(raw_timeout)))
     else:
         timeout_s = 180.0

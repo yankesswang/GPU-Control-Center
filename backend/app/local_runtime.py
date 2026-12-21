@@ -14,6 +14,7 @@ import shutil
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -318,19 +319,7 @@ def discover_disk_lmstudio_models(
                     alt = f'{key[:80]}-{suffix}'
                     suffix += 1
                 key = alt
-            try:
-                shard = _SHARD_RE.search(fpath.stem)
-                if shard:
-                    prefix = fpath.stem[:shard.start()]
-                    count = int(shard.group(2))
-                    size_bytes = sum(
-                        fpath.with_name(f'{prefix}-{part:05d}-of-{count:05d}{fpath.suffix}').stat().st_size
-                        for part in range(1, count + 1)
-                    )
-                else:
-                    size_bytes = fpath.stat().st_size
-            except OSError:
-                size_bytes = 0
+            size_bytes = _gguf_total_size_bytes(fpath)
             hdr = read_gguf_header(fpath)
             header_ctx = hdr.get('context_length')
             max_ctx = int(header_ctx) if isinstance(header_ctx, int) and header_ctx >= 256 else None
@@ -437,8 +426,10 @@ def discover_disk_comfyui_snapshot(models_dir: Path | None = None) -> dict[str, 
 def _backend_rank(binary_path: Path) -> tuple[int, tuple[int, int, int]]:
     parent = binary_path.parent.name.lower()
     if 'nvidia-cuda12' in parent or 'cuda12' in parent:
-        family = 4
+        family = 5
     elif 'nvidia-cuda' in parent or 'cuda' in parent:
+        family = 4
+    elif 'metal' in parent or 'rocm' in parent or 'hip' in parent:
         family = 3
     elif 'vulkan' in parent:
         family = 2
@@ -449,24 +440,52 @@ def _backend_rank(binary_path: Path) -> tuple[int, tuple[int, int, int]]:
     return family, version
 
 
+def _gguf_total_size_bytes(fpath: Path) -> int:
+    """Total bytes across every part of a sharded GGUF (name-00001-of-0000N.gguf), else the file's size."""
+    try:
+        shard = _SHARD_RE.search(fpath.stem)
+        if shard:
+            prefix = fpath.stem[:shard.start()]
+            count = int(shard.group(2))
+            return sum(
+                fpath.with_name(f'{prefix}-{part:05d}-of-{count:05d}{fpath.suffix}').stat().st_size
+                for part in range(1, count + 1)
+            )
+        return fpath.stat().st_size
+    except OSError:
+        return 0
+
+
+def _is_executable_binary(candidate: Path) -> bool:
+    if not candidate.is_file():
+        return False
+    if os.name == 'nt' or sys.platform == 'win32':
+        return candidate.suffix.lower() in ('.exe', '.bat', '.cmd', '')
+    return os.access(candidate, os.X_OK)
+
+
 def find_llama_server() -> tuple[Path, Path] | None:
     """Locate an executable llama-server binary and its shared library directory."""
     env_bin = os.getenv('LLAMA_SERVER_BIN', '').strip()
     if env_bin:
         candidate = Path(env_bin).expanduser()
-        if candidate.is_file() and os.access(candidate, os.X_OK):
+        if _is_executable_binary(candidate):
             return candidate, candidate.parent
 
-    on_path = shutil.which('llama-server')
-    if on_path:
-        p = Path(on_path)
-        return p, p.parent
+    names = ('llama-server.exe', 'llama-server') if (os.name == 'nt' or sys.platform == 'win32') else ('llama-server',)
+    for bin_name in names:
+        on_path = shutil.which(bin_name)
+        if on_path:
+            p = Path(on_path)
+            return p, p.parent
 
     backends_root = Path.home() / '.lmstudio' / 'extensions' / 'backends'
     if backends_root.is_dir():
         candidates = [
-            p for p in backends_root.glob('llama.cpp-*/llama-server')
-            if p.is_file() and os.access(p, os.X_OK)
+            p
+            for bin_name in names
+            for p in backends_root.glob(f'llama.cpp-*/{bin_name}')
+            if _is_executable_binary(p)
         ]
         if candidates:
             best = max(candidates, key=_backend_rank)
@@ -1004,17 +1023,31 @@ class LocalLlamaManager:
 
         port = _allocate_free_port()
         env = os.environ.copy()
+        existing_path = env.get('PATH', '')
+        env['PATH'] = f'{lib_dir}{os.pathsep}{existing_path}' if existing_path else str(lib_dir)
         existing_ld = env.get('LD_LIBRARY_PATH', '')
-        env['LD_LIBRARY_PATH'] = f'{lib_dir}:{existing_ld}' if existing_ld else str(lib_dir)
+        env['LD_LIBRARY_PATH'] = f'{lib_dir}{os.pathsep}{existing_ld}' if existing_ld else str(lib_dir)
+        if sys.platform == 'darwin':
+            existing_dyld = env.get('DYLD_LIBRARY_PATH', '')
+            env['DYLD_LIBRARY_PATH'] = f'{lib_dir}{os.pathsep}{existing_dyld}' if existing_dyld else str(lib_dir)
         env['CUDA_DEVICE_ORDER'] = 'PCI_BUS_ID'
         if effective_cfg['gpu_offload_ratio'] <= 0.0:
             env['CUDA_VISIBLE_DEVICES'] = ''
+            env['HIP_VISIBLE_DEVICES'] = ''
+            env['ROCR_VISIBLE_DEVICES'] = ''
+            env['GGML_VK_VISIBLE_DEVICES'] = ''
         elif replica_gpu_uuid is not None:
             env['CUDA_VISIBLE_DEVICES'] = replica_gpu_uuid
+            for var in ('HIP_VISIBLE_DEVICES', 'ROCR_VISIBLE_DEVICES', 'GGML_VK_VISIBLE_DEVICES'):
+                env.pop(var, None)
         elif normalized_gpus is not None:
-            env['CUDA_VISIBLE_DEVICES'] = ','.join(str(i) for i in normalized_gpus)
+            gpu_csv = ','.join(str(i) for i in normalized_gpus)
+            for var in ('CUDA_VISIBLE_DEVICES', 'HIP_VISIBLE_DEVICES', 'ROCR_VISIBLE_DEVICES', 'GGML_VK_VISIBLE_DEVICES'):
+                env[var] = gpu_csv
         else:
-            env.pop('CUDA_VISIBLE_DEVICES', None)
+            # Auto placement: never inherit a GPU mask from the agent's own environment.
+            for var in ('CUDA_VISIBLE_DEVICES', 'HIP_VISIBLE_DEVICES', 'ROCR_VISIBLE_DEVICES', 'GGML_VK_VISIBLE_DEVICES'):
+                env.pop(var, None)
 
         raw_blk = model_info.get('block_count')
         block_count = (
@@ -1147,7 +1180,7 @@ class LocalLlamaManager:
 
         deadline = time.monotonic() + timeout_s
         try:
-            with httpx.Client(base_url=f'http://127.0.0.1:{port}', timeout=3.0) as probe:
+            with httpx.Client(base_url=f'http://127.0.0.1:{port}', timeout=3.0, trust_env=False) as probe:
                 while time.monotonic() < deadline:
                     rc = proc.poll()
                     if rc is not None:
@@ -1502,7 +1535,7 @@ def generate_direct_llama_replica(manager, job, report, *, host_metrics_snapshot
             on_model_loaded()
 
         try:
-            with httpx.Client(base_url=f'http://127.0.0.1:{inst.port}', timeout=httpx.Timeout(180, connect=5)) as direct_client:
+            with httpx.Client(base_url=f'http://127.0.0.1:{inst.port}', timeout=httpx.Timeout(180, connect=5), trust_env=False) as direct_client:
                 generate_lmstudio(
                     direct_client, job, report,
                     cache_prompt=bool(inst.load_config.get('prompt_cache', True)),
@@ -1608,7 +1641,7 @@ def embed_direct_llama(
                 acquire=True,
                 temporary=False,
             ))
-        with httpx.Client(base_url=f'http://127.0.0.1:{inst.port}', timeout=httpx.Timeout(180, connect=5)) as client:
+        with httpx.Client(base_url=f'http://127.0.0.1:{inst.port}', timeout=httpx.Timeout(180, connect=5), trust_env=False) as client:
             embed_openai_compat(client, job, report, runtime_name='llamacpp')
     finally:
         lease.finish(keep_loaded=True)
@@ -1978,7 +2011,7 @@ def _generate_direct_llama(
             )
 
     try:
-        with httpx.Client(base_url=f'http://127.0.0.1:{inst.port}', timeout=httpx.Timeout(180, connect=5)) as direct_client:
+        with httpx.Client(base_url=f'http://127.0.0.1:{inst.port}', timeout=httpx.Timeout(180, connect=5), trust_env=False) as direct_client:
             generate_lmstudio(
                 direct_client,
                 effective_job,

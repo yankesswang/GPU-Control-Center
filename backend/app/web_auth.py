@@ -16,17 +16,19 @@ from fastapi.responses import JSONResponse
 
 from .errors import ApiError
 from .host_auth import verify_password
-from .net_trust import client_ip, is_secure_request
+from .net_trust import _parse_ip, client_ip, is_secure_request, is_trusted_proxy  # noqa: F401 - re-exported for ssh_setup
 
 logger = logging.getLogger(__name__)
 
 COOKIE_NAME = 'gcc_web_session'
+INTERNAL_MCP_HEADER = 'X-GCC-Internal-Token'
 DEFAULT_USERNAME = 'admin'
 DEFAULT_TTL_SECONDS = 43200  # 12 hours
 MIN_TTL_SECONDS = 300
 MAX_TTL_SECONDS = 604800  # 7 days
 RATE_LIMIT_WINDOW_SECONDS = 60
 RATE_LIMIT_MAX_FAILURES = 8
+MAX_FAILED_ATTEMPT_KEYS = 4096
 
 EXEMPT_API_PATHS = frozenset({
     '/api/auth/status',
@@ -101,7 +103,7 @@ def _verify_payload(token: str | None) -> dict | None:
         return None
     body, sig = token.rsplit('.', 1)
     expected = _b64url_encode(hmac.new(_signing_key(), body.encode('ascii'), hashlib.sha256).digest())
-    if not hmac.compare_digest(sig, expected):
+    if not hmac.compare_digest(sig.encode('utf-8'), expected.encode('utf-8')):
         return None
     try:
         data = json.loads(_b64url_decode(body))
@@ -112,6 +114,11 @@ def _verify_payload(token: str | None) -> dict | None:
 
 def _is_secure_request(request: Request) -> bool:
     return is_secure_request(request)
+
+
+# Names used by the SSH setup flow; the trusted-proxy logic lives in net_trust.
+extract_client_ip = client_ip
+_unwrap_ip = _parse_ip
 
 
 def verify_credentials(username: str, password: str) -> bool:
@@ -149,7 +156,7 @@ def issue_session(request: Request, response: Response, username: str) -> None:
         max_age=ttl,
         httponly=True,
         samesite='lax',
-        secure=_is_secure_request(request),
+        secure=is_secure_request(request),
         path='/',
     )
 
@@ -160,7 +167,7 @@ def clear_session(request: Request, response: Response) -> None:
         path='/',
         samesite='lax',
         httponly=True,
-        secure=_is_secure_request(request),
+        secure=is_secure_request(request),
     )
 
 
@@ -183,7 +190,7 @@ def get_authenticated_username(request: Request) -> str | None:
         return None
     if exp <= time.time():
         return None
-    if not hmac.compare_digest(fp, _credential_fingerprint()):
+    if not hmac.compare_digest(fp.encode('utf-8'), _credential_fingerprint().encode('utf-8')):
         return None
     if not hmac.compare_digest(user.encode('utf-8'), configured_username().encode('utf-8')):
         return None
@@ -219,8 +226,17 @@ def _client_ip(request: Request) -> str:
     return client_ip(request)
 
 
+def _prune_failed_attempts_locked(cutoff: float) -> None:
+    expired = [k for k, timestamps in _failed_attempts.items() if not timestamps or timestamps[-1] < cutoff]
+    for k in expired:
+        _failed_attempts.pop(k, None)
+    while len(_failed_attempts) >= MAX_FAILED_ATTEMPT_KEYS:
+        oldest_key = next(iter(_failed_attempts))
+        _failed_attempts.pop(oldest_key, None)
+
+
 def check_rate_limit(request: Request) -> None:
-    key = _client_ip(request)
+    key = extract_client_ip(request)
     cutoff = time.monotonic() - RATE_LIMIT_WINDOW_SECONDS
     with _rate_lock:
         recent = [ts for ts in _failed_attempts.get(key, []) if ts >= cutoff]
@@ -233,17 +249,20 @@ def check_rate_limit(request: Request) -> None:
 
 
 def record_auth_failure(request: Request) -> None:
-    key = _client_ip(request)
+    key = extract_client_ip(request)
     now_mono = time.monotonic()
     cutoff = now_mono - RATE_LIMIT_WINDOW_SECONDS
     with _rate_lock:
         recent = [ts for ts in _failed_attempts.get(key, []) if ts >= cutoff]
         recent.append(now_mono)
+        if key not in _failed_attempts and len(_failed_attempts) >= MAX_FAILED_ATTEMPT_KEYS:
+            _prune_failed_attempts_locked(cutoff)
+        _failed_attempts.pop(key, None)
         _failed_attempts[key] = recent
 
 
 def clear_auth_failures(request: Request) -> None:
-    key = _client_ip(request)
+    key = extract_client_ip(request)
     with _rate_lock:
         _failed_attempts.pop(key, None)
 

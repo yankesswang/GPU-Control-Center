@@ -3,6 +3,7 @@ import base64
 import binascii
 import copy
 import json
+import math
 import os
 import random
 import re
@@ -290,10 +291,12 @@ def lmstudio_inventory(
         )
     catalog, loaded, model_paths = [], [], {}
     for model in models:
-        key = model['key']
+        if not isinstance(model, dict):
+            continue
+        key = model.get('key')
         if not isinstance(key, str) or not key or len(key) > 90:
             continue
-        model_type = model['type']
+        model_type = model.get('type') if isinstance(model.get('type'), str) and model.get('type') else 'llm'
         raw_size = model.get('size_bytes')
         size_bytes = int(raw_size) if isinstance(raw_size, (int, float)) and not isinstance(raw_size, bool) and raw_size > 0 else None
         raw_max_ctx = model.get('max_context_length')
@@ -305,8 +308,12 @@ def lmstudio_inventory(
         if max_ctx is not None:
             spec['max_context_length'] = max_ctx
         catalog.append(spec)
-        for instance in model['loaded_instances']:
-            inst_id = instance['id']
+        for instance in (model.get('loaded_instances') or []):
+            if not isinstance(instance, dict):
+                continue
+            inst_id = instance.get('id')
+            if not isinstance(inst_id, str) or not inst_id:
+                continue
             entry = dict(name=key, instance_id=inst_id, size_bytes=None, vram_bytes=None)
             if lmstudio_url or sdk_client_factory:
                 detail = sdk_details.get(inst_id)
@@ -497,8 +504,16 @@ def generate_lmstudio(client, job, report, *, cache_prompt: bool | None = None, 
         messages = []
         if isinstance(system_prompt, str) and system_prompt.strip():
             messages.append({'role': 'system', 'content': system_prompt.strip()})
-        messages.append({'role': 'user', 'content': params['prompt']})
-    requested_max_tokens = int(params.get('max_tokens', 256))
+        raw_prompt = params.get('prompt')
+        if not isinstance(raw_prompt, str):
+            raw_prompt = job.get('prompt') if isinstance(job.get('prompt'), str) else params['prompt']
+        messages.append({'role': 'user', 'content': raw_prompt})
+    raw_max_tokens = params.get('max_tokens')
+    requested_max_tokens = (
+        int(raw_max_tokens)
+        if isinstance(raw_max_tokens, (int, float)) and not isinstance(raw_max_tokens, bool) and raw_max_tokens > 0
+        else 256
+    )
     est_prompt_tokens, _ = estimate_prompt_tokens(params)
     effective_max_tokens, clamped_from = clamp_max_tokens(
         requested_max_tokens,
@@ -518,7 +533,7 @@ def generate_lmstudio(client, job, report, *, cache_prompt: bool | None = None, 
         payload['cache_prompt'] = cache_prompt
     for float_key in ('temperature', 'top_p', 'min_p', 'repeat_penalty', 'presence_penalty', 'frequency_penalty'):
         raw_val = params.get(float_key)
-        if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
+        if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool) and math.isfinite(raw_val):
             payload[float_key] = float(raw_val)
     for int_key in ('top_k', 'seed'):
         raw_val = params.get(int_key)
@@ -549,7 +564,7 @@ def generate_lmstudio(client, job, report, *, cache_prompt: bool | None = None, 
         payload['reasoning_effort'] = 'none'
 
     raw_timeout = params.get('timeout_seconds', 180)
-    if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool) and raw_timeout > 0:
+    if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool) and math.isfinite(raw_timeout) and raw_timeout > 0:
         # Long-form generation (a whole-transcript note) can stream for well over 10 minutes.
         timeout_s = max(10.0, min(1800.0, float(raw_timeout)))
     else:
@@ -575,7 +590,7 @@ def generate_lmstudio(client, job, report, *, cache_prompt: bool | None = None, 
             response.raise_for_status()
             for line in iter_stream_lines(response):
                 if time.monotonic() - started > timeout_s:
-                    raise ExecutionUncertain('LM Studio 超過執行時間，保留工作槽。')
+                    raise TimeoutError('LM Studio stream deadline')
                 if not line.startswith('data:'):
                     continue
                 raw = line[5:].strip()
@@ -583,12 +598,18 @@ def generate_lmstudio(client, job, report, *, cache_prompt: bool | None = None, 
                     done = True
                     break
                 part = json.loads(raw)
+                if not isinstance(part, dict):
+                    continue
                 if part.get('error'):
                     raise RuntimeError(str(part['error']))
-                for choice in part.get('choices', []):
+                for choice in (part.get('choices') or []):
+                    if not isinstance(choice, dict):
+                        continue
                     if isinstance(choice.get('finish_reason'), str):
                         finish_reason = choice['finish_reason']
-                    delta = choice.get('delta', {})
+                    delta = choice.get('delta') or {}
+                    if not isinstance(delta, dict):
+                        continue
                     text += delta.get('content') or ''
                     thinking += delta.get('reasoning_content') or ''
                     tc_piece = delta.get('tool_calls')
@@ -617,6 +638,12 @@ def generate_lmstudio(client, job, report, *, cache_prompt: bool | None = None, 
                     ack = report(status='running', runtime_state={'phase': 'generating', 'text': text, 'thinking': thinking, 'chunks_received': chunks})
                     cancel = cancel or ack.get('status') == 'cancelling'
                     last = time.monotonic()
+    except (TimeoutError, httpx.ReadTimeout) as exc:
+        if not chunks:
+            raise ExecutionUncertain('LM Studio 尚未回傳生成內容，無法確認推論狀態。') from exc
+        report(status='unknown', runtime_state={'phase': 'lmstudio_stream_timeout', 'text': text,
+               'thinking': thinking, 'chunks_received': chunks}, message='LM Studio 串流逾時，等待租約到期及節點重新領取工作。')
+        return
     except (httpx.RequestError, ValueError, KeyError, TypeError) as exc:
         raise ExecutionUncertain('LM Studio 串流中斷，無法確認推論已停止。') from exc
     if not done:
@@ -693,6 +720,8 @@ def comfyui_snapshot(client):
         if not isinstance(folders, list) or not all(isinstance(f, str) for f in folders):
             raise ValueError('Invalid model folders')
         def folder_inventory(folder):
+            if not folder or folder in ('.', '..') or '/' in folder or '\\' in folder:
+                return {'folder': folder, 'status': 'unavailable', 'files': []}
             try:
                 files = get('/models/' + quote(folder, safe=''))
                 if not isinstance(files, list) or not all(isinstance(f, str) for f in files):
@@ -1199,14 +1228,14 @@ def _guess_image_mime(filename: str) -> str:
 
 def _num_param(params: dict, key: str, default: float) -> float:
     val = params.get(key)
-    if isinstance(val, (int, float)) and not isinstance(val, bool):
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
         return float(val)
     return float(default)
 
 
 def _int_param(params: dict, key: str, default: int, *, minimum: int | None = None, maximum: int | None = None) -> int:
     val = params.get(key)
-    if isinstance(val, (int, float)) and not isinstance(val, bool):
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
         out = int(val)
     else:
         out = int(default)

@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 import httpx
 from .comfyui_guard import is_comfyui_client_error
 from .context_guard import ContextLengthExceededError, is_context_overflow_error
+from .mlx_manager import MlxManager, resolve_mlx_port
 from .local_runtime import (
     LocalLlamaManager,
     control_direct_llama,
@@ -32,6 +33,7 @@ from .openai_runtimes import (
     embed_openai_compat,
     generate_openai_compat,
     llamacpp_inventory,
+    mlx_inventory,
     vllm_inventory,
 )
 from .placement import attach_gpu_other_processes, collect_gpu_processes, merge_comfyui_active_models
@@ -170,6 +172,77 @@ def _format_agent_error(exc: Exception) -> str:
     return f'推論服務回應異常：{str(exc)[:300]}'
 
 
+def _truncate_heartbeat_lists(
+    capabilities: list[str],
+    catalog: list[dict],
+    limit: int = 200,
+) -> tuple[list[str], list[dict]]:
+    """Cap heartbeat capabilities and model catalog to `limit` items.
+
+    Preserves non-model control capabilities (e.g. `*.model_control`,
+    `comfyui.workflow`) ahead of model IDs so large model libraries never drop
+    control flags or trigger HTTP 422 validation failures.
+    """
+    seen: set[str] = set()
+    control_caps: list[str] = []
+    model_caps: list[str] = []
+    for cap in capabilities:
+        if not isinstance(cap, str) or not cap or cap in seen:
+            continue
+        seen.add(cap)
+        if ':' not in cap:
+            control_caps.append(cap)
+        else:
+            model_caps.append(cap)
+    capped_caps = (control_caps + model_caps)[:limit]
+    capped_catalog = list(catalog)[:limit]
+    return capped_caps, capped_catalog
+
+
+def _send_job_report(
+    client: httpx.Client,
+    node_id: str,
+    job_id: str,
+    attempt_id: str,
+    stop: threading.Event,
+    cancel_event: threading.Event | None = None,
+    **updates,
+) -> dict:
+    payload = {'node_id': node_id, 'attempt_id': attempt_id, 'progress': 0, **updates}
+    if isinstance(payload.get('message'), str) and len(payload['message']) > 1900:
+        payload['message'] = payload['message'][:1900]
+    wait_event = cancel_event or stop
+    while not stop.is_set() and not (cancel_event and cancel_event.is_set()):
+        try:
+            result = client.post(f'/api/agent/jobs/{job_id}/report', json=payload)
+            if result.status_code == 409:
+                raise ExecutionUncertain('Execution attempt no longer accepted by central API')
+            result.raise_for_status()
+            return result.json()
+        except httpx.HTTPStatusError as exc:
+            status_code = exc.response.status_code
+            if 400 <= status_code < 500 and status_code not in (408, 429):
+                raise
+            wait_event.wait(2)
+        except httpx.HTTPError:
+            wait_event.wait(2)
+    raise ExecutionUncertain('Agent stopping')
+
+
+def _stop_pulse(pulse_stop: threading.Event, pulse_thread: threading.Thread) -> None:
+    pulse_stop.set()
+    pulse_thread.join(timeout=15)
+
+
+def _safe_report(report_fn, **kwargs) -> None:
+    if isinstance(kwargs.get('message'), str) and len(kwargs['message']) > 1900:
+        kwargs['message'] = kwargs['message'][:1900]
+    try:
+        report_fn(**kwargs)
+    except (ExecutionUncertain, httpx.HTTPError) as exc:
+        log.warning('Failed to report terminal job status (%s): %s', kwargs.get('status'), type(exc).__name__)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--mode', choices=['demo', 'host'], default='host')
@@ -200,6 +273,9 @@ def main():
 
     lmstudio_url = os.getenv('LMSTUDIO_URL', 'http://127.0.0.1:1234').rstrip('/')
     comfyui_url = os.getenv('COMFYUI_URL', 'http://127.0.0.1:8188').rstrip('/')
+    mlx_model = '' if remote else os.getenv('GCC_MLX_MODEL', '').strip()
+    mlx_port = resolve_mlx_port()
+    mlx_url = os.getenv('GCC_MLX_URL', f'http://127.0.0.1:{mlx_port}').rstrip('/')
     vllm_url = os.getenv('VLLM_URL', 'http://127.0.0.1:8000').rstrip('/')
     llamacpp_url = os.getenv('LLAMACPP_URL', 'http://127.0.0.1:8080').rstrip('/')
     lm_headers = {'Authorization': 'Bearer ' + os.environ['LMSTUDIO_API_TOKEN']} if os.getenv('LMSTUDIO_API_TOKEN') else {}
@@ -214,6 +290,7 @@ def main():
     node_settings = [None]
 
     def _handle_signal(_signum, _frame):
+        # Never acquire locks or perform blocking child waits inside a signal handler.
         stop.set()
         heartbeat_now.set()
         llama_manager.shutdown_all()
@@ -485,6 +562,16 @@ def main():
             raise RuntimeError(f'遠端主機沒有載入 {model_name} 的實例；排程器會為下一次嘗試配置 GPU。')
         return remote_instance_client(inst, timeout), job, 'llamacpp'
 
+    executable = os.getenv('GCC_MLX_EXECUTABLE')
+    manager = None
+    if mlx_model and executable and mlx_url == f'http://127.0.0.1:{mlx_port}' and args.mode == 'host':
+        manager = MlxManager(executable, mlx_model, port=mlx_port)
+        atexit.register(manager.unload)
+        try:
+            manager.load(stop)
+        except (RuntimeError, OSError, ValueError, httpx.HTTPError):
+            log.exception('MLX startup failed; manual load remains available')
+
     def _lmstudio_app_online(studio_client: httpx.Client) -> bool:
         try:
             res = studio_client.get('/api/v1/models', timeout=2.0)
@@ -493,12 +580,27 @@ def main():
         except (httpx.HTTPError, ValueError, KeyError, TypeError):
             return False
 
+    last_probe = 0.0
+    reachable = False
+
+    def ssh_online():
+        nonlocal last_probe, reachable
+        if time.monotonic() - last_probe > 12:
+            last_probe = time.monotonic()
+            try:
+                with socket.create_connection((remote_config.get('host') or node_id, 22), timeout=1.5) as sock:
+                    reachable = sock.recv(4) == b'SSH-'
+            except OSError:
+                reachable = False
+        return reachable
+
     def heartbeat_loop():
         with ExitStack() as stack:
             central = stack.enter_context(httpx.Client(base_url=api, headers=headers, timeout=10))
             runtime = stack.enter_context(httpx.Client(base_url=ollama_url, timeout=3, trust_env=not remote))
             studio = stack.enter_context(httpx.Client(base_url=lmstudio_url, headers=lm_headers, timeout=3, trust_env=not remote))
             comfy = stack.enter_context(httpx.Client(base_url=comfyui_url, timeout=2, trust_env=not remote))
+            mlx_client = stack.enter_context(httpx.Client(base_url=mlx_url, timeout=3, trust_env=False)) if mlx_model else None
             vllm_client = stack.enter_context(httpx.Client(base_url=vllm_url, headers=vllm_headers, timeout=3, trust_env=not remote))
             llamacpp_client = stack.enter_context(httpx.Client(base_url=llamacpp_url, headers=llamacpp_headers, timeout=3, trust_env=not remote))
             pool = stack.enter_context(ThreadPoolExecutor(max_workers=5))
@@ -590,6 +692,13 @@ def main():
                         snap = discover_disk_comfyui_snapshot()
                     snap['loaded_models_telemetry'] = 'unavailable'
                 return comfyui_catalog_from_snapshot(snap), snap
+            def mlx_info():
+                try:
+                    return manager.inventory(mlx_client) if manager else mlx_inventory(mlx_client, mlx_model)
+                except (httpx.HTTPError, ValueError, TypeError):
+                    return [], {'status': 'offline', 'models': 0, 'loaded_models': None,
+                                'loaded_models_status': 'unavailable', 'gpu_placement_supported': False}
+
             def vllm_info():
                 try:
                     return vllm_inventory(vllm_client)
@@ -627,6 +736,8 @@ def main():
                         sampled_at = datetime.now(timezone.utc).isoformat()
                         metrics = {'remote': True, 'simulated': False, 'gpus': []} if remote else host_metrics()
                         metrics['resource_metrics_sampled_at'] = sampled_at
+                        if remote:
+                            metrics['ssh_online'] = ssh_online()
                         gpu_indices = [g['index'] for g in metrics['gpus'] if isinstance(g.get('index'), int)]
                         nvidia_gpus = [g for g in metrics['gpus'] if g.get('vendor', 'nvidia') == 'nvidia']
                         gpu_processes = collect_gpu_processes(nvidia_gpus) if (sys.platform == 'linux' and nvidia_gpus) else {}
@@ -635,11 +746,15 @@ def main():
                         ollama_future = pool.submit(ollama_info, gpu_processes, ollama_matched)
                         studio_future = pool.submit(studio_info, gpu_indices, gpu_processes, studio_matched)
                         comfy_future = pool.submit(comfy_info)
+                        mlx_future = pool.submit(mlx_info) if mlx_client else None
                         vllm_future = pool.submit(vllm_info)
                         llamacpp_future = pool.submit(llamacpp_info)
                         ollama_catalog, metrics['ollama'] = ollama_future.result()
                         studio_catalog, metrics['lmstudio'] = studio_future.result()
                         comfy_catalog, metrics['comfyui'] = comfy_future.result()
+                        mlx_catalog = []
+                        if mlx_future:
+                            mlx_catalog, metrics['mlx'] = mlx_future.result()
                         vllm_catalog, metrics['vllm'] = vllm_future.result()
                         llamacpp_catalog, metrics['llamacpp'] = llamacpp_future.result()
                         if not remote:
@@ -655,7 +770,7 @@ def main():
                             metrics['comfyui']['gpu_placement_supported'] = False
                             # Lets the scheduler route LLM work onto a card held only by an idle ComfyUI cache.
                             metrics['vram_handoff'] = {'enabled': remote_comfyui_handoff_enabled(), 'scope': 'comfyui_to_llm'}
-                        catalog = ollama_catalog + studio_catalog + comfy_catalog + vllm_catalog + llamacpp_catalog
+                        catalog = ollama_catalog + studio_catalog + comfy_catalog + mlx_catalog + vllm_catalog + llamacpp_catalog
                         if not remote:
                             if storage_dirty.is_set() or time.monotonic() - storage_sampled > 60:
                                 storage_dirty.clear()
@@ -667,9 +782,12 @@ def main():
                             # Embedding models too: the scheduler places a job only on hosts listing its model.
                             if m.get('model_type', 'llm') in ('llm', 'embedding')
                             and (m['runtime'] != 'lmstudio' or metrics['lmstudio'].get('status') == 'online')
+                            and (m['runtime'] != 'mlx' or m.get('loaded'))
                             and (m['runtime'] != 'vllm' or metrics['vllm'].get('status') == 'online')
                             and (m['runtime'] != 'llamacpp' or metrics['llamacpp'].get('status') == 'online')
                         ] + ['ollama.model_control', 'storage.delete']
+                        if manager:
+                            capabilities.append('mlx.model_control')
                         if remote and metrics['ollama'].get('status') != 'online':
                             capabilities.remove('ollama.model_control')
                         if metrics['lmstudio'].get('status') == 'online':
@@ -708,6 +826,9 @@ def main():
                         stale_snapshot = heartbeat_epoch[0] != sample_epoch
                     if stale_snapshot:
                         continue
+                    # Control flags first so a large model library never drops them or fails validation.
+                    capabilities, _ = _truncate_heartbeat_lists(capabilities, [], limit=1024)
+                    catalog = catalog[:200]
                     reply = central.put(f'/api/agent/nodes/{node_id}', json={'name': node_name, 'mode': args.mode, 'capabilities': capabilities, 'model_catalog': catalog, 'metrics': metrics})
                     reply.raise_for_status()
                     try:
@@ -968,6 +1089,26 @@ def main():
                                     on_model_reloaded=request_immediate_heartbeat,
                                     on_vram_oom_free=_free_idle_comfy_on_oom,
                                 )
+                elif args.mode == 'host' and job['model'].startswith('mlx:'):
+                    if not mlx_model or job['model'] != f'mlx:{mlx_model}':
+                        raise ValueError('MLX model not configured on this host')
+                    action = (job.get('parameters') or {}).get('model_action')
+                    if action:
+                        if not manager or action not in ('load', 'unload'):
+                            raise RuntimeError('MLX control unavailable')
+                        try:
+                            if action == 'load':
+                                manager.load(stop)
+                            else:
+                                manager.unload()
+                        except (OSError, ValueError, httpx.HTTPError) as exc:
+                            raise RuntimeError(str(exc)) from exc
+                        report(status='completed', progress=100, message=f'MLX {action} completed',
+                               result={'runtime': 'mlx', 'model': mlx_model, 'model_action': action,
+                                       'loaded': manager.ready})
+                    else:
+                        with httpx.Client(base_url=mlx_url, timeout=httpx.Timeout(180, connect=5), trust_env=False) as runtime:
+                            generate_openai_compat(runtime, job, report, runtime_name='mlx')
                 elif args.mode == 'host' and job['model'].startswith('vllm:'):
                     maybe_handoff_vram('vllm', ollama_url=ollama_url, comfyui_url=comfyui_url, remote=remote, report=report)
                     with httpx.Client(base_url=vllm_url, headers=vllm_headers, timeout=httpx.Timeout(180, connect=5), trust_env=not remote) as vllm_runtime:
@@ -1040,13 +1181,13 @@ def main():
             except ExecutionUncertain as exc:
                 # Stop the lease pulse before recording unknown. A late pulse
                 # must never turn an uncertain execution back into running.
-                pulse_stop.set()
-                pulse_thread.join(timeout=15)
+                _stop_pulse(pulse_stop, pulse_thread)
                 try:
-                    report(status='unknown', message=str(exc))
+                    report(status='unknown', message=str(exc)[:1900])
                 except ExecutionUncertain:
                     pass
             except (httpx.HTTPStatusError, RuntimeError, KeyError, ValueError, OSError, subprocess.SubprocessError) as exc:
+                _stop_pulse(pulse_stop, pulse_thread)
                 try:
                     if isinstance(exc, MtpPrerequisiteError):
                         report(
@@ -1084,6 +1225,11 @@ def main():
                         report(status='failed', message=_format_agent_error(exc))
                 except ExecutionUncertain:
                     pass
+            except Exception as exc:
+                # Never strand the attempt as running because of an unexpected executor bug.
+                _stop_pulse(pulse_stop, pulse_thread)
+                log.exception('Unexpected error executing job %s', job.get('id'))
+                _safe_report(report, status='failed', message=f'執行器發生未預期錯誤：{type(exc).__name__}: {str(exc)[:400]}')
             finally:
                 pulse_stop.set()
                 pulse_thread.join(timeout=15)
@@ -1175,7 +1321,15 @@ def main():
             remaining = [th for th, _, _ in active_workers.values()]
         for th in remaining:
             th.join(timeout=60)
-        llama_manager.shutdown_all()
+        if manager:
+            try:
+                manager.unload()
+            except Exception:
+                log.exception('Failed to unload MLX manager during shutdown')
+        try:
+            llama_manager.shutdown_all()
+        except Exception:
+            log.exception('Failed to shutdown llama manager during shutdown')
 
 
 if __name__ == '__main__':

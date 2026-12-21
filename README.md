@@ -281,6 +281,7 @@ Confirm your local runtime URLs in `.env` (`OLLAMA_URL`, `LMSTUDIO_URL`, `COMFYU
 - **Zero-install LAN discovery**: Web Console → **Compute Hosts → Add Host** → enter IP (probes `:1234`, `:11434`, `:8188`, `:8000`, `:8080` in parallel).
 - **Agentless SSH telemetry**: Overview → **Set Up Remote Connection** (managed Ed25519 keypair + `known_hosts` verification across Linux/macOS/Windows).
 - **Remote native agent**: Forward `:8088` over SSH or Tailscale and run `./scripts/connect-host.sh http://127.0.0.1:8088 gpu-worker-02`.
+- **Add Device**: Open Overview → Add Device on localhost and enter a host name, private IPv4 address and SSH credentials (port 22), then select Connect. Verify the host fingerprint before signing in. The console detects Linux systemd, Windows services, or macOS launchd. Choose Start for a supported registered service such as ollama or comfyui. Linux system units may use noninteractive `sudo -n` if direct start fails. Successful SSH authentication registers the host with your chosen name. It remains offline for scheduling until a model service is reachable. SSH passwords are not saved. Remote consoles require HTTPS and console authentication.
 
 ### 3. Connect Clients (Cursor, Claude Desktop, Grafana)
 

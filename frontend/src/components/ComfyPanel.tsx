@@ -1,13 +1,14 @@
 import {useOperationErrorDismissals} from '../useOperationErrorDismissals';
 import {useMemo, useState, type ReactNode} from 'react';
 import { CheckSquare, CircleNotch, Cpu, DotsSixVertical, DownloadSimple, Eject, Eye, EyeSlash, FlowArrow, Queue, SlidersHorizontal, Stack, Star, WarningCircle, X } from '@phosphor-icons/react';
-import { estimateModelVram, formatBytes, modelDisplayName, useFavoriteModels, useModelMemory, type Job, type Node } from '../api';
+import { estimateModelVram, formatBytes, measuredVramMb, modelDisplayName, useFavoriteModels, useModelMemory, type Job, type Node } from '../api';
 import { useI18n } from '../i18n';
 import type { ModelActionHandler, ModelHiddenHandler, ModelRenameHandler } from './ModelControls';
 import { ComfyLoadDialog } from './ComfyLoadDialog';
 import { Badge, EditableModelName, OpErrorBanner, VramFigure } from './ui';
 import { buildComfyDragPayload, useModelDrag } from './modelDrag';
 import { ComfyModelNote } from './ComfyModelNote';
+import { RuntimeStartBar } from './RemoteInventory';
 import { compareModels, ModelSortSelect, useModelSort } from './modelSort';
 import type { ModelNote } from './comfyModelInfo';
 
@@ -147,7 +148,7 @@ export function ComfyPanel({node,jobs,busy,onAction,onRename,onHiddenChange,onNo
       favorite: isFavorite(node.id, item.id),
       usage: getUsageCount(node.id, item.id),
       lastUsedAt: getLastUsedAt(node.id, item.id),
-      vramMb: estimateModelVram({ name: item.file, runtime: 'comfyui', recordedVramMb: getRecordedVramMb(node.id, item.id) }).mb,
+      vramMb: estimateModelVram({ name: item.file, runtime: 'comfyui', recordedVramMb: measuredVramMb(node, item.id) ?? getRecordedVramMb(node.id, item.id) }).mb,
     });
     return [...base].sort((a, b) => compareModels(sortKey, sortable(a), sortable(b)));
   }, [getLastUsedAt, getRecordedVramMb, getUsageCount, isFavorite, node, onlyFavorites, sortKey, visiblePrimaryItems]);
@@ -207,7 +208,7 @@ export function ComfyPanel({node,jobs,busy,onAction,onRename,onHiddenChange,onNo
     const sourceGpuIdx = isPreloaded && preloadedKey !== 'default' ? Number(preloadedKey) : null;
     const starred = isFavorite(node.id, modelId);
     const activeInfo = activeModelMap.get(file);
-    const recordedMb = getRecordedVramMb(node.id, modelId);
+    const recordedMb = measuredVramMb(node, modelId) ?? getRecordedVramMb(node.id, modelId);
     const vramEst = estimateModelVram({
       name: file,
       runtime: 'comfyui',
@@ -306,6 +307,7 @@ export function ComfyPanel({node,jobs,busy,onAction,onRename,onHiddenChange,onNo
       </div>
     </div>
 
+    {node.status!=='offline' && comfy?.status!=='online' && <RuntimeStartBar node={node} provider="comfyui" label="ComfyUI" busy={busy}/>}
     {!comfy || (comfy.status!=='online' && !allGroups.length) ? <p className="gcc-comfy-empty-pad">{comfy ? t('無法連接 ComfyUI，且未偵測到磁碟模型目錄。', 'Unable to reach ComfyUI and no disk model directory detected.') : t('等待 Agent 讀取 ComfyUI。', 'Waiting for host agent to inspect ComfyUI.')}</p> : <>
       {statusBanner && <div className="gcc-model-banner-wrap">{statusBanner.tone === 'error' && latest?.status === 'failed'
         ? <OpErrorBanner error={latest.error} job={latest} onDismiss={() => dismissError(statusBanner.id)} />

@@ -1,6 +1,6 @@
 """Console job queue: create, list, inspect, cancel, retry, artifacts."""
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from sqlalchemy import select
 
 from .. import cluster_service, job_service
@@ -18,7 +18,7 @@ from ..scheduler import (
     equivalent_llm_candidates,
     pick_best_candidate_model,
 )
-from ..schemas import JobInput
+from ..schemas import JobInput, ResolveJobInput
 
 router = APIRouter()
 
@@ -276,6 +276,11 @@ def get_job(job_id: str):
 @router.post('/api/jobs/{job_id}/cancel')
 def cancel(job_id: str):
     return job_service.cancel_job(job_id)
+
+
+@router.post('/api/jobs/{job_id}/resolve')
+def resolve(job_id: str, body: ResolveJobInput, request: Request):
+    return job_service.resolve_job(job_id, body.resolution, body.reason, request)
 
 
 @router.get('/api/jobs/{job_id}/explain')

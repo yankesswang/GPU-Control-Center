@@ -49,6 +49,7 @@ def mcp_info():
         'auth_enabled': active_tokens > 0 or static_key or require_auth_env or web_auth.is_enabled(),
         'auth_enforced_by_tokens': active_tokens > 0,
         'auth_enforced_by_web_login': web_auth.is_enabled(),
+        'web_auth_enabled': web_auth.is_enabled(),
         'static_api_key_configured': static_key,
         'require_auth_env': require_auth_env,
         'default_role': os.getenv('MCP_DEFAULT_ROLE', 'admin'),
@@ -113,21 +114,23 @@ def delete_mcp_token(token_id: str):
 @router.post('/api/mcp/tokens/verify', dependencies=[Depends(internal_auth)])
 def verify_mcp_token(body: McpTokenVerify):
     raw = body.token.strip()
+    web_auth_enabled = web_auth.is_enabled()
     with database.Session.begin() as db:
         if not raw:
-            return {'valid': False, 'auth_required': client_auth_required(db)}
+            return {'valid': False, 'web_auth_enabled': web_auth_enabled, 'auth_required': client_auth_required(db)}
         tok = find_api_token(db, raw)
         if not tok:
-            return {'valid': False, 'auth_required': client_auth_required(db), 'reason': 'invalid'}
+            return {'valid': False, 'web_auth_enabled': web_auth_enabled, 'auth_required': client_auth_required(db), 'reason': 'invalid'}
         if tok.revoked_at is not None:
-            return {'valid': False, 'auth_required': client_auth_required(db), 'reason': 'revoked'}
+            return {'valid': False, 'web_auth_enabled': web_auth_enabled, 'auth_required': client_auth_required(db), 'reason': 'revoked'}
         allowed_apis = list(tok.allowed_apis or ['mcp', 'api'])
         if 'mcp' not in allowed_apis:
-            return {'valid': False, 'auth_required': True, 'reason': 'protocol_not_allowed'}
+            return {'valid': False, 'web_auth_enabled': web_auth_enabled, 'auth_required': True, 'reason': 'protocol_not_allowed'}
         record_token_use(db, tok)
         return {
             'valid': True,
             'auth_required': True,
+            'web_auth_enabled': web_auth_enabled,
             'token_id': tok.id,
             'name': tok.name,
             'source_tag': tok.source_tag,

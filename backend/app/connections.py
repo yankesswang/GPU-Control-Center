@@ -1,7 +1,12 @@
 """Discover supported remote runtime services on their default ports."""
+from __future__ import annotations
+
 import asyncio
+import ipaddress
 import json
+import os
 import re
+import socket
 import time
 from ipaddress import ip_address
 from urllib.parse import urlsplit
@@ -20,6 +25,83 @@ PROBE_PATHS = {
     'llamacpp': '/v1/models',
 }
 
+_ZERO_NET_V4 = ipaddress.ip_network('0.0.0.0/8')
+_AWS_METADATA_V6 = ipaddress.ip_address('fd00:ec2::254')
+_METADATA_HOSTS = frozenset({
+    'metadata.google.internal',
+    'metadata.goog',
+    'metadata.azure.internal',
+    'instance-data',
+})
+
+
+def _allow_loopback_connections() -> bool:
+    # Hosts reached through an SSH/Tailscale port forward are registered on 127.0.0.1, so loopback stays
+    # allowed by default; set GCC_ALLOW_LOOPBACK_CONNECTIONS=false to refuse it.
+    return os.getenv('GCC_ALLOW_LOOPBACK_CONNECTIONS', 'true').strip().lower() == 'true'
+
+
+def _unwrap_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped
+    return addr
+
+
+def _validate_target_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address, *, allow_loopback: bool) -> None:
+    unwrapped = _unwrap_ip(addr)
+    if unwrapped.is_link_local or unwrapped == _AWS_METADATA_V6:
+        raise ValueError('不允許連線至 Link-Local 或雲端 Metadata 位址。')
+    if unwrapped.is_unspecified or (isinstance(unwrapped, ipaddress.IPv4Address) and unwrapped in _ZERO_NET_V4):
+        raise ValueError('不允許連線至未指定位址。')
+    if unwrapped.is_multicast:
+        raise ValueError('不允許連線至 Multicast 位址。')
+    if unwrapped.is_loopback and not allow_loopback:
+        raise ValueError('不允許連線至本機迴環位址 (loopback)。')
+
+
+def validate_connection_origin(origin: str) -> str:
+    parsed = urlsplit(origin)
+    raw_host = (parsed.hostname or '').strip()
+    if not raw_host:
+        raise ValueError('請輸入有效的主機 IP 或名稱。')
+    host = raw_host.lower().rstrip('.')
+    allow_loopback = _allow_loopback_connections()
+
+    if host in _METADATA_HOSTS:
+        raise ValueError('不允許連線至雲端 Metadata 位址。')
+    if (host == 'localhost' or host.endswith('.localhost')) and not allow_loopback:
+        raise ValueError('不允許連線至本機迴環位址 (loopback)。')
+
+    ip_literal: ipaddress.IPv4Address | ipaddress.IPv6Address | None
+    try:
+        ip_literal = ipaddress.ip_address(host.split('%', 1)[0])
+    except ValueError:
+        ip_literal = None
+
+    if ip_literal is not None:
+        _validate_target_ip(ip_literal, allow_loopback=allow_loopback)
+        return origin
+
+    port = parsed.port or (443 if parsed.scheme == 'https' else 80)
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError:
+        # Allow unresolvable synthetic hostnames (e.g. unit-test MockTransport hosts) to reach transport.
+        return origin
+
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        ip_str = str(sockaddr[0]).split('%', 1)[0]
+        try:
+            resolved_ip = ipaddress.ip_address(ip_str)
+        except ValueError:
+            continue
+        _validate_target_ip(resolved_ip, allow_loopback=allow_loopback)
+
+    return origin
+
 
 class ConnectionInput(BaseModel):
     url: str = Field(min_length=1, max_length=500)
@@ -33,7 +115,8 @@ class ConnectionInput(BaseModel):
         validated = AnyHttpUrl(value)
         if validated.username or validated.password or validated.path not in ('', '/') or validated.query or validated.fragment:
             raise ValueError('請輸入主機 IP 或名稱，不含路徑或帳密。')
-        return str(validated).rstrip('/')
+        cleaned = str(validated).rstrip('/')
+        return validate_connection_origin(cleaned)
 
 
 class AddConnectionInput(ConnectionInput):
@@ -172,11 +255,12 @@ async def probe_service(provider, origin):
                 'model_count': len(data.get('models', [])), 'latency_ms': round((time.monotonic() - started) * 1000)}
     except (TimeoutError, httpx.TimeoutException):
         return {'provider': provider, 'ok': False, 'reason': '連線逾時'}
-    except httpx.HTTPError:
+    except (httpx.HTTPError, OSError):
         return {'provider': provider, 'ok': False, 'reason': '無法建立連線'}
 
 
 async def discover_services(address):
+    validate_connection_origin(address)
     probes = await asyncio.gather(*(probe_service(provider, origin) for provider, origin in service_origins(address).items()))
     services = [item for item in probes if item['ok']]
     return {'ok': bool(services), 'services': services, 'checks': probes,

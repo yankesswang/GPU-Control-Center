@@ -24,11 +24,20 @@ $VenvPython = Join-Path $VenvDir 'Scripts\python.exe'
 $RequirementsFile = Join-Path $BackendDir 'requirements.txt'
 $EnvFile = Join-Path $RepoDir '.env.agent'
 
+function Assert-NoControlChars {
+    param([string]$Name, [string]$Value)
+    if ($Value -match '[\r\n\x00-\x1F]') {
+        throw "Invalid ${Name}: control characters or newlines are not allowed."
+    }
+}
+
 $ApiUrl = $ApiUrl.TrimEnd('/')
-if ($ApiUrl -notmatch '^https?://(\[[0-9a-fA-F:]+\]|[a-zA-Z0-9._-]+)(:[0-9]+)?$') {
+Assert-NoControlChars -Name 'ApiUrl' -Value $ApiUrl
+if ($ApiUrl -notmatch '^https?://(\[[0-9a-fA-F:]+\]|[a-zA-Z0-9._-]+)(:[0-9]{1,5})?$') {
     throw "Invalid ApiUrl '$ApiUrl'. Use an http(s) origin without a path or credentials."
 }
 
+Assert-NoControlChars -Name 'NodeId' -Value $NodeId
 $NodeId = ($NodeId -replace '[^a-zA-Z0-9._-]', '-')
 if ([string]::IsNullOrWhiteSpace($NodeId) -or $NodeId -notmatch '^[a-zA-Z0-9][a-zA-Z0-9._-]{0,99}$') {
     throw "Invalid NodeId '$NodeId'. Use 1-100 letters, numbers, dots, underscores, or hyphens."
@@ -40,7 +49,11 @@ if ([string]::IsNullOrEmpty($AgentToken) -and -not [string]::IsNullOrEmpty($env:
 if ([string]::IsNullOrEmpty($AgentToken) -and (Test-Path -LiteralPath $EnvFile)) {
     $existingLine = Get-Content -LiteralPath $EnvFile | Where-Object { $_ -match '^AGENT_TOKEN=' } | Select-Object -Last 1
     if ($existingLine) {
-        $AgentToken = $existingLine.Substring('AGENT_TOKEN='.Length).Trim()
+        $rawTok = $existingLine.Substring('AGENT_TOKEN='.Length).Trim()
+        if (($rawTok.StartsWith("'") -and $rawTok.EndsWith("'")) -or ($rawTok.StartsWith('"') -and $rawTok.EndsWith('"'))) {
+            $rawTok = $rawTok.Substring(1, $rawTok.Length - 2)
+        }
+        $AgentToken = $rawTok
     }
 }
 if ([string]::IsNullOrEmpty($AgentToken)) {
@@ -52,6 +65,7 @@ if ([string]::IsNullOrEmpty($AgentToken)) {
         [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
     }
 }
+Assert-NoControlChars -Name 'AgentToken' -Value $AgentToken
 if ($AgentToken -notmatch '^[a-zA-Z0-9._-]+$') {
     throw 'AgentToken must contain only letters, numbers, dots, underscores, or hyphens.'
 }
@@ -84,13 +98,31 @@ if ($uvCmd) {
     if ($LASTEXITCODE -ne 0) { throw 'pip install failed.' }
 }
 
-# Write .env.agent (UTF-8 without BOM) and restrict ACL to current user.
+# Write .env.agent (UTF-8 without BOM) with restricted ACL applied BEFORE writing secrets.
+function Validate-RuntimeUrl {
+    param([string]$Name, [string]$Value)
+    Assert-NoControlChars -Name $Name -Value $Value
+    if ($Value -notmatch '^https?://(\[[0-9a-fA-F:]+\]|[a-zA-Z0-9._-]+)(:[0-9]{1,5})?(/[^\s"''`$\\;()|&<>]*)?$') {
+        throw "Invalid $Name '$Value'. Must be a safe http(s) URL."
+    }
+}
+
 $ollamaUrl = if ($env:OLLAMA_URL) { $env:OLLAMA_URL } else { 'http://127.0.0.1:11434' }
 $lmstudioUrl = if ($env:LMSTUDIO_URL) { $env:LMSTUDIO_URL } else { 'http://127.0.0.1:1234' }
 $comfyuiUrl = if ($env:COMFYUI_URL) { $env:COMFYUI_URL } else { 'http://127.0.0.1:8188' }
 $vllmUrl = if ($env:VLLM_URL) { $env:VLLM_URL } else { 'http://127.0.0.1:8000' }
 $llamacppUrl = if ($env:LLAMACPP_URL) { $env:LLAMACPP_URL } else { 'http://127.0.0.1:8080' }
 $autoHandoff = if ($env:AUTO_VRAM_HANDOFF) { $env:AUTO_VRAM_HANDOFF } else { 'false' }
+
+Validate-RuntimeUrl -Name 'OLLAMA_URL' -Value $ollamaUrl
+Validate-RuntimeUrl -Name 'LMSTUDIO_URL' -Value $lmstudioUrl
+Validate-RuntimeUrl -Name 'COMFYUI_URL' -Value $comfyuiUrl
+Validate-RuntimeUrl -Name 'VLLM_URL' -Value $vllmUrl
+Validate-RuntimeUrl -Name 'LLAMACPP_URL' -Value $llamacppUrl
+Assert-NoControlChars -Name 'AUTO_VRAM_HANDOFF' -Value $autoHandoff
+if ($autoHandoff -notmatch '^(true|false)$') {
+    throw "Invalid AUTO_VRAM_HANDOFF '$autoHandoff'. Expected 'true' or 'false'."
+}
 
 $envLines = @(
     "API_URL=$ApiUrl"
@@ -104,22 +136,38 @@ $envLines = @(
     "AUTO_VRAM_HANDOFF=$autoHandoff"
 )
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-[System.IO.File]::WriteAllLines($EnvFile, $envLines, $utf8NoBom)
-$AgentToken = $null
-
 $currentIdentity = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-$acl = Get-Acl -LiteralPath $EnvFile
-$acl.SetAccessRuleProtection($true, $false)
-foreach ($rule in @($acl.Access)) {
-    [void]$acl.RemoveAccessRule($rule)
+
+function Set-OwnerOnlyAcl {
+    param([string]$TargetPath)
+    $acl = Get-Acl -LiteralPath $TargetPath
+    $acl.SetAccessRuleProtection($true, $false)
+    foreach ($rule in @($acl.Access)) {
+        [void]$acl.RemoveAccessRule($rule)
+    }
+    $userRule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+        $currentIdentity,
+        'FullControl',
+        'Allow'
+    )
+    $acl.SetAccessRule($userRule)
+    Set-Acl -LiteralPath $TargetPath -AclObject $acl
 }
-$userRule = New-Object System.Security.AccessControl.FileSystemAccessRule(
-    $currentIdentity,
-    'FullControl',
-    'Allow'
-)
-$acl.SetAccessRule($userRule)
-Set-Acl -LiteralPath $EnvFile -AclObject $acl
+
+$tmpEnvFile = Join-Path $RepoDir (".env.agent." + [System.Guid]::NewGuid().ToString('N') + ".tmp")
+try {
+    $fs = [System.IO.File]::Open($tmpEnvFile, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+    $fs.Dispose()
+    Set-OwnerOnlyAcl -TargetPath $tmpEnvFile
+    [System.IO.File]::WriteAllLines($tmpEnvFile, $envLines, $utf8NoBom)
+    Move-Item -LiteralPath $tmpEnvFile -Destination $EnvFile -Force
+    Set-OwnerOnlyAcl -TargetPath $EnvFile
+} finally {
+    $AgentToken = $null
+    if (Test-Path -LiteralPath $tmpEnvFile) {
+        Remove-Item -LiteralPath $tmpEnvFile -Force -ErrorAction SilentlyContinue
+    }
+}
 
 function Import-AgentEnvFile {
     param([string]$Path)

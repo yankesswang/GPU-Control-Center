@@ -55,7 +55,7 @@ export function HostAuthControl({
           onClick={() => onUnlock(node)}
         >
           <LockSimple size={14} />
-          {t('已鎖定 · 解鎖', 'Locked · Unlock')}
+          {t('已鎖定　解鎖', 'Locked　Unlock')}
         </button>
         <button
           type="button"
@@ -130,7 +130,7 @@ export function HostUnlockDialog({
     setError('');
     try {
       const result = await api<{browser_expires_at?:string|null;expires_at:string|null}>(
-        `/nodes/${node.id}/auth/unlock`, 'POST', { password, remember_browser: true },
+        `/nodes/${encodeURIComponent(node.id)}/auth/unlock`, 'POST', { password, remember_browser: true },
       );
       await onUnlocked(result.browser_expires_at ?? result.expires_at);
     } catch (err) {
@@ -277,7 +277,7 @@ export function HostPasswordSettingsDialog({
     setSaving(true);
     setError('');
     try {
-      await api<Node>(`/nodes/${node.id}/auth/password`, 'PATCH', {
+      await api<Node>(`/nodes/${encodeURIComponent(node.id)}/auth/password`, 'PATCH', {
         current_password: hasExisting ? currentPassword : null,
         new_password: newPassword,
       });
@@ -294,7 +294,7 @@ export function HostPasswordSettingsDialog({
     setSaving(true);
     setError('');
     try {
-      await api<Node>(`/nodes/${node.id}/auth/password`, 'PATCH', {
+      await api<Node>(`/nodes/${encodeURIComponent(node.id)}/auth/password`, 'PATCH', {
         current_password: currentPassword,
         new_password: '',
       });

@@ -302,3 +302,9 @@ class UnifiedJobSubmitRequest(BaseModel):
 
 class ExternalModelAction(ModelAction):
     host_password: str | None = Field(default=None, max_length=128)
+
+
+class ExternalResolveJob(BaseModel):
+    resolution: Literal['failed', 'cancelled'] = 'failed'
+    reason: str | None = Field(default=None, max_length=500)
+    host_password: str | None = Field(default=None, max_length=128)

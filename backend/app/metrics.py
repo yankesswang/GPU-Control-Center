@@ -2,17 +2,19 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import timedelta, timezone
+from datetime import timedelta
 import hmac
 import math
 import os
 from typing import Any
 
 from fastapi import HTTPException, Request
+from .host_telemetry import host_telemetry
 from sqlalchemy import func, literal_column, select
 
 from .config import demo_enabled
 from .models import Job, Node, now
+from .node_status import compute_node_status
 
 PROMETHEUS_CONTENT_TYPE = 'text/plain; version=0.0.4; charset=utf-8'
 ACTIVE_STATUSES = ('running', 'cancelling', 'unknown')
@@ -20,6 +22,7 @@ NODE_STATUSES = ('online', 'offline', 'maintenance')
 JOB_STATUSES = ('queued', 'running', 'cancelling', 'completed', 'failed', 'cancelled', 'unknown')
 SLA_CLASSES = frozenset({'realtime', 'interactive', 'standard', 'batch', 'background'})
 BYTES_PER_MIB = 1024 * 1024
+MAX_METRIC_SOURCES = 50
 
 
 def escape_label_value(value: Any) -> str:
@@ -62,22 +65,7 @@ def _finite_number(val: Any) -> float | None:
 
 
 def _compute_node_status(node: Node, online_cutoff) -> str:
-    metrics_dict = node.metrics if isinstance(node.metrics, dict) else {}
-    last_seen = node.last_seen
-    if last_seen is not None and last_seen.tzinfo is None:
-        last_seen = last_seen.replace(tzinfo=timezone.utc)
-    if last_seen is None or last_seen < online_cutoff:
-        status = 'offline'
-    elif node.maintenance:
-        status = 'maintenance'
-    else:
-        status = 'online'
-    if node.connection_host and not any(
-        isinstance(metrics_dict.get(provider), dict) and metrics_dict[provider].get('status') == 'online'
-        for provider in ('lmstudio', 'ollama', 'comfyui', 'vllm', 'llamacpp')
-    ):
-        status = 'offline'
-    return status
+    return compute_node_status(node, online_cutoff)
 
 
 class _PrometheusBuilder:
@@ -134,7 +122,7 @@ def render_prometheus_metrics(db) -> str:
     builder.register(
         'gcc_nodes_total',
         'gauge',
-        'Total number of registered nodes by status.',
+        'Total number of registered nodes by status and simulated flag.',
     )
     builder.register(
         'gcc_node_up',
@@ -144,32 +132,32 @@ def render_prometheus_metrics(db) -> str:
     builder.register(
         'gcc_node_active_slot',
         'gauge',
-        'Whether a node currently holds an active execution slot (1 slot per host).',
+        'Whether a node currently holds an active execution slot (1 slot per host); simulated label explicitly marks demo nodes.',
     )
     builder.register(
         'gcc_gpu_utilization_percent',
         'gauge',
-        'Reported GPU compute utilization percentage.',
+        'Reported GPU compute utilization percentage (simulated label explicitly marks demo telemetry).',
     )
     builder.register(
         'gcc_gpu_memory_used_bytes',
         'gauge',
-        'Reported GPU VRAM used in bytes.',
+        'Reported GPU VRAM used in bytes (simulated label explicitly marks demo telemetry).',
     )
     builder.register(
         'gcc_gpu_memory_total_bytes',
         'gauge',
-        'Reported GPU total VRAM in bytes.',
+        'Reported GPU total VRAM in bytes (simulated label explicitly marks demo telemetry).',
     )
     builder.register(
         'gcc_gpu_temperature_celsius',
         'gauge',
-        'Reported GPU temperature in degrees Celsius.',
+        'Reported GPU temperature in degrees Celsius (simulated label explicitly marks demo telemetry).',
     )
     builder.register(
         'gcc_gpu_power_draw_watts',
         'gauge',
-        'Reported GPU power draw in watts.',
+        'Reported GPU power draw in watts (simulated label explicitly marks demo telemetry).',
     )
     builder.register(
         'gcc_jobs_total',
@@ -179,7 +167,7 @@ def render_prometheus_metrics(db) -> str:
     builder.register(
         'gcc_jobs_by_source_total',
         'gauge',
-        'Total number of jobs by caller source and status.',
+        'Total number of jobs by normalized caller source and status.',
     )
     builder.register(
         'gcc_jobs_by_sla_total',
@@ -233,13 +221,18 @@ def render_prometheus_metrics(db) -> str:
         ).all()
     )
 
-    node_status_counts: dict[str, int] = {status: 0 for status in NODE_STATUSES}
+    node_status_counts: dict[tuple[str, str], int] = {
+        (status, sim): 0
+        for status in NODE_STATUSES
+        for sim in ('false', 'true')
+    }
 
     for node in nodes:
-        metrics_dict = node.metrics if isinstance(node.metrics, dict) else {}
-        status = _compute_node_status(node, online_cutoff)
-        node_status_counts[status] = node_status_counts.get(status, 0) + 1
+        metrics_dict = host_telemetry(node.metrics) if isinstance(node.metrics, dict) else {}
+        status = compute_node_status(node, online_cutoff)
         is_simulated = (node.mode == 'demo') or bool(metrics_dict.get('simulated'))
+        sim_label = 'true' if is_simulated else 'false'
+        node_status_counts[(status, sim_label)] = node_status_counts.get((status, sim_label), 0) + 1
 
         builder.add(
             'gcc_node_up',
@@ -247,7 +240,7 @@ def render_prometheus_metrics(db) -> str:
             {
                 'node_id': node.id,
                 'node_name': node.name,
-                'simulated': 'true' if is_simulated else 'false',
+                'simulated': sim_label,
             },
         )
         builder.add(
@@ -256,6 +249,7 @@ def render_prometheus_metrics(db) -> str:
             {
                 'node_id': node.id,
                 'node_name': node.name,
+                'simulated': sim_label,
             },
         )
 
@@ -289,6 +283,7 @@ def render_prometheus_metrics(db) -> str:
                         'node_id': node.id,
                         'gpu_index': str(gpu_index),
                         'gpu_name': gpu_name,
+                        'simulated': sim_label,
                     }
 
                     util = _finite_number(gpu.get('utilization'))
@@ -319,7 +314,7 @@ def render_prometheus_metrics(db) -> str:
                     if power_w is not None and power_w >= 0:
                         builder.add('gcc_gpu_power_draw_watts', power_w, gpu_labels)
 
-            for runtime in ('lmstudio', 'ollama', 'vllm', 'llamacpp'):
+            for runtime in ('lmstudio', 'ollama', 'vllm', 'llamacpp', 'mlx'):
                 rt_info = metrics_dict.get(runtime)
                 if isinstance(rt_info, dict):
                     loaded = rt_info.get('loaded_models')
@@ -349,7 +344,12 @@ def render_prometheus_metrics(db) -> str:
                     )
 
     for status in NODE_STATUSES:
-        builder.add('gcc_nodes_total', node_status_counts.get(status, 0), {'status': status})
+        for sim_label in ('false', 'true'):
+            builder.add(
+                'gcc_nodes_total',
+                node_status_counts.get((status, sim_label), 0),
+                {'status': status, 'simulated': sim_label},
+            )
 
     status_counts: dict[str, int] = {status: 0 for status in JOB_STATUSES}
     for job_status, count in db.execute(select(Job.status, func.count()).group_by(Job.status)).all():
@@ -363,11 +363,29 @@ def render_prometheus_metrics(db) -> str:
     source_rows = db.execute(
         select(Job.source, Job.status, func.count()).group_by(Job.source, Job.status)
     ).all()
-    for source, job_status, count in sorted(source_rows, key=lambda r: (str(r[0] or ''), str(r[1] or ''))):
+    raw_source_counts: dict[tuple[str, str], int] = defaultdict(int)
+    source_totals: dict[str, int] = defaultdict(int)
+    for raw_source, job_status, count in source_rows:
+        norm_source = (str(raw_source).strip()[:80] if raw_source is not None else '') or 'unknown'
+        norm_status = (str(job_status).strip() if job_status is not None else '') or 'unknown'
+        cnt = int(count)
+        raw_source_counts[(norm_source, norm_status)] += cnt
+        source_totals[norm_source] += cnt
+
+    top_sources = {
+        src
+        for src, _ in sorted(source_totals.items(), key=lambda kv: (-kv[1], kv[0]))[:MAX_METRIC_SOURCES]
+    }
+    final_source_counts: dict[tuple[str, str], int] = defaultdict(int)
+    for (norm_source, norm_status), cnt in raw_source_counts.items():
+        mapped_source = norm_source if norm_source in top_sources else 'other'
+        final_source_counts[(mapped_source, norm_status)] += cnt
+
+    for (norm_source, norm_status), cnt in sorted(final_source_counts.items()):
         builder.add(
             'gcc_jobs_by_source_total',
-            int(count),
-            {'source': str(source or 'unknown'), 'status': str(job_status or 'unknown')},
+            cnt,
+            {'source': norm_source, 'status': norm_status},
         )
 
     sla_counts: dict[tuple[str, str], int] = defaultdict(int)

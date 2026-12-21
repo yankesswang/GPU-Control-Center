@@ -20,6 +20,7 @@ import time
 from typing import Annotated, Any, Literal
 from urllib.parse import quote
 from uuid import UUID
+from weakref import WeakKeyDictionary
 
 import httpx
 from mcp.server.fastmcp import Context, FastMCP, Image
@@ -29,6 +30,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 import uvicorn
 
+from . import web_auth
 from .mcp_auth import ROLE_LEVEL, role_allows
 
 API_URL = os.getenv('API_URL', 'http://127.0.0.1:8088').rstrip('/')
@@ -47,8 +49,8 @@ class McpCaller:
 
 
 def _default_role() -> str:
-    role = os.getenv('MCP_DEFAULT_ROLE', 'admin').strip().lower()
-    return role if role in ROLE_LEVEL else 'infer'
+    role = os.getenv('MCP_DEFAULT_ROLE', 'read').strip().lower()
+    return role if role in ROLE_LEVEL else 'read'
 
 
 def _api_url() -> str:
@@ -77,7 +79,7 @@ def _build_transport_security() -> TransportSecuritySettings:
     origins_raw = os.getenv('MCP_ALLOWED_ORIGINS', '').strip()
     if hosts_raw == '*' or origins_raw == '*':
         return TransportSecuritySettings(enable_dns_rebinding_protection=False)
-    allowed_hosts = ['localhost:*', '127.0.0.1:*', 'mcp:*']
+    allowed_hosts = ['localhost:*', '127.0.0.1:*', '[::1]:*']
     allowed_origins = ['http://localhost:*', 'http://127.0.0.1:*']
     for h in _parse_csv(hosts_raw):
         if h not in allowed_hosts:
@@ -135,7 +137,7 @@ mcp = FastMCP(
     json_response=True,
     transport_security=_build_transport_security(),
     instructions=(
-        'Manage centrally scheduled local/LAN GPU workloads across Ollama, LM Studio, and ComfyUI hosts. '
+        'Manage centrally scheduled local/LAN GPU workloads across Ollama, LM Studio, ComfyUI, vLLM, llama.cpp, and MLX hosts. '
         'Use list_models or list_nodes to discover online hosts, GPU VRAM, and exact model IDs. '
         'For single-turn text generation, prefer run_inference (submits, waits, and returns generated text directly); '
         'for multi-turn conversations use chat; for ComfyUI images use generate_image then get_artifact. '
@@ -145,6 +147,22 @@ mcp = FastMCP(
         'Running job cancellation waits for a confirmed generation boundary.'
     ),
 )
+
+_client_pool: WeakKeyDictionary[asyncio.AbstractEventLoop, tuple[str, Any, httpx.AsyncClient]] = WeakKeyDictionary()
+
+
+def _get_http_client() -> httpx.AsyncClient:
+    loop = asyncio.get_running_loop()
+    base_url = _api_url()
+    client_cls = httpx.AsyncClient
+    entry = _client_pool.get(loop)
+    if entry is not None:
+        cached_url, cached_cls, cached_client = entry
+        if cached_url == base_url and cached_cls is client_cls and not getattr(cached_client, 'is_closed', False):
+            return cached_client
+    client = client_cls(base_url=base_url, timeout=30.0)
+    _client_pool[loop] = (base_url, client_cls, client)
+    return client
 
 
 async def request(
@@ -159,21 +177,28 @@ async def request(
     internal_token = _internal_token()
     if internal_token and 'X-Internal-Token' not in req_headers:
         req_headers['X-Internal-Token'] = internal_token
-    async with httpx.AsyncClient(base_url=_api_url(), timeout=timeout) as client:
+    client = _get_http_client()
+    try:
+        response = await client.request(
+            method,
+            '/api' + path,
+            json=body,
+            params=params,
+            headers=req_headers or None,
+            timeout=timeout,
+        )
+    except httpx.RequestError as exc:
+        raise ValueError('Central API is unavailable; no new execution was confirmed.') from exc
+    if response.is_error:
+        detail = response.text[:300]
         try:
-            response = await client.request(method, '/api' + path, json=body, params=params, headers=req_headers or None)
-        except httpx.RequestError as exc:
-            raise ValueError('Central API is unavailable; no new execution was confirmed.') from exc
-        if response.is_error:
-            detail = response.text[:300]
-            try:
-                payload = response.json()
-                if isinstance(payload, dict) and isinstance(payload.get('detail'), str):
-                    detail = payload['detail']
-            except Exception:
-                pass
-            raise ValueError(f'Central API returned HTTP {response.status_code}: {detail}')
-        return response.json()
+            payload = response.json()
+            if isinstance(payload, dict) and isinstance(payload.get('detail'), str):
+                detail = payload['detail']
+        except Exception:
+            pass
+        raise ValueError(f'Central API returned HTTP {response.status_code}: {detail}')
+    return response.json()
 
 
 async def request_bytes(path: str, timeout: float = 30.0) -> tuple[bytes, str]:
@@ -240,7 +265,7 @@ def _compact_node(node: dict[str, Any], active_jobs_by_node: dict[str, list[dict
             'power_w': g.get('power_w'),
         })
     runtimes: dict[str, Any] = {}
-    for rt in ('lmstudio', 'ollama'):
+    for rt in ('lmstudio', 'ollama', 'vllm', 'llamacpp', 'mlx'):
         info = metrics.get(rt)
         if isinstance(info, dict):
             runtimes[rt] = {
@@ -437,7 +462,7 @@ async def list_nodes(
 
 @mcp.tool(annotations={'readOnlyHint': True})
 async def list_models(
-    runtime: Literal['all', 'ollama', 'lmstudio', 'comfyui', 'vllm', 'llamacpp', 'demo'] = 'all',
+    runtime: Literal['all', 'ollama', 'lmstudio', 'comfyui', 'vllm', 'llamacpp', 'mlx', 'demo'] = 'all',
     only_available: bool = True,
     only_llm: bool = False,
     include_hidden: bool = False,
@@ -461,7 +486,7 @@ async def list_models(
 
 @mcp.tool(annotations={'readOnlyHint': True})
 async def get_energy_analytics(
-    range: Literal['1h', '6h', '24h', '7d', '30d', '90d', 'all'] = '24h',
+    range: Literal['15m', '1h', '6h', '24h', '7d', '30d', '90d', 'all'] = '24h',
     node_id: Annotated[str, Field(max_length=100)] = '',
     include_simulated: bool = False,
 ) -> dict[str, Any]:
@@ -994,7 +1019,7 @@ async def get_hardware_events(
 
 @mcp.tool(annotations={'readOnlyHint': True})
 async def get_hardware_analytics(
-    range: Literal['1h', '6h', '24h', '7d', '30d', '90d', 'all'] = '24h',
+    range: Literal['15m', '1h', '6h', '24h', '7d', '30d', '90d', 'all'] = '24h',
     node_id: Annotated[str, Field(max_length=100)] = '',
     gpu_index: Annotated[int, Field(ge=0, le=32)] | None = None,
     include_timeseries: bool = False,
@@ -1040,6 +1065,14 @@ async def acknowledge_hardware_events(
 # Model & Host Control Tools (role: admin)
 # ---------------------------------------------------------------------------
 
+async def _unlock_headers(encoded_node: str, host_password: str) -> dict[str, str] | None:
+    if not host_password:
+        return None
+    unlock = await request(f'/nodes/{encoded_node}/auth/unlock', 'POST', {'password': host_password})
+    token = unlock.get('token')
+    return {'X-Host-Auth-Token': token} if token else None
+
+
 @mcp.tool()
 async def manage_model(
     node_id: Annotated[str, Field(min_length=1, max_length=100)],
@@ -1063,12 +1096,7 @@ async def manage_model(
     """
     require_role('admin')
     encoded_node = safe_node_id(node_id)
-    headers: dict[str, str] | None = None
-    if host_password:
-        unlock = await request(f'/nodes/{encoded_node}/auth/unlock', 'POST', {'password': host_password})
-        token = unlock.get('token')
-        if token:
-            headers = {'X-Host-Auth-Token': token}
+    headers = await _unlock_headers(encoded_node, host_password)
     body: dict[str, Any] = {'model': model, 'action': action, 'replace': replace}
     if gpu_indices is not None:
         body['gpu_indices'] = gpu_indices
@@ -1089,21 +1117,27 @@ async def manage_model(
 @mcp.tool()
 async def set_default_runtime(
     node_id: Annotated[str, Field(min_length=1, max_length=100)],
-    runtime: Literal['lmstudio', 'ollama'],
+    runtime: Literal['lmstudio', 'ollama', 'vllm', 'llamacpp', 'mlx'],
+    host_password: str = '',
 ) -> dict[str, Any]:
-    """Switch a compute host's preferred default inference runtime ('lmstudio' or 'ollama'). Requires 'admin' role."""
+    """Switch a compute host's preferred default inference runtime ('lmstudio', 'ollama', 'vllm', 'llamacpp', or 'mlx'). Requires 'admin' role."""
     require_role('admin')
-    return await request(f'/nodes/{safe_node_id(node_id)}/default-runtime', 'PATCH', {'runtime': runtime})
+    encoded_node = safe_node_id(node_id)
+    headers = await _unlock_headers(encoded_node, host_password)
+    return await request(f'/nodes/{encoded_node}/default-runtime', 'PATCH', {'runtime': runtime}, headers=headers)
 
 
 @mcp.tool()
 async def set_node_maintenance(
     node_id: Annotated[str, Field(min_length=1, max_length=100)],
     enabled: bool,
+    host_password: str = '',
 ) -> dict[str, Any]:
     """Enable or disable maintenance mode on a compute host (maintenance hosts stop claiming queued jobs). Requires 'admin' role."""
     require_role('admin')
-    return await request(f'/nodes/{safe_node_id(node_id)}/maintenance', 'PATCH', {'enabled': enabled})
+    encoded_node = safe_node_id(node_id)
+    headers = await _unlock_headers(encoded_node, host_password)
+    return await request(f'/nodes/{encoded_node}/maintenance', 'PATCH', {'enabled': enabled}, headers=headers)
 
 
 # ---------------------------------------------------------------------------
@@ -1172,9 +1206,9 @@ def run_local_llm(task: str, preferred_runtime: str = 'auto') -> str:
 async def health_route(_request: Request):
     api_ok = False
     try:
-        async with httpx.AsyncClient(base_url=_api_url(), timeout=3.0) as client:
-            res = await client.get('/health')
-            api_ok = res.status_code == 200
+        client = _get_http_client()
+        res = await client.get('/health', timeout=3.0)
+        api_ok = res.status_code == 200
     except Exception:
         api_ok = False
     return JSONResponse(
@@ -1200,7 +1234,7 @@ def _extract_bearer_token(scope: dict[str, Any]) -> str:
 async def authenticate_http_token(raw_token: str) -> tuple[McpCaller | None, int, str]:
     """Authenticate an HTTP MCP request. Returns (caller, http_status, error_detail)."""
     static_key = _static_api_key()
-    if raw_token and static_key and hmac.compare_digest(raw_token, static_key):
+    if raw_token and static_key and hmac.compare_digest(raw_token.encode('utf-8'), static_key.encode('utf-8')):
         return (
             McpCaller(
                 authenticated=True,
@@ -1212,17 +1246,23 @@ async def authenticate_http_token(raw_token: str) -> tuple[McpCaller | None, int
             '',
         )
 
+    if len(raw_token) > 4096:
+        return None, 401, 'Invalid MCP API token.'
+
     internal_tok = _internal_token()
     if internal_tok:
         try:
-            async with httpx.AsyncClient(base_url=_api_url(), timeout=5.0) as client:
-                res = await client.post(
-                    '/api/mcp/tokens/verify',
-                    headers={'X-Internal-Token': internal_tok},
-                    json={'token': raw_token},
-                )
+            client = _get_http_client()
+            res = await client.post(
+                '/api/mcp/tokens/verify',
+                headers={'X-Internal-Token': internal_tok},
+                json={'token': raw_token},
+                timeout=5.0,
+            )
         except httpx.RequestError:
             return None, 503, 'Central API unavailable to verify MCP authentication.'
+        if res.status_code == 422:
+            return None, 401, 'Invalid MCP API token.'
         if res.status_code != 200:
             return None, 503, f'MCP token verification failed (HTTP {res.status_code}).'
         data = res.json()
@@ -1230,7 +1270,7 @@ async def authenticate_http_token(raw_token: str) -> tuple[McpCaller | None, int
             return (
                 McpCaller(
                     authenticated=True,
-                    role=data.get('role', 'infer'),
+                    role=data.get('role', 'read'),
                     source_tag=data.get('source_tag'),
                     client_name=data.get('name', 'mcp-client'),
                     token_id=data.get('token_id'),
@@ -1241,7 +1281,13 @@ async def authenticate_http_token(raw_token: str) -> tuple[McpCaller | None, int
         if raw_token:
             reason = 'MCP API token has been revoked.' if data.get('reason') == 'revoked' else 'Invalid MCP API token.'
             return None, 401, reason
-        if data.get('auth_required') or static_key or _require_auth_env():
+        if (
+            data.get('auth_required')
+            or data.get('web_auth_enabled')
+            or web_auth.is_enabled()
+            or static_key
+            or _require_auth_env()
+        ):
             return None, 401, 'Authentication required. Supply Authorization: Bearer <token> or X-API-Key header.'
         return (
             McpCaller(authenticated=False, role=_default_role(), source_tag=None, client_name='open-local'),
@@ -1252,7 +1298,7 @@ async def authenticate_http_token(raw_token: str) -> tuple[McpCaller | None, int
     # Fallback when INTERNAL_API_TOKEN is not provided (e.g., standalone local MCP without central token DB sync)
     if raw_token:
         return None, 401, 'Invalid MCP API token.'
-    if static_key or _require_auth_env():
+    if static_key or _require_auth_env() or web_auth.is_enabled():
         return None, 401, 'Authentication required. Supply Authorization: Bearer <token> or X-API-Key header.'
     return (
         McpCaller(authenticated=False, role=_default_role(), source_tag=None, client_name='open-local'),

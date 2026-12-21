@@ -1,17 +1,21 @@
 """Host agent protocol: heartbeat, claim, report, artifact upload, remote storage deletion."""
 import base64
 import binascii
+import logging
+import threading
 import time
 from datetime import timedelta
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, Header, HTTPException
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 
 from .. import artifacts as artifacts_mod
 from .. import db as database
 from .. import load_failover
+from .. import ssh_setup
+from .. import vram_records
 from .. import ssh_telemetry as ssh_mod
 from .. import stall_watch
 from .. import webhooks as webhooks_mod
@@ -36,6 +40,8 @@ from ..scheduler import (
 )
 from ..schemas import AgentArtifactUpload, Heartbeat, LlamaInstanceRequest, Report
 from ..ssh_telemetry import TelemetryError
+
+MAX_ARTIFACTS_PER_JOB = 64
 
 router = APIRouter()
 
@@ -178,11 +184,27 @@ def heartbeat(node_id: str, body: Heartbeat, x_remote_host: str | None = Header(
             values['name'] = existing.name
         if existing and existing.connection_host:
             values['metrics'] = ssh_mod.ssh_telemetry.overlay(node_id, values['metrics'])
+            # Keep the saved-login SSH inventory (ssh_setup) apart from inference capabilities and live placement.
+            old_metrics = existing.metrics or {}
+            values['metrics']['ssh_remembered'] = bool(old_metrics.get('ssh_remembered'))
+            if 'ssh_inventory' in old_metrics:
+                values['metrics']['ssh_inventory'] = old_metrics['ssh_inventory']
+            snapshot = old_metrics.get('lmstudio_snapshot')
+            if body.metrics.get('lmstudio', {}).get('status') == 'online':
+                snapshot = {'source': 'API', 'at': ts.isoformat(),
+                            'names': [m.name for m in body.model_catalog if m.runtime == 'lmstudio']}
+            if snapshot:
+                values['metrics']['lmstudio_snapshot'] = snapshot
         update = {k: v for k, v in values.items() if k not in ('id', 'maintenance')}
         db.execute(insert(Node).values(**values).on_conflict_do_update(index_elements=['id'], set_=update))
-        record_power_sample(db, node_id=node_id, node_name=values['name'], mode=body.mode, metrics=values['metrics'], recorded_at=ts)
-        record_hardware_sample(db, node_id=node_id, node_name=values['name'], mode=body.mode, metrics=values['metrics'], recorded_at=ts)
-        saved = db.get(Node, node_id)
+        # A remote worker heartbeat carries GPU readings only through the SSH telemetry overlay; without
+        # it, the saved-login SSH scan records that host's samples instead.
+        if not body.metrics.get('remote') or values['metrics'].get('gpus'):
+            record_power_sample(db, node_id=node_id, node_name=values['name'], mode=body.mode, metrics=values['metrics'], recorded_at=ts)
+            record_hardware_sample(db, node_id=node_id, node_name=values['name'], mode=body.mode, metrics=values['metrics'], recorded_at=ts)
+        saved = db.get(Node, node_id, populate_existing=True)
+        if saved is not None:
+            vram_records.observe(db, saved)
         settings = {
             'default_runtime': saved.default_runtime if saved is not None else None,
             'runtime_autostart': bool(saved.runtime_autostart) if saved is not None else False,
@@ -206,6 +228,8 @@ def claim(node_id: str, x_remote_host: str | None = Header(default=None),
         # host or one in maintenance. One still in use waits for its jobs (see manual_unload).
         manual = pick_manual_unload(db, node_id)
         if manual is not None:
+            # Settle a finished load's VRAM measurement before this unload changes the host's memory.
+            vram_records.observe(db, node)
             manual.status = 'running'
             manual.node_id = node_id
             manual.assigned_gpu_index = None
@@ -261,6 +285,8 @@ def claim(node_id: str, x_remote_host: str | None = Header(default=None),
         if not picked:
             return {'job': None}
         job, dispatch_reason, decision_meta = picked
+        # Settle any finished load on this host with the last reading before this job changes its memory.
+        vram_records.observe(db, node)
         job.status = 'running'
         job.node_id = node_id
         job.assigned_gpu_index = decision_meta.get('assigned_gpu_index')
@@ -274,9 +300,14 @@ def claim(node_id: str, x_remote_host: str | None = Header(default=None),
             state[INSTANCE_CONFIG_KEY] = {k: instance_config[k] for k in INSTANCE_CONFIG_FIELDS if k in instance_config}
         job.runtime_state = state
         record(db, job, dispatch_reason)
+        vram_records.capture_baseline(db, node, job)
         data = public_job_dict(job)
         data['assigned_gpu_uuid'] = decision_meta.get('assigned_gpu_uuid')
         data['scheduler_decision'] = decision_meta
+        # LM Studio's OpenAI-compatible endpoint calls disabled reasoning "none".
+        # Translate only the worker payload so the original request survives retries.
+        if job.model.startswith('lmstudio:') and (job.parameters or {}).get('reasoning_effort') == 'off':
+            data['parameters'] = {**data['parameters'], 'reasoning_effort': 'none'}
         if not job.parameters.get('model_action'):
             last_control = db.scalar(select(Job).where(Job.node_id == node_id, Job.model == job.model, Job.status == 'completed', Job.parameters['model_action'].as_string().in_(('load', 'unload'))).order_by(Job.finished_at.desc(), Job.id).limit(1))
             data['keep_model_loaded'] = bool(last_control and last_control.parameters['model_action'] == 'load')
@@ -306,6 +337,11 @@ def upload_agent_artifact(job_id: str, body: AgentArtifactUpload):
                 raise HTTPException(409, 'Stale or mismatched execution attempt')
             if job.status not in ACTIVE:
                 raise ApiError(409, 'attempt_not_active', 'Artifacts can only be attached while the execution attempt is active.')
+            existing_count = db.scalar(
+                select(func.count()).select_from(JobArtifact).where(JobArtifact.job_id == job.id)
+            ) or 0
+            if existing_count >= MAX_ARTIFACTS_PER_JOB:
+                raise HTTPException(422, f'Maximum artifacts per job ({MAX_ARTIFACTS_PER_JOB}) exceeded')
             try:
                 meta = store_artifact_file(artifact_id, raw_bytes, body.filename, body.mime_type)
             except ValueError as exc:
@@ -348,6 +384,7 @@ def report(job_id: str, body: Report):
     webhook_secret: str | None = None
     webhook_snapshot: dict | None = None
     should_refresh_ssh = False
+    refresh_host: str | None = None
     response_payload: dict
     with database.Session.begin() as db:
         job = db.get(Job, job_id, with_for_update=True)
@@ -438,6 +475,9 @@ def report(job_id: str, body: Report):
             job.result = body.result if job.status == 'completed' else None
             if job.status == 'completed':
                 job.progress = 100
+                if isinstance(job.parameters, dict) and job.parameters.get('model_action') == 'load':
+                    loaded_on = db.get(Node, job.node_id) if job.node_id else None
+                    refresh_host = loaded_on.connection_host if loaded_on else None
             record(db, job, body.message or f'任務狀態：{job.status}')
         elif body.message:
             record(db, job, body.message)
@@ -458,4 +498,18 @@ def report(job_id: str, body: Report):
         ssh_mod.ssh_telemetry.trigger_poll(body.node_id)
     if webhook_url and webhook_snapshot is not None:
         webhooks_mod.schedule_webhook_delivery(webhook_snapshot, webhook_url, webhook_secret)
+    if refresh_host:
+        schedule_vram_reading(refresh_host)
     return response_payload
+
+
+def schedule_vram_reading(host: str, delay_s: float = 1.5) -> None:
+    """Read a remote host's GPU memory soon after a load, so the load is measured before the next model control."""
+    def read():
+        try:
+            ssh_setup.refresh_hardware(host)
+        except Exception:
+            logging.getLogger(__name__).info('Post-load VRAM reading skipped for %s', host)
+    timer = threading.Timer(delay_s, read)
+    timer.daemon = True
+    timer.start()

@@ -3,12 +3,13 @@ import asyncio
 from datetime import timedelta
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from sqlalchemy import or_, select, update
 from sqlalchemy.exc import IntegrityError
 
 from .. import cluster_service
 from .. import db as database
+from .. import ssh_setup
 from .. import ssh_telemetry as ssh_mod
 from ..connections import (
     AddConnectionInput, ConnectionInput, RemoteAddressUpdate, discover_services, move_service_origins, probe_service,
@@ -68,6 +69,29 @@ async def test_connection(body: ConnectionInput):
     return await discover_services(body.url)
 
 
+@router.post('/api/connections/ssh/register', dependencies=[Depends(ssh_setup.guard)])
+def register_ssh_host(body: ssh_setup.Registration, request: Request):
+    """Register a host after an SSH password login (ssh_setup). SSH secrets are never persisted."""
+    # Authenticate before looking up any existing host.
+    host = ssh_setup.connect(body, request)
+    with database.Session.begin() as db:
+        existing = db.scalar(select(Node).where(Node.connection_host == host))
+        if existing:
+            return {'id': existing.id, 'name': existing.name, 'created': False}
+        node = Node(id=host, name=body.name or host, mode='host', connection_host=host,
+                    connection_services={}, metrics={'remote': True, 'simulated': False, 'gpus': []})
+        try:
+            with db.begin_nested():
+                db.add(node)
+                db.flush()
+        except IntegrityError:
+            existing = db.scalar(select(Node).where(Node.connection_host == host))
+            if existing:
+                return {'id': existing.id, 'name': existing.name, 'created': False}
+            raise HTTPException(409, '此 IP 已被其他主機用作名稱。') from None
+        return {'id': node.id, 'name': node.name, 'created': True}
+
+
 @router.post('/api/connections', status_code=201)
 async def add_connection(body: AddConnectionInput, request: Request):
     if body.ssh_setup and urlsplit(body.url).port is not None:
@@ -86,7 +110,7 @@ async def add_connection(body: AddConnectionInput, request: Request):
                 raise ApiError(409, 'host_already_registered', 'This host name or address is already registered.')
             password_hash = hash_password(body.password) if body.password else None
             default_rt = next(
-                (p for p in ('lmstudio', 'ollama', 'vllm', 'llamacpp') if p in services),
+                (p for p in ('lmstudio', 'ollama', 'vllm', 'llamacpp', 'mlx') if p in services),
                 'lmstudio',
             )
             node = Node(id=body.name, name=body.name, mode='host', connection_host=host,
@@ -294,7 +318,7 @@ def connect_trusted_ssh_telemetry(node_id: str, body: SSHOverviewLogin, request:
                 if not node or not node.auth_password_hash:
                     raise HTTPException(409, 'Host protection changed. Try again.')
                 verify_host_unlock_password(request, node, password)
-                issue_unlock(request, response, node.id, node.auth_version, remember_browser=True)
+                issue_unlock(request, response, node.id, node.auth_version, node.auth_password_hash, remember_browser=True)
                 result['node']['auth_unlocked'] = True
         except HTTPException:
             ssh_mod.ssh_telemetry.disconnect(node_id)
@@ -343,7 +367,8 @@ def unlock_node(node_id: str, body: HostUnlockInput, request: Request, response:
             return {'unlocked': True, 'auth_required': False, 'expires_at': None}
         verify_host_unlock_password(request, node, body.password)
         token, expires_at, ttl = issue_unlock(
-            request, response, node.id, node.auth_version, remember_browser=body.remember_browser,
+            request, response, node.id, node.auth_version, node.auth_password_hash,
+            remember_browser=body.remember_browser,
         )
         return {'unlocked': True, 'auth_required': True, 'expires_at': expires_at, 'ttl_seconds': ttl, 'token': token}
 
@@ -474,12 +499,18 @@ def reserved_gpus(node_id: str, body: ReservedGpus, request: Request):
         return node_dict(node, request)
 
 
+def require_host_unlock(request: Request, node: Node, message: str) -> None:
+    if node.auth_password_hash and get_node_unlock_expiry(request, node) is None:
+        raise ApiError(403, 'host_locked', message, headers={'X-Host-Auth-Required': 'true'})
+
+
 @router.patch('/api/nodes/{node_id}/default-runtime')
 def default_runtime(node_id: str, body: RuntimePreference, request: Request):
     with database.Session.begin() as db:
         node = db.get(Node, node_id, with_for_update=True)
         if not node:
             raise HTTPException(404, 'Node not found')
+        require_host_unlock(request, node, 'Unlock this host before changing its default runtime.')
         node.default_runtime = body.runtime
         return node_dict(node, request)
 
@@ -492,6 +523,7 @@ def runtime_settings(node_id: str, body: RuntimeSettings, request: Request):
             raise HTTPException(404, 'Node not found')
         if node.mode == 'demo':
             raise ApiError(422, 'demo_host', 'Simulated hosts have no runtimes to start.')
+        require_host_unlock(request, node, 'Unlock this host before changing its runtime settings.')
         if body.default_runtime is not None:
             node.default_runtime = body.default_runtime
         if body.runtime_autostart is not None:
@@ -504,12 +536,13 @@ def runtime_settings(node_id: str, body: RuntimeSettings, request: Request):
 @router.patch('/api/nodes/{node_id}/model-aliases')
 def update_model_alias(node_id: str, body: ModelAliasUpdate, request: Request):
     provider = body.model.split(':', 1)[0] if ':' in body.model else ''
-    if provider not in ('ollama', 'lmstudio', 'comfyui', 'vllm', 'llamacpp') or not body.model.split(':', 1)[1].strip():
+    if provider not in ('ollama', 'lmstudio', 'comfyui', 'vllm', 'llamacpp', 'mlx') or not body.model.split(':', 1)[1].strip():
         raise HTTPException(422, 'Unsupported model identifier')
     with database.Session.begin() as db:
         node = db.get(Node, node_id, with_for_update=True)
         if not node:
             raise HTTPException(404, 'Node not found')
+        require_host_unlock(request, node, 'Unlock this host before editing model aliases.')
         aliases = dict(node.model_aliases or {})
         cleaned = body.alias.strip()
         if cleaned:
@@ -523,7 +556,7 @@ def update_model_alias(node_id: str, body: ModelAliasUpdate, request: Request):
 @router.patch('/api/nodes/{node_id}/model-notes')
 def update_model_note(node_id: str, body: ModelNoteUpdate, request: Request):
     provider = body.model.split(':', 1)[0] if ':' in body.model else ''
-    if provider not in ('ollama', 'lmstudio', 'comfyui', 'vllm', 'llamacpp') or not body.model.split(':', 1)[1].strip():
+    if provider not in ('ollama', 'lmstudio', 'comfyui', 'vllm', 'llamacpp', 'mlx') or not body.model.split(':', 1)[1].strip():
         raise HTTPException(422, 'Unsupported model identifier')
     if body.tags is not None and any(len(tag) > 40 for tag in body.tags):
         raise HTTPException(422, 'Tag too long')
@@ -552,7 +585,7 @@ def update_hidden_models(node_id: str, body: HiddenModelsUpdate, request: Reques
         if not isinstance(mid, str) or len(mid) > 100 or ':' not in mid:
             return False
         provider, rest = mid.split(':', 1)
-        return provider in ('ollama', 'lmstudio', 'comfyui', 'vllm', 'llamacpp') and bool(rest.strip())
+        return provider in ('ollama', 'lmstudio', 'comfyui', 'vllm', 'llamacpp', 'mlx') and bool(rest.strip())
 
     if any(not valid_model_id(m) for m in body.hide + body.unhide):
         raise HTTPException(422, 'Unsupported model identifier')
@@ -560,6 +593,7 @@ def update_hidden_models(node_id: str, body: HiddenModelsUpdate, request: Reques
         node = db.get(Node, node_id, with_for_update=True)
         if not node:
             raise HTTPException(404, 'Node not found')
+        require_host_unlock(request, node, 'Unlock this host before changing which models are shown.')
         current = set(node.hidden_models or [])
         current.update(body.hide)
         current.difference_update(body.unhide)

@@ -36,13 +36,23 @@
   --color-purple: oklch(76.5% 0.125 288);
   --color-purple-soft: oklch(23% 0.036 288);
 
+  /* Vendor marks on the GPU illustration (indicator LED and fan hub only) */
+  --color-brand-nvidia: oklch(82% 0.17 128);
+  --color-brand-amd: oklch(70% 0.19 25);
+  --color-fan-blade: oklch(41% 0.012 215);
+
   --color-overlay: oklch(7% 0.009 215 / 0.80);
   --color-transparent: transparent;
 
-  /* Bilingual Typography Stack: Inter + Noto Sans TC + JetBrains Mono */
-  --font-display: 'Inter Variable', 'Inter', 'Noto Sans TC Variable', 'Noto Sans TC', 'Noto Sans CJK TC', 'PingFang TC', 'Microsoft JhengHei', system-ui, sans-serif;
-  --font-body: 'Inter Variable', 'Inter', 'Noto Sans TC Variable', 'Noto Sans TC', 'Noto Sans CJK TC', 'PingFang TC', 'Microsoft JhengHei', system-ui, sans-serif;
-  --font-mono: 'JetBrains Mono Variable', 'JetBrains Mono', 'Noto Sans TC Variable', 'Noto Sans TC', 'Noto Sans CJK TC', ui-monospace, SFMono-Regular, monospace;
+  /* Shared UI typography, with native Traditional Chinese on Apple devices. */
+  /* Latin and Chinese are set in separate faces: the Latin face comes first and carries letters,
+     figures and punctuation it has; every Chinese glyph falls through to the CJK face. */
+  --font-latin: 'Barlow';
+  --font-latin-mono: 'IBM Plex Mono';
+  --font-cjk: 'PingFang TC', 'Noto Sans TC Variable', 'Noto Sans TC', 'Noto Sans CJK TC', 'Microsoft JhengHei';
+  --font-body: var(--font-latin), var(--font-cjk), system-ui, sans-serif;
+  --font-display: var(--font-body);
+  --font-mono: var(--font-latin-mono), var(--font-cjk), ui-monospace, SFMono-Regular, monospace;
   --font-outlier: var(--font-mono);
 
   /* 4px Spacing & Type Scale (Density 7/10 — disciplined dashboard rhythm) */
@@ -60,6 +70,7 @@
   --dvh-full: calc(100dvh / var(--ui-scale));
   --vh-full: calc(100vh / var(--ui-scale));
   --vw-full: calc(100vw / var(--ui-scale));
+  --text-caption: 0.7rem;
   --text-xs: 0.75rem;
   --text-sm: 0.875rem;
   --text-base: 0.9375rem;

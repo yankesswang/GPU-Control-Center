@@ -6,7 +6,7 @@ Approved direction: 深色工作台，保留綠色識別。2026-11-27 使用者�
 
 Modern-minimal Workbench，桌機固定功能側欄、手機四個精簡導覽。優先呈現真實設備與生成結果，工程細節放在展開區塊。每張 GPU 以靜態外形示意、實際負載圓環、顯存容量格、溫度與功耗呈現。示意風扇不代表轉速。CPU 與 RAM 使用晶片圖形；窄手機保留讀數與 GPU 圖示。
 
-IBM Plex Sans 用於操作文字、IBM Plex Mono 用於數字與模型，中文依可用字型回退。4px 間距尺度，44px 控制元件，主操作綠底深字。動態只保留按壓、重新整理與 dialog，支援 reduced-motion。原生 dialog 處理焦點與 Escape。資料缺失顯示破折號，模擬資料明確標示。
+英文與中文分開設定：英文 Barlow（`--font-latin`，DIN 風格，2026-12-20 使用者選定，先後否決 Geist、IBM Plex Sans、Hanken Grotesk），中文蘋方 PingFang TC、非 Apple 平台回退 Noto Sans TC（`--font-cjk`）。數字用 Barlow 的 tabular figures；IBM Plex Mono 只用於模型 ID、IP 等識別字串。4px 間距尺度，44px 控制元件，主操作綠底深字。動態只保留按壓、重新整理與 dialog，支援 reduced-motion。原生 dialog 處理焦點與 Escape。資料缺失顯示破折號，模擬資料明確標示。
 
 保留四個功能頁、API 與主機工作槽語意。硬體讀數包含其他程序，中央目前不能保證指定 GPU 或保留 VRAM。既有 style.css 保留，以 console.css 與 tokens.css 覆蓋。
 
@@ -399,3 +399,14 @@ Canonical source: `tokens.css`; following adapters are documentation, not additi
   --radius: 12px;
 }
 ```
+
+## 2026-12-20 全系統去 AI 感規則（frontend/src/system.css）
+
+- 每個區域只留一層容器，裡面用細線分隔；不做卡中卡。KPI 是一條用細線分隔的數字列，不是四張帶彩色圖示方塊的卡。折疊區是細線分隔的列表。
+- 英文 `--font-latin`（Barlow）與中文 `--font-cjk`（蘋方）分開；IBM Plex Mono 只用於模型 ID、IP、程式碼。字重只用 400、500、600。標籤一律一般大小寫、不加字距。
+- 綠色只用於主要按鈕、目前選取與狀態。分頁用底線式；重複出現的動作（整排「載入」）用安靜的文字按鈕。
+- 不用「·」串接 meta、不用裝飾小圓點、不在按鈕文字後黏箭頭；狀態用文字說明（例如「已載入」），不用色條。
+- 每頁只有一個實心綠色主要按鈕；同頁其他動作（新增維運紀錄、電價設定）用一般按鈕。
+- 排程策略是單選清單；模型頁每台主機是一個區塊（標題、分頁、列表同一層）；主機管理頁的 CPU、RAM 是一行數字，保留小型晶片圖形但不上色。
+- 主機是否在線只用名稱前電腦圖示的顏色表示（在線綠、暫停接單黃、離線紅），不再放「在線」文字徽章；狀態文字保留給螢幕閱讀器與滑鼠提示（`HostStatusIcon`）。服務（如 ComfyUI）的狀態徽章不在此列。
+- 模型顯存一律寫成「數字＋一個來源詞」：使用中、實測、預估（空間不足時為「顯存不足」），不加圖示與波浪號。實測值由中央 API 記錄（`model_vram_records`）：runtime 回報單模型用量時直接記錄，否則以載入前後的主機顯存差計算；所有畫面讀同一份紀錄。

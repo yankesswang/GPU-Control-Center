@@ -3,7 +3,7 @@ import {useEffect, useMemo, useState} from 'react';
 import {
   CheckSquare, CircleNotch, DotsSixVertical, DownloadSimple, Eject, Eye, EyeSlash, FunnelSimple, LockSimple, MagnifyingGlass, SlidersHorizontal, Star, WarningCircle, X,
 } from '@phosphor-icons/react';
-import { estimateModelVram, modelDisplayName, useFavoriteModels, useModelMemory, type ComfyLoadOptions, type ConfiguredPlacement, type Job, type LlmRuntime, type LmStudioLoadConfig, type LoadedModel, type Node } from '../api';
+import { estimateModelVram, measuredVramMb, modelDisplayName, useFavoriteModels, useModelMemory, type ComfyLoadOptions, type ConfiguredPlacement, type Job, type LlmRuntime, type LmStudioLoadConfig, type LoadedModel, type Node } from '../api';
 import {inferModelCategory, modelCategoryLabel, MODEL_CATEGORIES, type ModelCategory} from '../modelCategory';
 import './model-categories.css';
 import { useI18n } from '../i18n';
@@ -14,6 +14,8 @@ import { formatLoadConfigSummary, LmStudioLoadDialog } from './LmStudioLoadDialo
 import { MtpDownloadDialog } from './MtpDownloadDialog';
 import type { MtpPrerequisite } from './mtpDownload';
 import { pendingManualUnloads } from './gpuDeviceState';
+import { RemoteModels } from './RemoteModels';
+import { RuntimeStartBar, type Startable } from './RemoteInventory';
 
 export type RuntimeHandler = (node:Node, runtime:LlmRuntime)=>void;
 export type ModelActionHandler = (node:Node, model:string, action:'load'|'unload', gpuIndices?:number[]|null, replace?:boolean, loadConfig?:LmStudioLoadConfig|null, comfyOpts?:ComfyLoadOptions|null)=>void;
@@ -37,7 +39,7 @@ interface CatalogEntry {
   maxContextLength?: number | null;
 }
 
-export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onHiddenChange,onUnlockHost,compact=false,providerOverride,hideRuntimeSwitch=false}:{node:Node;jobs:Job[];busy:boolean;onAction:ModelActionHandler;onPreference:RuntimeHandler;onRename:ModelRenameHandler;onHiddenChange:ModelHiddenHandler;onUnlockHost?:(node:Node)=>void;compact?:boolean;providerOverride?:LlmRuntime;hideRuntimeSwitch?:boolean}) {
+export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onHiddenChange,onUnlockHost,compact=false,providerOverride,hideRuntimeSwitch=false,onRefresh}:{node:Node;jobs:Job[];busy:boolean;onAction:ModelActionHandler;onPreference:RuntimeHandler;onRename:ModelRenameHandler;onHiddenChange:ModelHiddenHandler;onUnlockHost?:(node:Node)=>void;compact?:boolean;providerOverride?:LlmRuntime;hideRuntimeSwitch?:boolean;onRefresh?:()=>Promise<void>}) {
   const { t, translateApiText } = useI18n();
   const [localProvider,setLocalProvider]=useState<LlmRuntime|null>(null);
   const [selection,setSelection]=useState('');
@@ -309,7 +311,8 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
       : resident?.observed_gpus?.reduce((s, g) => s + (g.memory_used_mb ?? 0), 0) || null;
     const observedText = replicas.map(formatObserved).join(' · ');
     const configuredText = replicas.map(r => formatConfigured(r.configured_placement)).join(' · ');
-    const recordedMb = getRecordedVramMb(node.id, model.id);
+    // The central API's measurement (vram_records) is shared by every browser; local memory is the fallback.
+    const recordedMb = measuredVramMb(node, model.id) ?? getRecordedVramMb(node.id, model.id);
     const vramEst = estimateModelVram({
       name: model.name,
       modelType: model.modelType,
@@ -364,7 +367,7 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
           ) : resident ? (
             <div className="gcc-clean-row-sub">
               {/* The row's loaded styling and section already say it is loaded: show where it runs. */}
-              <span className="is-live">{observedText}</span>
+              <span className="is-live">{provider==='mlx' && gpus.some(g => g.unified_memory) ? t('統一記憶體', 'Unified memory') : observedText}</span>
               {replicas.length > 1 && <span>{t(`×${replicas.length} 副本`, `×${replicas.length} replicas`)}</span>}
               {provider==='lmstudio' && canPickGpu && configuredText !== observedText && <span>{t(`設定 ${configuredText}`, `Set ${configuredText}`)}</span>}
               {provider==='lmstudio' && formatLoadConfigSummary(resident.load_config).map(tag => (
@@ -588,7 +591,9 @@ export function ModelControls({node,jobs,busy,onAction,onPreference,onRename,onH
         </div>
       ) : null}
 
-      {!known && !models.size && <p className="gcc-comfy-empty-pad">{runtime?.loaded_models_status==='unavailable' || runtime?.status==='unavailable' || runtime?.status==='offline' ? t(`${providerName} 目前未連線或尚未啟動。`, `${providerName} is currently offline or not running.`) : t('等待 Agent 回報模型清單。', 'Waiting for host agent to report models.')}</p>}
+      {!known && (provider==='lmstudio' || provider==='ollama') && <RuntimeStartBar node={node} provider={provider as Startable} label={providerName} busy={busy} onReady={onRefresh}/>}
+      {!known && !models.size && provider==='lmstudio' && node.connection_host && node.metrics.ssh_inventory && <RemoteModels node={node} scan onAdded={onRefresh}/>}
+      {!known && !models.size && !(provider==='lmstudio' && node.connection_host && node.metrics.ssh_inventory) && <p className="gcc-comfy-empty-pad">{runtime?.loaded_models_status==='unavailable' || runtime?.status==='unavailable' || runtime?.status==='offline' ? t(`${providerName} 目前未連線或尚未啟動。`, `${providerName} is currently offline or not running.`) : t('等待 Agent 回報模型清單。', 'Waiting for host agent to report models.')}</p>}
 
       {compact ? (
         <ul className="gcc-clean-list">{visibleModels.map(renderModelRow)}</ul>

@@ -80,7 +80,7 @@ export function GpuDevice({node,gpu,index,simulated,offline,residents,jobs,busy,
     }}
   >
     <div className="gcc-device-body">
-      <GpuTelemetry gpu={gpu} gpuIndex={gpuIndex} offline={offline} reserved={reserved}/>
+      <GpuTelemetry gpu={gpu} gpuIndex={gpuIndex} offline={offline} reserved={reserved} node={node} simulated={simulated}/>
       {onToggleReserved && <div className="gcc-gpu-reserve">
         <button type="button" className="gcc-button gcc-btn-sm gcc-button--quiet" disabled={busy}
           aria-pressed={reserved}

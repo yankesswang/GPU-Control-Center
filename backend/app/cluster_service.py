@@ -12,6 +12,7 @@ from .models import (
     Node,
     now,
 )
+from .node_status import is_node_online
 from .node_views import node_dict
 from .scheduler import (
     build_scheduler_state,
@@ -26,16 +27,18 @@ def list_models():
         catalog: dict[str, dict[str, Any]] = {}
         if demo_enabled():
             catalog['demo.progress'] = {**MODELS[0], 'available': True, 'nodes': []}
+        cutoff = now() - timedelta(seconds=20)
         for node in db.scalars(select(Node)):
             aliases = node.model_aliases or {}
             hidden = set(node.hidden_models or [])
+            online = is_node_online(node, cutoff)
             for spec in node.model_catalog:
                 item = catalog.setdefault(spec['id'], {**spec, 'available': False, 'nodes': [], 'hidden': True})
                 if spec['id'] not in hidden:
                     item['hidden'] = False
                 if aliases.get(spec['id']) and not item.get('display_name'):
                     item['display_name'] = aliases[spec['id']]
-                if not node.maintenance and node.last_seen >= now() - timedelta(seconds=20) and spec['id'] in node.capabilities:
+                if online and spec['id'] in node.capabilities:
                     item['available'] = True
                     item['nodes'].append(node.id)
         return list(catalog.values())
@@ -50,10 +53,12 @@ def list_nodes(request: Request):
 def cluster_overview():
     with database.Session() as db:
         counts: dict[str, int] = {status: count for status, count in db.execute(select(Job.status, func.count()).group_by(Job.status)).all()}
-        online = select(func.count()).select_from(Node).where(Node.last_seen >= now() - timedelta(seconds=20), Node.maintenance.is_(False))
+        cutoff = now() - timedelta(seconds=20)
+        stmt = select(Node)
         if not demo_enabled():
-            online = online.where(Node.mode != 'demo')
-        return {'jobs': counts, 'total': sum(counts.values()), 'online_nodes': db.scalar(online)}
+            stmt = stmt.where(Node.mode != 'demo')
+        online_count = sum(1 for n in db.scalars(stmt) if is_node_online(n, cutoff))
+        return {'jobs': counts, 'total': sum(counts.values()), 'online_nodes': online_count}
 
 
 def scheduler_state(decision_limit: int = 30):

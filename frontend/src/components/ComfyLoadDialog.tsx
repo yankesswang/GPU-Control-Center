@@ -99,7 +99,7 @@ export function ComfyLoadDialog({
               <h2 id="comfy-load-title">{displayName}</h2>
               <p className="gcc-create-description" style={{ marginBlockEnd: 0 }}>
                 <code>{node.name}</code>
-                <span> · ComfyUI · {modelKind === 'text_encoder' ? t('文字編碼器 (CLIPLoader)', 'Text Encoder (CLIPLoader)') : modelKind === 'diffusion' ? 'UNETLoader' : modelKind === 'diffusion_gguf' ? 'UnetLoaderGGUF' : 'CheckpointLoaderSimple'}</span>
+                <span>　ComfyUI　{modelKind === 'text_encoder' ? t('文字編碼器 (CLIPLoader)', 'Text Encoder (CLIPLoader)') : modelKind === 'diffusion' ? 'UNETLoader' : modelKind === 'diffusion_gguf' ? 'UnetLoaderGGUF' : 'CheckpointLoaderSimple'}</span>
               </p>
             </div>
           </div>
@@ -192,7 +192,7 @@ export function ComfyLoadDialog({
                           onClick={() => setTargetGpu(g.index)}
                           disabled={busy}
                         >
-                          GPU {g.index}{freeGb !== null ? ` · ${freeGb}G` : ''}
+                          GPU {g.index}{freeGb !== null ? `　${freeGb}G` : ''}
                         </button>
                       );
                     })}

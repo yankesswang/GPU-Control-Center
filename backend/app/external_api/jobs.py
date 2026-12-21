@@ -54,6 +54,7 @@ def _enqueue_external_job(
         if webhook_secret is not None and webhook_secret.strip():
             params['webhook_secret'] = webhook_secret.strip()
 
+    rejection_reason: str | None = None
     try:
         with database.Session.begin() as db:
             if key:
@@ -74,22 +75,23 @@ def _enqueue_external_job(
                 job_name=name,
             )
             if not allowed:
-                raise HTTPException(429, reason or 'Queue admission quota exceeded for this service')
-
-            job = Job(
-                name=name[:120],
-                source=source,
-                idempotency_key=key,
-                model=model,
-                priority=priority,
-                steps=20,
-                parameters=strip_nul(params),
-            )
-            db.add(job)
-            db.flush()
-            sla_note = f'（SLA={sla_class}）' if sla_class else ''
-            record(db, job, f'外部 API 任務已建立{sla_note}，交由動態排程引擎分配主機。')
-            return public_job_dict(job), False
+                # Commit the recorded rejection decision; raise once the transaction has closed.
+                rejection_reason = reason or 'Queue admission quota exceeded for this service'
+            else:
+                job = Job(
+                    name=name[:120],
+                    source=source,
+                    idempotency_key=key,
+                    model=model,
+                    priority=priority,
+                    steps=20,
+                    parameters=strip_nul(params),
+                )
+                db.add(job)
+                db.flush()
+                sla_note = f'（SLA={sla_class}）' if sla_class else ''
+                record(db, job, f'外部 API 任務已建立{sla_note}，交由動態排程引擎分配主機。')
+                return public_job_dict(job), False
     except IntegrityError:
         if key:
             with database.Session() as db:
@@ -99,6 +101,7 @@ def _enqueue_external_job(
                 if existing is not None:
                     return public_job_dict(existing), True
         raise
+    raise HTTPException(429, rejection_reason)
 
 
 def _read_job_snapshot(job_id: str) -> dict[str, Any] | None:
