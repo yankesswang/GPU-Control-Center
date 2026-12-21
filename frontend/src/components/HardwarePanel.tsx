@@ -1,5 +1,5 @@
 import { useOperationErrorDismissals } from '../useOperationErrorDismissals';
-import { ArrowRight, CircleNotch, Clock, Cpu, DesktopTower, Eject, FlowArrow, Queue, CheckCircle, WarningCircle, X } from '@phosphor-icons/react';
+import { ArrowRight, CircleNotch, Clock, Cpu, DesktopTower, Eject, FlowArrow, Play, Queue, CheckCircle, WarningCircle, X } from '@phosphor-icons/react';
 import { type Job, type Node } from '../api';
 import { useI18n } from '../i18n';
 import { Badge, Empty, OpErrorBanner } from './ui';
@@ -219,7 +219,13 @@ export function HardwarePanel({nodes,jobs,busy,onMaintenance,onToggleGpuReserved
               <p>{node.mode==='demo' ? t('模擬設備', 'Simulated') : remoteSubtitle || t('本機主機', 'Local Host')}</p>
             </div>
           </div>
-          {apps && <div className="gcc-host-head-actions">{apps}</div>}
+          {(apps || node.maintenance) && <div className="gcc-host-head-actions">
+            {/* A paused host shows its way back right on the card, not only in the overflow menu. */}
+            {node.maintenance && <button type="button" className="gcc-button gcc-button--primary gcc-btn-sm" disabled={busy} onClick={() => onMaintenance(node)}>
+              <Play size={14} aria-hidden="true"/>{t('恢復接單', 'Resume scheduling')}
+            </button>}
+            {apps}
+          </div>}
         </div>
         {node.mode!=='demo' && <HostModelBanner node={node} jobs={jobs}/>}
         {remoteOffline && <OfflineHost node={node}/>}

@@ -238,8 +238,8 @@
 .gcc-offline-host summary:hover { color: var(--color-ink); }
 .gcc-offline-host code { display: block; white-space: pre-wrap; margin-block-start: var(--space-xs); font-size: var(--text-xs); }
 @keyframes gcc-transfer-pulse {
-   { transform: scaleY(.32); opacity: .32; }
-   { transform: scaleY(1); opacity: 1; }
+  0%, 65%, 100% { transform: scaleY(.32); opacity: .32; }
+  32% { transform: scaleY(1); opacity: 1; }
 }
 @keyframes gcc-model-sweep { from { left: -40%; } to { left: 100%; } }
 @keyframes gcc-model-dot { 50% { opacity: .3; } }
