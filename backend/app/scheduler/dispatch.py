@@ -1,11 +1,12 @@
 """Claim-time dispatch: cluster snapshot, routing/yield, admission, resource recovery."""
 from __future__ import annotations
 
+import hashlib
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import desc, func, or_, select
+from sqlalchemy import desc, func, or_, select, text
 
 from ..config import demo_enabled
 from ..context_guard import estimate_needed_context_tokens
@@ -272,6 +273,11 @@ def _record_blocked(db, *, policy: SchedulerPolicy, node_state: NodeState, ts: d
     })
 
 
+def _admission_lock_key(source: str) -> int:
+    digest = hashlib.sha256(f'gcc_admission:{source}'.encode('utf-8')).digest()[:8]
+    return int.from_bytes(digest, 'big', signed=True)
+
+
 def check_admission(
     db,
     *,
@@ -283,12 +289,16 @@ def check_admission(
 ) -> tuple[bool, str | None]:
     """Enforce per-source admission quota if configured in SchedulerPolicy."""
     ts = now_ts or now()
+    dialect = db.bind.dialect.name if db.bind is not None else 'postgresql'
+    if dialect == 'postgresql':
+        # Transaction-scoped per-source advisory lock prevents TOCTOU bursts past max_queued_per_source.
+        db.execute(text('SELECT pg_advisory_xact_lock(:k)'), {'k': _admission_lock_key(source)})
     policy = get_or_create_policy(db)
     limit = int(policy.max_queued_per_source or 0)
     if limit <= 0:
         return True, None
-    queued_count = len(
-        db.scalars(select(Job.id).where(Job.status == 'queued', Job.source == source)).all()
+    queued_count = int(
+        db.scalar(select(func.count()).select_from(Job).where(Job.status == 'queued', Job.source == source)) or 0
     )
     if queued_count >= limit:
         reason = f'服務 {source} 排隊任務數已達上限（{queued_count}/{limit}），已啟動限流保護。'

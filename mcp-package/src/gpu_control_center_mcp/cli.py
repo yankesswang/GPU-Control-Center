@@ -27,7 +27,7 @@ def build_bridge_server(session: ClientSession, instructions: str | None = None)
         return list(result.tools)
 
     @server.call_tool(validate_input=False)
-    async def handle_call_tool(name: str, arguments: dict) -> types.CallToolResult:
+    async def handle_call_tool(name: str, arguments: dict | None) -> types.CallToolResult:
         return await session.call_tool(name, arguments or {})
 
     @server.list_resources()

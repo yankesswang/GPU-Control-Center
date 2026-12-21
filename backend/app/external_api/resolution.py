@@ -11,6 +11,7 @@ from sqlalchemy import select
 from .. import cluster_service
 from .. import db as database
 from ..models import Node, now
+from ..node_status import compute_node_status
 from ..scheduler import equivalent_llm_candidates, model_family_key, normalize_model_key, pick_best_candidate_model
 
 TERMINAL_STATUSES = frozenset({'completed', 'failed', 'cancelled', 'unknown'})
@@ -19,7 +20,7 @@ TERMINAL_STATUSES = frozenset({'completed', 'failed', 'cancelled', 'unknown'})
 VALID_SLA_CLASSES = frozenset({'realtime', 'interactive', 'standard', 'batch', 'background'})
 
 
-TEXT_RUNTIMES = frozenset({'lmstudio', 'ollama', 'vllm', 'llamacpp'})
+TEXT_RUNTIMES = frozenset({'lmstudio', 'ollama', 'vllm', 'llamacpp', 'mlx'})
 
 
 RUNTIME_SORT_ORDER: dict[str, int] = {
@@ -27,8 +28,9 @@ RUNTIME_SORT_ORDER: dict[str, int] = {
     'ollama': 1,
     'vllm': 2,
     'llamacpp': 3,
-    'comfyui': 4,
-    'demo': 5,
+    'mlx': 4,
+    'comfyui': 5,
+    'demo': 6,
 }
 
 
@@ -142,13 +144,7 @@ def _online_nodes_snapshot() -> tuple[list[Node], dict[str, str]]:
     online_nodes: list[Node] = []
     preferred_runtimes: dict[str, str] = {}
     for n in all_nodes:
-        if n.maintenance or n.last_seen < cutoff:
-            continue
-        metrics = n.metrics if isinstance(n.metrics, dict) else {}
-        if n.connection_host and not any(
-            isinstance(metrics.get(p), dict) and metrics[p].get('status') == 'online'
-            for p in ('lmstudio', 'ollama', 'comfyui', 'vllm', 'llamacpp')
-        ):
+        if compute_node_status(n, cutoff) != 'online':
             continue
         online_nodes.append(n)
         if n.default_runtime:

@@ -15,7 +15,7 @@ import httpx
 
 log = logging.getLogger('agent.vram_handoff')
 
-_LLM_RUNTIMES = frozenset({'ollama', 'lmstudio', 'vllm', 'llamacpp'})
+_LLM_RUNTIMES = frozenset({'ollama', 'lmstudio', 'vllm', 'llamacpp', 'mlx'})
 
 
 def handoff_enabled() -> bool:
@@ -67,11 +67,13 @@ def evict_ollama_for_comfyui(
         return []
 
     if report is not None:
-        report(
+        ack = report(
             status='running',
             runtime_state={'phase': 'vram_handoff'},
             message='Cooperative VRAM handoff: unloading idle Ollama models before ComfyUI...',
         )
+        if isinstance(ack, dict) and ack.get('status') == 'cancelling':
+            return []
 
     unloaded: list[str] = []
     for name in resident:
@@ -89,6 +91,7 @@ def evict_ollama_for_comfyui(
         return []
 
     deadline = time.monotonic() + max(0.0, poll_timeout_s)
+    last_cancel_poll = time.monotonic()
     target_set = set(unloaded)
     while True:
         try:
@@ -100,7 +103,29 @@ def evict_ollama_for_comfyui(
         if time.monotonic() >= deadline:
             break
         time.sleep(max(0.05, poll_interval_s))
+        if report is not None and time.monotonic() - last_cancel_poll >= 0.5:
+            last_cancel_poll = time.monotonic()
+            ack = report(status='running', runtime_state={'phase': 'vram_handoff'})
+            if isinstance(ack, dict) and ack.get('status') == 'cancelling':
+                break
     return unloaded
+
+
+def _comfyui_queue_idle(comfy_client: httpx.Client) -> tuple[bool, int, int]:
+    """Query ComfyUI `/queue` and return `(is_idle, running_count, pending_count)`."""
+    try:
+        queue_res = comfy_client.get('/queue')
+        queue_res.raise_for_status()
+        payload = queue_res.json()
+        if not isinstance(payload, dict):
+            return False, 0, 0
+        running = payload.get('queue_running')
+        pending = payload.get('queue_pending')
+        if not isinstance(running, list) or not isinstance(pending, list):
+            return False, 0, 0
+        return (not running and not pending), len(running), len(pending)
+    except (httpx.HTTPError, ValueError, KeyError, TypeError):
+        return False, 0, 0
 
 
 def evict_comfyui_for_llm(
@@ -108,33 +133,34 @@ def evict_comfyui_for_llm(
     report: Callable[..., Any] | None = None,
 ) -> bool:
     """Free ComfyUI's VRAM cache (`POST /free`) only if its queue is completely idle."""
-    try:
-        queue_res = comfy_client.get('/queue')
-        queue_res.raise_for_status()
-        payload = queue_res.json()
-        if not isinstance(payload, dict):
-            return False
-        running = payload.get('queue_running')
-        pending = payload.get('queue_pending')
-        if not isinstance(running, list) or not isinstance(pending, list):
-            return False
-    except (httpx.HTTPError, ValueError, KeyError, TypeError):
-        return False
-
-    if running or pending:
-        log.info(
-            'Skipping cooperative ComfyUI VRAM handoff: ComfyUI has active work (running=%d, pending=%d)',
-            len(running),
-            len(pending),
-        )
+    is_idle, running_n, pending_n = _comfyui_queue_idle(comfy_client)
+    if not is_idle:
+        if running_n or pending_n:
+            log.info(
+                'Skipping cooperative ComfyUI VRAM handoff: ComfyUI has active work (running=%d, pending=%d)',
+                running_n,
+                pending_n,
+            )
         return False
 
     if report is not None:
-        report(
+        ack = report(
             status='running',
             runtime_state={'phase': 'vram_handoff'},
             message='Cooperative VRAM handoff: freeing idle ComfyUI VRAM cache before LLM inference...',
         )
+        if isinstance(ack, dict) and ack.get('status') == 'cancelling':
+            return False
+        # Re-verify ComfyUI queue immediately before `/free` so an external job
+        # queued during the synchronous `report()` call cannot be evicted.
+        is_idle_after, running_after, pending_after = _comfyui_queue_idle(comfy_client)
+        if not is_idle_after:
+            log.info(
+                'Aborting cooperative ComfyUI VRAM handoff: queue became busy during report (running=%d, pending=%d)',
+                running_after,
+                pending_after,
+            )
+            return False
 
     try:
         free_res = comfy_client.post('/free', json={'unload_models': True, 'free_memory': True})

@@ -9,6 +9,7 @@ from sqlalchemy import select
 
 from ..context_guard import extract_node_model_context_limits
 from ..models import Job, Node, SchedulerPolicy
+from ..node_status import compute_node_status
 from .policy import _ensure_utc, _finite
 from .throughput import ThroughputStats, _evaluate_circuit_state, _ttft_latency_score, estimate_hardware_compute_rating
 
@@ -201,7 +202,7 @@ def extract_warm_models(metrics: dict[str, Any] | None) -> set[str]:
     warm: set[str] = set()
     if not isinstance(metrics, dict):
         return warm
-    for runtime in ('ollama', 'lmstudio', 'vllm', 'llamacpp'):
+    for runtime in ('ollama', 'lmstudio', 'vllm', 'llamacpp', 'mlx'):
         for name in _loaded_names(metrics.get(runtime)):
             warm.add(f'{runtime}:{name}')
     comfy = metrics.get('comfyui')
@@ -412,13 +413,8 @@ def evaluate_node_state(
     throughput: ThroughputStats | None = None,
 ) -> NodeState:
     metrics = node.metrics if isinstance(node.metrics, dict) else {}
-    last_seen = _ensure_utc(node.last_seen) or now_ts
-    online = last_seen >= now_ts - timedelta(seconds=20)
-    if node.connection_host and not any(
-        isinstance(metrics.get(p), dict) and metrics[p].get('status') == 'online'
-        for p in ('lmstudio', 'ollama', 'comfyui', 'vllm', 'llamacpp')
-    ):
-        online = False
+    cutoff = now_ts - timedelta(seconds=20)
+    online = compute_node_status(node, cutoff) != 'offline'
 
     is_remote = bool(node.connection_host or metrics.get('remote'))
     warm_models = extract_warm_models(metrics)

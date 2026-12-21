@@ -19,7 +19,7 @@ router = APIRouter()
 
 @router.get('/api/hardware/analytics')
 def hardware_analytics(
-    range: Literal['1h', '6h', '24h', '7d', '30d', '90d', 'all'] = '24h',
+    range: Literal['15m', '1h', '6h', '24h', '7d', '30d', '90d', 'all'] = '24h',
     node_id: str | None = None,
     gpu_index: int | None = None,
     include_simulated: bool = False,
@@ -112,7 +112,7 @@ def delete_hardware_event(event_id: str):
 @router.get('/api/hardware/export')
 def export_hardware(
     target: Literal['timeseries', 'gpus', 'events'] = 'timeseries',
-    range: Literal['1h', '6h', '24h', '7d', '30d', '90d', 'all'] = '24h',
+    range: Literal['15m', '1h', '6h', '24h', '7d', '30d', '90d', 'all'] = '24h',
     node_id: str | None = None,
     gpu_index: int | None = None,
     include_simulated: bool = False,

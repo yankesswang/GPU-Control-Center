@@ -1,6 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowsLeftRight, CircleNotch, Cpu, DotsSixVertical, DownloadSimple, WarningCircle, X } from '@phosphor-icons/react';
-import { modelDisplayName, type GPU, type Job, type LoadedModel, type Node } from '../api';
+import { modelDisplayName, splitModelRef, type GPU, type Job, type LoadedModel, type Node } from '../api';
 import { useI18n, type Locale } from '../i18n';
 import type { ModelActionHandler } from './ModelControls';
 
@@ -454,7 +454,7 @@ function VramConfirmDialog({
               <code>{sourceText}</code>
               <span aria-hidden="true">→</span>
               <code className="is-target">
-                {gpuCode(gpuIndex)} · {shortName}
+                {gpuCode(gpuIndex)}　{shortName}
               </code>
             </dd>
           </div>
@@ -618,6 +618,10 @@ export function HostVramDropCard({
   const { locale, t } = useI18n();
   const { dragItem, dropTarget, startDrag, endDrag, setDropTarget, handleDropOnGpu } = useModelDrag();
   const gpus = node.metrics.gpus || [];
+  const comfyLoadableSet = useMemo(
+    () => new Set((node.model_catalog || []).filter(m => m.runtime === 'comfyui').map(m => m.name)),
+    [node.model_catalog],
+  );
   if (node.mode === 'demo' || !gpus.length) return null;
 
   const activeJob = findHostActiveJob(node, jobs);
@@ -628,10 +632,6 @@ export function HostVramDropCard({
     node.metrics.comfyui?.gpu_placement_supported !== false &&
     isProviderControlReady(node, 'comfyui', jobs, busy);
   const comfyPreloaded = getComfyPreloadedInfo(node, jobs);
-  const comfyLoadableSet = useMemo(
-    () => new Set((node.model_catalog || []).filter(m => m.runtime === 'comfyui').map(m => m.name)),
-    [node.model_catalog],
-  );
   const isDraggingThisHost = dragItem?.nodeId === node.id;
 
   return (
@@ -722,7 +722,7 @@ export function HostVramDropCard({
             ? modelDisplayName(
                 node,
                 activeJob.model,
-                activeJob.model.replace(/^(lmstudio|ollama|comfyui):/, ''),
+                splitModelRef(activeJob.model).name,
               )
             : null;
 
@@ -779,7 +779,7 @@ export function HostVramDropCard({
                 <span>{freeGb !== null ? t(`空閒 ${freeGb} GB`, `${freeGb} GB free`) : t('等待顯存資料', 'Waiting for telemetry')}</span>
                 <span>
                   {gpu.utilization != null ? t(`負載 ${Math.round(gpu.utilization)}%`, `Load ${Math.round(gpu.utilization)}%`) : '—'}
-                  {gpu.temperature_c != null ? ` · ${gpu.temperature_c}°C` : ''}
+                  {gpu.temperature_c != null ? `　${gpu.temperature_c}°C` : ''}
                 </span>
               </div>
 
@@ -850,7 +850,7 @@ export function HostVramDropCard({
                       >
                         {draggable && <DotsSixVertical size={11} className="gcc-drag-handle-icon" />}
                         {item.label}
-                        {isMovingOut && t(' · 移出中', ' · Moving')}
+                        {isMovingOut && t('　移出中', '　Moving')}
                       </code>
                     );
                   })}
@@ -894,13 +894,13 @@ export function HostVramDropCard({
                   })}
                   {comfyModelsOnCard.size === 0 && comfyFallbackPrimary && (
                     <code className="is-comfy" title={comfyFallbackPrimary}>
-                      ComfyUI · {modelDisplayName(node, `comfyui:${comfyFallbackPrimary}`, comfyFallbackPrimary)}
+                      ComfyUI　{modelDisplayName(node, `comfyui:${comfyFallbackPrimary}`, comfyFallbackPrimary)}
                     </code>
                   )}
                   {isIncoming && incomingLabel && (
                     <code className="is-incoming-chip">
                       <CircleNotch size={11} className="gcc-spin" />
-                      {incomingLabel} · {activeJob?.status === 'queued' ? t('排隊中', 'Queued') : t('載入中', 'Loading')}
+                      {incomingLabel}　{activeJob?.status === 'queued' ? t('排隊中', 'Queued') : t('載入中', 'Loading')}
                     </code>
                   )}
                   {otherMb >= 64 && <code className="is-other">{t('其他程序', 'Other')} {otherLabel}</code>}

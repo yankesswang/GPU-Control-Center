@@ -243,7 +243,8 @@ async def openai_chat_completions(
     if ctx_meta.get('truncated'):
         params['_context_truncated'] = ctx_meta
 
-    job, _reused = _enqueue_external_job(
+    job, _reused = await asyncio.to_thread(
+        _enqueue_external_job,
         name=job_name,
         source=source,
         model=resolved_model,
@@ -434,7 +435,8 @@ async def openai_embeddings(
     if body.allow_defer is not None:
         params['allow_defer'] = body.allow_defer
 
-    job, _reused = _enqueue_external_job(
+    job, _reused = await asyncio.to_thread(
+        _enqueue_external_job,
         name=job_name,
         source=source,
         model=resolved_model,
@@ -573,7 +575,8 @@ async def openai_images_generations(
         timeout_seconds=timeout_s,
     )
 
-    job, _reused = _enqueue_external_job(
+    job, _reused = await asyncio.to_thread(
+        _enqueue_external_job,
         name=job_name,
         source=source,
         model=resolved_model,

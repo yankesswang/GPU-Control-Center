@@ -14,11 +14,61 @@ export interface ComfyActiveModel {
   currently_used?: boolean;
   memory_source?: 'comfyui_internal' | string;
 }
-export type LlmRuntime = 'lmstudio' | 'ollama' | 'vllm' | 'llamacpp';
+export type LlmRuntime = 'lmstudio' | 'ollama' | 'vllm' | 'llamacpp' | 'mlx';
 export type RuntimeKind = LlmRuntime | 'comfyui';
+export const LLM_RUNTIMES = ['ollama', 'lmstudio', 'vllm', 'llamacpp', 'mlx'] as const;
 
-export interface GpuProcess { pid: number | null; label: string; category: 'comfyui' | 'lmstudio' | 'ollama' | 'vllm' | 'llamacpp' | 'external' | string; memory_used_mb: number | null; models?: ComfyActiveModel[] }
-export interface GPU { index?: number; uuid?: string; name: string; vendor?: string; unified_memory?: boolean; cores?: number | null; utilization: number | null; memory_used_mb: number | null; memory_total_mb: number | null; temperature_c: number | null; power_w: number | null; other_processes?: GpuProcess[] }
+export function splitModelRef(model: string): { runtime: string | null; name: string } {
+  const idx = model.indexOf(':');
+  if (idx <= 0) return { runtime: null, name: model };
+  return { runtime: model.slice(0, idx), name: model.slice(idx + 1) };
+}
+
+export function isLlmModel(model?: string | null): boolean {
+  if (!model) return false;
+  const { runtime } = splitModelRef(model);
+  return runtime !== null && (LLM_RUNTIMES as readonly string[]).includes(runtime);
+}
+
+const SAFE_RASTER_DATA_URI_RE = /^data:image\/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+$/i;
+const SAFE_RASTER_MIMES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+
+export function isSafeHttpUrl(raw?: string | null): boolean {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+export function resolveSafeImageSrc(img: GeneratedImageArtifact): string {
+  const rawUrl = (img.url || img.api_url || '').trim();
+  if (rawUrl) {
+    if (rawUrl.startsWith('/api/') && !rawUrl.startsWith('//')) {
+      return rawUrl;
+    }
+    if (SAFE_RASTER_DATA_URI_RE.test(rawUrl)) {
+      return rawUrl;
+    }
+    if (isSafeHttpUrl(rawUrl)) {
+      return rawUrl;
+    }
+  }
+  if (img.b64_json) {
+    const mime = (img.mime_type || 'image/png').trim().toLowerCase();
+    const cleanedB64 = img.b64_json.replace(/\s+/g, '');
+    if (SAFE_RASTER_MIMES.has(mime) && /^[A-Za-z0-9+/=]+$/.test(cleanedB64)) {
+      return `data:${mime};base64,${cleanedB64}`;
+    }
+  }
+  return '';
+}
+
+export interface GpuProcess { pid: number | null; label: string; category: 'comfyui' | 'lmstudio' | 'ollama' | 'vllm' | 'llamacpp' | 'mlx' | 'external' | string; memory_used_mb: number | null; models?: ComfyActiveModel[] }
+export interface GPU { index?: number; uuid?: string; name: string; vendor?: string; mac_model?: string | null; unified_memory?: boolean; cores?: number | null; utilization: number | null; memory_used_mb: number | null; memory_total_mb: number | null; temperature_c: number | null; power_w: number | null; other_processes?: GpuProcess[] }
 export interface ObservedGpu { index: number; memory_used_mb: number | null }
 export interface ConfiguredPlacement { mode: 'pinned' | 'auto' | 'cpu'; gpu_indices: number[]; main_gpu?: number | null; disabled_gpus?: number[]; split_strategy?: string | null; ratio?: number | string | null }
 export interface LmStudioLoadConfig {
@@ -44,7 +94,8 @@ export interface ComfyLoadOptions {
 }
 export interface LoadedModel { instance_id?: string; name: string; size_bytes: number | null; vram_bytes: number | null; parallel_slots?: number; configured_placement?: ConfiguredPlacement | null; load_config?: LmStudioLoadConfig | null; observed_gpus?: ObservedGpu[]; observed_status?: 'observed' | 'cpu_only' | 'unmatched' | 'ambiguous' | 'unavailable' }
 export interface DiskVolume { mount: string; device?: string; fstype?: string; total_bytes: number | null; used_bytes: number | null; free_bytes: number | null; percent: number | null; inode_percent?: number | null; is_system?: boolean; }
-export interface Node { ssh_telemetry?: {connected:boolean;sampled_at:string|null;platform:'linux'|'darwin'|'windows'|null;auth_mode?:'key'|'password'|null;auto_connect?:boolean;username?:string|null;port?:number;last_error?:string|null}; connection_host?:string|null; connection_services?:Record<string,string>; auth_required?:boolean; auth_unlocked?:boolean; auth_unlock_expires_at?:string|null; id: string; name: string; mode: 'demo' | 'host'; default_runtime: LlmRuntime; runtime_autostart?: boolean; runtime_autostart_state?: {runtime: string; result: 'starting'|'started'|'not_installed'|'failed'|'skipped'|string; detail?: string|null; attempted_at: string} | null; model_aliases?: Record<string, string>; model_notes?: Record<string, {summary?: string; tags?: string[]}>; hidden_models?: string[]; status: string; maintenance: boolean; reserved_gpus?: number[]; last_seen: string; capabilities: string[]; model_catalog?: Model[]; metrics: {simulated?: boolean; cpu_percent?: number; ram_percent?: number; ram_total_gb?: number; disk_percent?: number | null; disk_total_bytes?:number|null; disk_used_bytes?:number|null; disk_free_bytes?:number|null; disk_inode_percent?:number|null; disk_volumes?:DiskVolume[]; gpus?: GPU[]; ollama?: RuntimeStatus; lmstudio?: RuntimeStatus; vllm?: RuntimeStatus; llamacpp?: RuntimeStatus; comfyui?: ComfyStatus} }
+export interface VramRecord { mb: number; method: 'runtime' | 'delta'; measured_at: string | null }
+export interface Node { vram_records?: Record<string, VramRecord>; ssh_telemetry?: {connected:boolean;sampled_at:string|null;platform:'linux'|'darwin'|'windows'|null;auth_mode?:'key'|'password'|null;auto_connect?:boolean;username?:string|null;port?:number;last_error?:string|null}; connection_host?:string|null; connection_services?:Record<string,string>; auth_required?:boolean; auth_unlocked?:boolean; auth_unlock_expires_at?:string|null; id: string; name: string; mode: 'demo' | 'host'; default_runtime: LlmRuntime; runtime_autostart?: boolean; runtime_autostart_state?: {runtime: string; result: 'starting'|'started'|'not_installed'|'failed'|'skipped'|string; detail?: string|null; attempted_at: string} | null; model_aliases?: Record<string, string>; model_notes?: Record<string, {summary?: string; tags?: string[]}>; hidden_models?: string[]; status: string; maintenance: boolean; reserved_gpus?: number[]; last_seen: string; capabilities: string[]; model_catalog?: Model[]; metrics: {ssh_inventory?:import('./components/RemoteInventory').HostInventory; lmstudio_snapshot?:{source:string;at:string;names:string[]}; ssh_online?:boolean; ssh_remembered?:boolean; gpu_error?: string | null; nvml_mismatch?: boolean; mlx?: RuntimeStatus; simulated?: boolean; cpu_percent?: number; ram_percent?: number; ram_total_gb?: number; disk_percent?: number | null; disk_total_bytes?:number|null; disk_used_bytes?:number|null; disk_free_bytes?:number|null; disk_inode_percent?:number|null; disk_volumes?:DiskVolume[]; gpus?: GPU[]; ollama?: RuntimeStatus; lmstudio?: RuntimeStatus; vllm?: RuntimeStatus; llamacpp?: RuntimeStatus; comfyui?: ComfyStatus} }
 export type SlaClass = 'realtime' | 'interactive' | 'standard' | 'batch' | 'background';
 export interface GeneratedImageArtifact {
   artifact_id?: string;
@@ -58,10 +109,16 @@ export interface GeneratedImageArtifact {
   b64_json?: string;
 }
 export interface Job { id: string; name: string; source: string; model: string; priority: number; steps: number; status: string; progress: number; node_id: string | null; assigned_gpu_index?: number | null; created_at: string; started_at: string | null; finished_at: string | null; error: string | null; parameters: {prompt?:string; system_prompt?:string; negative_prompt?:string; max_tokens?:number; temperature?:number; top_p?:number; top_k?:number; min_p?:number; repeat_penalty?:number; presence_penalty?:number; frequency_penalty?:number; stop?:string[]|string; num_ctx?:number; draft_num_predict?:number; reasoning_effort?:string; think?:boolean; load_config?:LmStudioLoadConfig; model_action?:'load'|'unload'|'delete'; target_node_id?:string; gpu_indices?:number[]; replace?:boolean; sla_class?:SlaClass; deadline_seconds?:number; preferred_node_id?:string; fallback_models?:string[]; allow_defer?:boolean; original_model?:string; task_type?:string; width?:number; height?:number; steps?:number; cfg?:number; sampler_name?:string; scheduler?:string; denoise?:number; batch_size?:number; weight_dtype?:string; clip_name?:string; clip_type?:string; clip_device?:string; vae_name?:string; lora_name?:string; lora_strength_model?:number; lora_strength_clip?:number; gpu_index?:number; seed?:number; messages?:unknown[]; webhook_url?:string}; runtime_state: {message?:string; phase?:string; client_error?:boolean; mtp_prerequisite?:'model'|'engine'; text?:string; thinking?:string; tokens_generated?:number; chunks_received?:number; prompt_id?:string; task_type?:string; image_count?:number; gpu_index?:number | null}; result: Record<string, unknown> | null; events?: {id: number; message: string; created_at: string}[] }
-export interface RuntimeStatus {status: string; mtp_supported?: boolean; backend?: 'lmstudio_app' | 'direct_llama' | 'disk_only' | 'vllm' | 'llamacpp' | string; catalog_source?: 'api' | 'disk'; models_dir?: string; models: number; gpu_placement_supported?: boolean; loaded_models_status?: string; loaded_models?: LoadedModel[] | null}
+export interface RuntimeStatus {status: string; mtp_supported?: boolean; backend?: 'lmstudio_app' | 'direct_llama' | 'disk_only' | 'vllm' | 'llamacpp' | 'mlx' | string; catalog_source?: 'api' | 'disk'; models_dir?: string; models: number; gpu_placement_supported?: boolean; loaded_models_status?: string; loaded_models?: LoadedModel[] | null}
 export interface ComfyStatus {status: string; version?:string; catalog_source?: 'api' | 'disk'; models_dir?: string; gpu_placement_supported?:boolean; loaded_models_telemetry?:string; loaded_models?:ComfyActiveModel[]; queue_status:string; models_status:string; running?:{id:string}[]; pending?:{id:string}[]; active_models?:ComfyActiveModel[]; active_models_source?:string; model_groups?:{folder:string;status:string;count?:number;files:string[];truncated?:boolean}[]; devices?:{index?:number;name:string;vram_total:number;vram_free:number;torch_vram_total?:number;torch_vram_free?:number}[]; /** Physical GPUs the ComfyUI process uses, sampled over SSH; its device k is gpu_indices[k] when it sees fewer GPUs than the host. */ gpu_indices?:number[]}
 export interface Model { model_type?: string; mtp_supported?: boolean | null; display_name?: string; hidden?: boolean; size_bytes?: number | null; max_context_length?: number | null; id: string; name: string; runtime: string; description: string; capability: string; available: boolean; nodes: string[] }
 export const modelDisplayName = (node: Node, modelId: string, fallback: string) => node.model_aliases?.[modelId]?.trim() || fallback;
+
+/** The VRAM this model used on this host the last time it was loaded, as measured by the central API. */
+export const measuredVramMb = (node: Node, modelId: string): number | null => {
+  const mb = node.vram_records?.[modelId]?.mb;
+  return typeof mb === 'number' && Number.isFinite(mb) && mb > 0 ? mb : null;
+};
 
 export interface VramEstimate {
   mb: number | null;
@@ -102,7 +159,7 @@ export function estimateModelVram(opts: {
       : isEmbed
         ? baseMb * 1.12 + 128
         : baseMb * 1.18 + 384;
-    return { mb: estMb, source: 'file', gbText: `~${fmtGb(estMb)}` };
+    return { mb: estMb, source: 'file', gbText: fmtGb(estMb) };
   }
 
   const lower = opts.name.toLowerCase();
@@ -135,7 +192,7 @@ export function estimateModelVram(opts: {
     const weightMb = billions * bpp * 1024;
     const overheadMb = isEmbed ? 128 : Math.min(2048, Math.max(384, weightMb * 0.18));
     const estMb = weightMb + overheadMb;
-    return { mb: estMb, source: 'heuristic', gbText: `~${fmtGb(estMb)}` };
+    return { mb: estMb, source: 'heuristic', gbText: fmtGb(estMb) };
   }
 
   // Known ComfyUI / Diffusion architecture fallbacks when no param count is in the filename
@@ -150,12 +207,12 @@ export function estimateModelVram(opts: {
     else if (lower.includes('minimax') || lower.includes('sulphur') || lower.includes('z_image') || lower.includes('chroma')) baseGb = 10 * bpp;
     if (baseGb != null) {
       const estMb = Math.max(256, baseGb * 1024 * 1.1);
-      return { mb: estMb, source: 'heuristic', gbText: `~${fmtGb(estMb)}` };
+      return { mb: estMb, source: 'heuristic', gbText: fmtGb(estMb) };
     }
   }
 
   if (opts.modelType?.toLowerCase().includes('embed') || lower.includes('embed')) {
-    return { mb: 768, source: 'heuristic', gbText: '~0.8 GB' };
+    return { mb: 768, source: 'heuristic', gbText: '0.8 GB' };
   }
   return { mb: null, source: 'heuristic', gbText: '—' };
 }
@@ -311,7 +368,7 @@ export function syncModelObservations(nodes: Node[], jobs: Job[]) {
 
   for (const node of nodes) {
     if (node.mode === 'demo' || node.status === 'offline') continue;
-    for (const provider of ['lmstudio', 'ollama', 'vllm', 'llamacpp'] as const) {
+    for (const provider of ['lmstudio', 'ollama', 'vllm', 'llamacpp', 'mlx'] as const) {
       for (const m of (node.metrics[provider]?.loaded_models || [])) {
         const modelId = `${provider}:${m.name}`;
         const obsMb = (m.observed_gpus || []).reduce((s, g) => s + (g.memory_used_mb ?? 0), 0);
@@ -440,19 +497,39 @@ export async function api<T>(path: string, method = 'GET', body?: unknown, timeo
     credentials: 'same-origin',
     headers: body === undefined ? {} : {'Content-Type': 'application/json'},
     body: body === undefined ? undefined : JSON.stringify(body),
-    signal: AbortSignal.timeout(timeoutMs),
+    signal: AbortSignal.timeout(path.startsWith('/connections/ssh/') ? Math.max(timeoutMs, 35000) : timeoutMs),
   });
   if (!response.ok) {
     const error = await response.json().catch(() => ({} as Record<string, unknown>));
     const detail = error && typeof error === 'object' ? (error as Record<string, unknown>).detail : undefined;
     const topCode = error && typeof error === 'object' ? (error as Record<string, unknown>).code : undefined;
-    const detailCode = detail && typeof detail === 'object' ? (detail as Record<string, unknown>).code : undefined;
+    const detailCode = detail && typeof detail === 'object' && !Array.isArray(detail) ? (detail as Record<string, unknown>).code : undefined;
     const code = typeof topCode === 'string' ? topCode : (typeof detailCode === 'string' ? detailCode : undefined);
-    const detailMessage = typeof detail === 'string'
-      ? detail
-      : (detail && typeof detail === 'object' && typeof (detail as Record<string, unknown>).message === 'string'
-        ? String((detail as Record<string, unknown>).message)
-        : undefined);
+    let detailMessage: string | undefined;
+    if (typeof detail === 'string') {
+      detailMessage = detail;
+    } else if (Array.isArray(detail)) {
+      const parts = detail
+        .map(item => {
+          if (typeof item === 'string') return item;
+          if (!item || typeof item !== 'object') return '';
+          const rec = item as Record<string, unknown>;
+          const msg = typeof rec.msg === 'string'
+            ? rec.msg
+            : (typeof rec.message === 'string' ? rec.message : '');
+          const loc = Array.isArray(rec.loc)
+            ? rec.loc
+                .filter((part): part is string | number => (typeof part === 'string' || typeof part === 'number') && part !== 'body')
+                .join('.')
+            : '';
+          if (loc && msg) return `${loc}: ${msg}`;
+          return msg || loc;
+        })
+        .filter(Boolean);
+      if (parts.length > 0) detailMessage = parts.join('; ');
+    } else if (detail && typeof detail === 'object' && typeof (detail as Record<string, unknown>).message === 'string') {
+      detailMessage = String((detail as Record<string, unknown>).message);
+    }
     const message = detailMessage || `Request failed (${response.status})`;
     const authRequired = response.status === 403 && response.headers.get('X-Host-Auth-Required') === 'true';
     const webAuthRequired = response.status === 401 && (
@@ -477,6 +554,16 @@ export function loginWebAuth(username: string, password: string): Promise<WebAut
 
 export function logoutWebAuth(): Promise<WebAuthStatus> {
   return api<WebAuthStatus>('/auth/logout', 'POST');
+}
+
+export function resolveJob(
+  jobId: string,
+  resolution: 'failed' | 'cancelled',
+  reason?: string,
+): Promise<Job> {
+  const body: Record<string, unknown> = { resolution };
+  if (reason && reason.trim()) body.reason = reason.trim();
+  return api<Job>(`/jobs/${encodeURIComponent(jobId)}/resolve`, 'POST', body);
 }
 
 export interface ExplanationCandidate {
@@ -1120,7 +1207,15 @@ export interface McpCreatedToken extends McpToken {
   token: string;
 }
 
+export interface SensorSeriesMeta {
+  key: string;
+  node_id: string;
+  name: string;
+  full_label: string;
+}
+
 export interface HardwareTimeseriesPoint {
+  sensor_temps?: Record<string, number>;
   ts: string;
   label: string;
   avg_gpu_util: number | null;
@@ -1266,8 +1361,10 @@ export interface HardwareEventItem {
   simulated: boolean;
 }
 
+export type HardwareRange = EnergyRange | '15m';
+
 export interface HardwareAnalytics {
-  range: EnergyRange;
+  range: HardwareRange;
   bucket_seconds: number;
   generated_at: string;
   thresholds: {
@@ -1330,6 +1427,7 @@ export interface HardwareAnalytics {
     };
     runtimes_uptime_pct: Record<string, number | null>;
   };
+  sensor_series_meta?: SensorSeriesMeta[];
   gpu_series_meta: HardwareGpuSeriesMeta[];
   timeseries: HardwareTimeseriesPoint[];
   thermal_curve: HardwareThermalCurveBin[];

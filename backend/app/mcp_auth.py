@@ -32,8 +32,8 @@ TOOL_CATALOG: list[dict[str, str]] = [
         'name': 'list_models',
         'role': 'read',
         'category': 'discovery',
-        'summary_zh': '依執行器（Ollama / LM Studio / ComfyUI）與可用狀態篩選模型清單。',
-        'summary_en': 'Filter installed and available models by runtime (Ollama, LM Studio, ComfyUI) and type.',
+        'summary_zh': '依執行器（Ollama / LM Studio / ComfyUI / vLLM / llama.cpp / MLX）與可用狀態篩選模型清單。',
+        'summary_en': 'Filter installed and available models by runtime (Ollama, LM Studio, ComfyUI, vLLM, llama.cpp, MLX) and type.',
     },
     {
         'name': 'run_inference',
@@ -165,8 +165,8 @@ TOOL_CATALOG: list[dict[str, str]] = [
         'name': 'set_default_runtime',
         'role': 'admin',
         'category': 'admin',
-        'summary_zh': '切換指定主機的預設推論執行器（lmstudio 或 ollama）。',
-        'summary_en': 'Switch a compute host default inference runtime (lmstudio or ollama).',
+        'summary_zh': '切換指定主機的預設推論執行器（lmstudio、ollama、vllm、llamacpp 或 mlx）。',
+        'summary_en': 'Switch a compute host default inference runtime (lmstudio, ollama, vllm, llamacpp, or mlx).',
     },
     {
         'name': 'set_node_maintenance',
@@ -312,6 +312,14 @@ API_ENDPOINT_CATALOG: list[dict[str, str]] = [
         'category': 'jobs',
         'summary_zh': '重新提交已失敗或已取消的任務並保留原始提示詞與參數。',
         'summary_en': 'Retry a failed or cancelled job with its original prompt and parameters.',
+    },
+    {
+        'method': 'POST',
+        'path': '/api/v1/jobs/{job_id}/resolve',
+        'role': 'admin',
+        'category': 'jobs',
+        'summary_zh': '強制結案狀態未確認（unknown）的任務為 failed 或 cancelled 並釋放主機工作槽（需要 admin 權限）。',
+        'summary_en': 'Resolve an unconfirmed (unknown) job to failed or cancelled and release its host slot (requires admin role).',
     },
     {
         'method': 'GET',

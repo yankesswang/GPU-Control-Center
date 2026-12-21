@@ -1,5 +1,5 @@
 import { ArrowClockwise, CheckCircle, MagnifyingGlass, Stack, X } from '@phosphor-icons/react';
-import type { Job } from '../api';
+import { isLlmModel, splitModelRef, type Job } from '../api';
 import { useI18n } from '../i18n';
 import { Badge, Empty, UsageBar } from './ui';
 
@@ -14,10 +14,14 @@ function isComfyImageJob(job: Job): boolean {
 
 function formatJobModel(model: string): string {
   if (model.startsWith('dkol:')) return `Digital KOL · ${model.slice(5)}`;
-  if (model.startsWith('comfyui:')) {
-    return `ComfyUI · ${model.slice('comfyui:'.length)}`;
+  const { runtime, name } = splitModelRef(model);
+  if (runtime === 'comfyui') {
+    return `ComfyUI · ${name}`;
   }
-  return model.replace(/^(ollama|lmstudio):/, '');
+  if (isLlmModel(model)) {
+    return name;
+  }
+  return model;
 }
 
 export function Progress({ job }: { job: Job }) {
@@ -56,7 +60,7 @@ export function Progress({ job }: { job: Job }) {
     }
     return <span className="gcc-muted">{job.status === 'queued' ? t('等待派送', 'Pending dispatch') : job.status === 'cancelled' ? t('已停止', 'Stopped') : job.status === 'cancelling' ? t('等待確認停止', 'Stopping…') : job.status === 'unknown' ? t('狀態待確認', 'Unconfirmed') : job.status === 'failed' ? t('執行失敗', 'Failed') : '—'}</span>;
   }
-  if (job.model.startsWith('ollama:') || job.model.startsWith('lmstudio:')) {
+  if (isLlmModel(job.model)) {
     // The status column already says completed: show only the output size here.
     if (job.status === 'completed') return <span className="gcc-progress-value">{job.runtime_state.tokens_generated==null ? '—' : <>{job.runtime_state.tokens_generated}<small>tokens</small></>}</span>;
     if (job.status === 'running') return <span className="gcc-progress-value">{job.runtime_state.phase === 'loading' ? t('載入模型', 'Loading model') : t(`生成中 · ${job.runtime_state.chunks_received ?? 0} 片段`, `Generating · ${job.runtime_state.chunks_received ?? 0} chunks`)}</span>;

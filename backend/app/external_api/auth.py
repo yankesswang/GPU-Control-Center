@@ -6,7 +6,7 @@ import os
 from dataclasses import dataclass
 from typing import Literal
 
-from fastapi import Header, HTTPException
+from fastapi import Header, HTTPException, Request
 
 from .. import db as database
 from .. import web_auth
@@ -58,13 +58,29 @@ def _auth_enforced_by_env() -> bool:
     )
 
 
-def _authenticate_request(authorization: str | None, x_api_key: str | None) -> ApiCaller:
+def _authenticate_request(
+    request: Request | None,
+    authorization: str | None,
+    x_api_key: str | None,
+) -> ApiCaller:
+    has_explicit_header = bool((authorization and authorization.strip()) or (x_api_key and x_api_key.strip()))
     raw = _extract_raw_token(authorization, x_api_key)
     ext_key = os.getenv('EXTERNAL_API_KEY', '').strip()
     mcp_key = os.getenv('MCP_API_KEY', '').strip()
 
+    if has_explicit_header and not raw:
+        # A malformed header must not fall through to the anonymous (local) caller.
+        raise HTTPException(
+            401,
+            'Invalid API token header (use Authorization: Bearer <token> or X-API-Key)',
+            headers={'WWW-Authenticate': 'Bearer'},
+        )
+
     if raw:
-        if (ext_key and hmac.compare_digest(raw, ext_key)) or (mcp_key and hmac.compare_digest(raw, mcp_key)):
+        raw_bytes = raw.encode('utf-8')
+        if (ext_key and hmac.compare_digest(raw_bytes, ext_key.encode('utf-8'))) or (
+            mcp_key and hmac.compare_digest(raw_bytes, mcp_key.encode('utf-8'))
+        ):
             source_tag = os.getenv('EXTERNAL_API_SOURCE_TAG', '').strip() or 'api-client'
             return ApiCaller(
                 authenticated=True,
@@ -97,6 +113,16 @@ def _authenticate_request(authorization: str | None, x_api_key: str | None) -> A
                 token_id=tok.id,
             )
 
+        # A signed-in console session acts as admin on the External API too.
+        web_user = web_auth.get_authenticated_username(request) if request is not None else None
+        if web_user is not None:
+            return ApiCaller(
+                authenticated=True,
+                role='admin',
+                source_tag=None,
+                client_name=f'web:{web_user}',
+            )
+
         enforced = _auth_enforced_by_env() or active_token_exists(db)
         if enforced:
             raise HTTPException(
@@ -114,10 +140,11 @@ def _authenticate_request(authorization: str | None, x_api_key: str | None) -> A
 
 def require_api_role(required: Literal['read', 'infer', 'admin']):
     def _dep(
+        request: Request,
         authorization: str | None = Header(default=None),
         x_api_key: str | None = Header(default=None, alias='X-API-Key'),
     ) -> ApiCaller:
-        caller = _authenticate_request(authorization, x_api_key)
+        caller = _authenticate_request(request, authorization, x_api_key)
         if not role_allows(caller.role, required):
             raise HTTPException(
                 403,
@@ -126,6 +153,16 @@ def require_api_role(required: Literal['read', 'infer', 'admin']):
         return caller
 
     return _dep
+
+
+def _require_job_access(caller: ApiCaller, job_source: str | None) -> None:
+    """A non-admin token sees only the jobs of its own source tag."""
+    if caller.authenticated and caller.role != 'admin':
+        if not caller.source_tag or job_source != caller.source_tag:
+            raise HTTPException(
+                403,
+                'Access denied: token scope cannot access jobs owned by another source',
+            )
 
 
 def _resolve_source(

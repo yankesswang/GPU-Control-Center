@@ -621,9 +621,17 @@ def test_discovery_without_port_checks_runtime_apis(client, remote_transport):
 
 
 @pytest.mark.parametrize('address', ['http://worker.test', 'https://worker.test', 'http://[::1]'])
-def test_discovery_accepts_hostnames_and_ipv6(client, remote_transport, address):
+def test_discovery_accepts_hostnames_and_ipv6(client, remote_transport, monkeypatch, address):
+    if '[::1]' in address:
+        monkeypatch.setenv('GCC_ALLOW_LOOPBACK_CONNECTIONS', 'true')
     response = client.post('/api/connections/test', json={'url': address})
     assert response.json()['ok']
+
+
+@pytest.mark.parametrize('url', ['http://127.0.0.1', 'http://[::1]', 'http://localhost', 'http://169.254.169.254'])
+def test_discovery_rejects_loopback_when_disabled_and_cloud_metadata(client, monkeypatch, url):
+    monkeypatch.setenv('GCC_ALLOW_LOOPBACK_CONNECTIONS', 'false')
+    assert client.post('/api/connections/test', json={'url': url}).status_code == 422
 
 
 def test_discovery_explicit_custom_port(client, remote_transport):
@@ -661,7 +669,8 @@ def test_ssh_setup_registers_host_without_services(client, remote_transport):
         node = db.get(Node, 'z890')
         assert node.default_runtime == 'lmstudio' and node.runtime_autostart
         env = worker_environment(node)
-    assert env['LMSTUDIO_URL'] == 'http://127.0.0.1:1'
+    # Without registered services the worker probes the host's default runtime ports.
+    assert env['LMSTUDIO_URL'] == 'http://worker.test:1234'
     # Once SSH is paired and the worker reports in, autostart starts and registers LM Studio.
     from datetime import datetime, timedelta, timezone
     now = datetime.now(timezone.utc)
@@ -1344,3 +1353,47 @@ def test_list_jobs_orders_running_before_queued_and_history(client):
         queued_low['id'],
         cancelled_newest['id'],
     ]
+
+
+def test_remote_scan_without_agent_and_no_heartbeat_duplicates(client, monkeypatch):
+    import json
+    from app import db, ssh_setup
+    from app.models import HardwareSample, Node, PowerSample
+    from unittest.mock import MagicMock
+
+    transport = MagicMock()
+    monkeypatch.setattr(ssh_setup.ssh_runtime, 'active_transport', lambda host: transport)
+    with app_db.Session.begin() as session:
+        for host in ('one', 'two'):
+            session.add(Node(id=host, name=host, mode='host', connection_host=host,
+                             metrics={'remote': True, 'gpus': []}))
+    hardware = {'cpu': 'CPU', 'cpu_percent': 23, 'disk_percent': 43,
+                'gpus': [{'name': 'GPU', 'index': 0, 'power_w': 45, 'fan_speed_pct': 35}]}
+    for host in ('one', 'two'):
+        ssh_setup.update_inventory(host, dict(hardware=hardware, units=[], other_models={}), None)
+    monkeypatch.setattr(ssh_setup, 'run', lambda *a, **kw: [json.dumps(hardware)])
+    ssh_setup.refresh_hardware('one')
+    for _ in range(2):
+        response = client.put('/api/agent/nodes/one', headers=AUTH, json={
+            'name': 'one', 'mode': 'host', 'metrics': {'remote': True, 'gpus': []}})
+        assert response.status_code == 200
+    nodes = client.get('/api/nodes').json()
+    assert all(n['metrics']['gpus'][0]['fan_speed_pct'] == 35 for n in nodes)
+    analytics = client.get('/api/hardware/analytics').json()
+    assert {h['node_id'] for h in analytics['host_profiles']} == {'one', 'two'}
+    ssh_setup.record_hardware_error('one', 'unreachable')
+    failed = client.get('/api/nodes').json()[0]['metrics']
+    assert failed['gpus'] == [] and failed['ssh_inventory']['hardware']['gpus'] == []
+    with app_db.Session() as session:
+        for model in (HardwareSample, PowerSample):
+            assert session.query(model).filter_by(node_id='one').count() == 2
+            assert session.query(model).filter_by(node_id='two').count() == 1
+
+
+
+def test_lmstudio_off_translated_only_for_worker(client):
+    register_host(client)
+    job = new_job(client, model='lmstudio:test', prompt='Hi', reasoning_effort='off')
+    assert claim(client, 'host')['parameters']['reasoning_effort'] == 'none'
+    with app_db.Session() as db:
+        assert db.get(Job, job['id']).parameters['reasoning_effort'] == 'off'

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Check, WarningCircle, X } from '@phosphor-icons/react';
 import { api, type Model, type SchedulerDecisionItem, type SchedulerPolicy, type SchedulerState } from '../api';
 import { useI18n } from '../i18n';
@@ -22,6 +22,9 @@ export function SchedulerPanel({
   const [state, setState] = useState<SchedulerState | null>(null);
   const [draft, setDraft] = useState<SchedulerPolicy | null>(null);
   const [dirty, setDirty] = useState(false);
+  // Refs, not state, so a poll that started before an edit or save never overwrites the operator's draft.
+  const dirtyRef = useRef(false);
+  const draftEpochRef = useRef(0);
   const [saving, setSaving] = useState(false);
   const [savedToast, setSavedToast] = useState('');
   const [error, setError] = useState('');
@@ -32,6 +35,7 @@ export function SchedulerPanel({
   const [decisions, setDecisions] = useState<SchedulerDecisionItem[]>([]);
 
   const load = useCallback(async () => {
+    const startEpoch = draftEpochRef.current;
     try {
       const qs = actionFilter === 'all' ? '?limit=40' : `?limit=40&action=${encodeURIComponent(actionFilter)}`;
       const [st, decs] = await Promise.all([
@@ -40,12 +44,12 @@ export function SchedulerPanel({
       ]);
       setState(st);
       setDecisions(decs);
-      setDraft(prev => (prev && dirty ? prev : st.policy));
+      setDraft(prev => (prev && (dirtyRef.current || draftEpochRef.current !== startEpoch) ? prev : st.policy));
       setError('');
     } catch (e) {
       setError(apiErrorText(e, t('無法載入排程狀態', 'Failed to load scheduler state')));
     }
-  }, [actionFilter, dirty, t, translateApiText]);
+  }, [actionFilter, t, translateApiText]);
 
   useEffect(() => {
     void load();
@@ -64,6 +68,8 @@ export function SchedulerPanel({
     setError('');
     try {
       const updated = await api<SchedulerPolicy>('/scheduler/policy', 'PUT', buildPolicyPayload(nextPolicy, applyPreset));
+      draftEpochRef.current += 1;
+      dirtyRef.current = false;
       setDraft(updated);
       setDirty(false);
       setSavedToast(t('排程策略已即時生效', 'Scheduler policy applied live'));
@@ -76,6 +82,8 @@ export function SchedulerPanel({
   }
 
   function updateDraft(patch: Partial<SchedulerPolicy>) {
+    draftEpochRef.current += 1;
+    dirtyRef.current = true;
     setDraft(prev => (prev ? { ...prev, ...patch } : prev));
     setDirty(true);
   }
@@ -119,7 +127,7 @@ export function SchedulerPanel({
         saving={saving}
         onUpdate={updateDraft}
         onSave={(policy, applyPreset) => void savePolicy(policy, applyPreset)}
-        onReset={() => { setDraft(state.policy); setDirty(false); }}
+        onReset={() => { draftEpochRef.current += 1; dirtyRef.current = false; setDraft(state.policy); setDirty(false); }}
       />
 
       <SchedulerHealthSection state={state} fairnessWindowS={draft.fairness_window_s} onOpenJob={onOpenJob} />

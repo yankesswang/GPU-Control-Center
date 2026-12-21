@@ -1,11 +1,32 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# Native development: reload the API or host agent without stopping PostgreSQL.
+if [[ ${1:-} == --native-api || ${1:-} == --native-agent ]]; then
+  service=${1#--native-}
+  pidfile=${GCC_NATIVE_HOME:-$HOME/.local/share/gpu-control-center}/run/$service.pid
+  [[ -f $pidfile ]] || exit 0
+  pid=$(cat "$pidfile")
+  [[ $pid =~ ^[1-9][0-9]*$ ]] || exit 1
+  if kill -0 "$pid" 2>/dev/null; then
+    command_line=$(ps -p "$pid" -o command=)
+    if [[ $service == agent ]]; then
+      [[ $command_line == "$PWD/backend/.venv/bin/python -m app.agent --mode host" ]] || exit 1
+    else
+      [[ $command_line == "$PWD/backend/.venv/bin/python -m uvicorn app.main:app "* ]] || exit 1
+    fi
+    kill -INT "$pid"
+    for _ in {1..100}; do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+    if kill -0 "$pid" 2>/dev/null; then echo "$service still shutting down"; exit 1; fi
+  fi
+  rm -f "$pidfile"
+  exit 0
+fi
 services=(web mcp demo-agent api db)
 if [[ ${1:-} == --web-only && $# -eq 1 ]]; then
   services=(web)
 elif [[ $# -ne 0 ]]; then
-  echo "Usage: $0 [--web-only]" >&2
+  echo "Usage: $0 [--web-only | --native-api | --native-agent]" >&2
   exit 2
 elif systemctl --user is-active --quiet gpu-control-center-agent.service 2>/dev/null; then
   systemctl --user stop gpu-control-center-agent.service

@@ -187,7 +187,7 @@ class SchedulerSimulateInput(BaseModel):
 class ModelSpec(BaseModel):
     id: str = Field(min_length=1, max_length=100)
     name: str = Field(min_length=1, max_length=100)
-    runtime: Literal['ollama', 'lmstudio', 'comfyui', 'vllm', 'llamacpp', 'dkol']
+    runtime: Literal['ollama', 'lmstudio', 'comfyui', 'vllm', 'llamacpp', 'mlx', 'dkol']
     model_type: str = Field(default='llm', max_length=30)
     runtime_model: str = Field(min_length=1, max_length=90)
     capability: str = Field(min_length=1, max_length=100)
@@ -226,11 +226,11 @@ class ReservedGpus(BaseModel):
 
 
 class RuntimePreference(BaseModel):
-    runtime: Literal['lmstudio', 'ollama', 'vllm', 'llamacpp']
+    runtime: Literal['lmstudio', 'ollama', 'vllm', 'llamacpp', 'mlx']
 
 
 class RuntimeSettings(BaseModel):
-    default_runtime: Literal['lmstudio', 'ollama', 'vllm', 'llamacpp'] | None = None
+    default_runtime: Literal['lmstudio', 'ollama', 'vllm', 'llamacpp', 'mlx'] | None = None
     runtime_autostart: bool | None = None
 
 
@@ -447,8 +447,13 @@ class McpTokenCreate(BaseModel):
         return self
 
 
+class ResolveJobInput(BaseModel):
+    resolution: Literal['failed', 'cancelled'] = 'failed'
+    reason: str | None = Field(default=None, max_length=500)
+
+
 class McpTokenVerify(BaseModel):
-    token: str = Field(default='', max_length=256)
+    token: str = Field(default='', max_length=4096)
 
 
 class AgentArtifactUpload(BaseModel):

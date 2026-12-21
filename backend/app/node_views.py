@@ -2,8 +2,13 @@
 from datetime import timedelta
 
 from fastapi import Request
+from sqlalchemy.orm import object_session
+
+from . import vram_records
 
 from . import ssh_telemetry as ssh_mod
+from .host_telemetry import host_telemetry
+from .node_status import compute_node_status
 from .runtime_autostart import remote_status
 from .host_auth import (
     get_node_unlock_expiry,
@@ -27,6 +32,17 @@ def node_dict(node, request: Request | None = None):
             username=node.ssh_username,
             port=node.ssh_port or 22,
         )
+    metrics = data['metrics']
+    live = host_telemetry(metrics)
+    inventory = metrics.get('ssh_inventory') if isinstance(metrics, dict) else None
+    # Older clients also read the nested snapshot. Keep inventory metadata but
+    # never present measurements from a failed or expired probe as live.
+    if node.connection_host and isinstance(inventory, dict) and live is metrics:
+        hardware = inventory.get('hardware') or {}
+        snapshot = dict(inventory, hardware={'cpu': hardware.get('cpu', ''), 'cores': hardware.get('cores'), 'gpus': []},
+                        hardware_error=inventory.get('hardware_error') or 'SSH hardware sample expired')
+        live = dict(metrics, ssh_inventory=snapshot)
+    data['metrics'] = live
     data.pop('ssh_username', None)
     data.pop('ssh_port', None)
     data.pop('ssh_auto_connect', None)
@@ -40,7 +56,7 @@ def node_dict(node, request: Request | None = None):
     data['runtime_autostart_state'] = (
         remote_status(node.id) if node.connection_host else (node.metrics or {}).get('runtime_autostart')
     )
-    data['status'] = 'offline' if node.last_seen < now() - timedelta(seconds=20) else ('maintenance' if node.maintenance else 'online')
-    if node.connection_host and not any(node.metrics.get(p, {}).get('status') == 'online' for p in ('lmstudio', 'ollama', 'comfyui', 'vllm', 'llamacpp')):
-        data['status'] = 'offline'
+    data['status'] = compute_node_status(node, now() - timedelta(seconds=20))
+    db = object_session(node)
+    data['vram_records'] = vram_records.records_for(db, node.id) if db is not None else {}
     return data

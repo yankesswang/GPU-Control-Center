@@ -25,12 +25,30 @@ export function EnergyPanel({ nodes }: { nodes: Node[] }) {
   const [editingTariff, setEditingTariff] = useState(false);
   const [focusCloudRates, setFocusCloudRates] = useState(false);
   const loadingRef = useRef(false);
+  // A forced reload during an in-flight request runs once that request ends; stale responses are dropped.
+  const pendingRef = useRef(false);
+  const requestSeqRef = useRef(0);
+  const mountedRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const hasDemoNodes = nodes.some(n => n.mode === 'demo' || n.metrics?.simulated);
   const activeRangeMeta = RANGES.find(r => r.id === range) || RANGES[0];
 
-  const loadAnalytics = useCallback(async () => {
-    if (loadingRef.current) return;
+  const loadAnalytics = useCallback(async (force = false) => {
+    if (loadingRef.current) {
+      if (force) {
+        requestSeqRef.current += 1;
+        pendingRef.current = true;
+      }
+      return;
+    }
+    const seq = ++requestSeqRef.current;
     loadingRef.current = true;
     try {
       const qs = new URLSearchParams({ range });
@@ -38,18 +56,26 @@ export function EnergyPanel({ nodes }: { nodes: Node[] }) {
       if (includeSimulated) qs.set('include_simulated', 'true');
       // Uncached long ranges scan every completed job; the API caches answers, so only the first load is slow.
       const res = await api<EnergyAnalytics>(`/energy/analytics?${qs.toString()}`, 'GET', undefined, 90000);
+      if (!mountedRef.current || seq !== requestSeqRef.current) return;
       setAnalytics(res);
       setError('');
     } catch (e) {
+      if (!mountedRef.current || seq !== requestSeqRef.current) return;
       setError(e instanceof Error ? e.message : t('無法載入電費資料', 'Failed to load energy data'));
     } finally {
       loadingRef.current = false;
+      if (pendingRef.current && mountedRef.current) {
+        pendingRef.current = false;
+        void loadAnalyticsRef.current(true);
+      }
     }
   }, [range, nodeFilter, includeSimulated, t]);
+  const loadAnalyticsRef = useRef(loadAnalytics);
+  loadAnalyticsRef.current = loadAnalytics;
 
   useEffect(() => {
-    void loadAnalytics();
-    const id = setInterval(() => void loadAnalytics(), 5000);
+    void loadAnalytics(true);
+    const id = setInterval(() => void loadAnalytics(false), 5000);
     return () => clearInterval(id);
   }, [loadAnalytics]);
 
@@ -157,7 +183,7 @@ export function EnergyPanel({ nodes }: { nodes: Node[] }) {
         <div className="gcc-alert" role="alert">
           <WarningCircle size={19} />
           <p>{error}</p>
-          <button type="button" className="gcc-button gcc-button--quiet" onClick={() => void loadAnalytics()}>
+          <button type="button" className="gcc-button gcc-button--quiet" onClick={() => void loadAnalytics(true)}>
             {t('重試', 'Retry')}
           </button>
         </div>
@@ -652,7 +678,7 @@ export function EnergyPanel({ nodes }: { nodes: Node[] }) {
           onSaved={async () => {
             setEditingTariff(false);
             setFocusCloudRates(false);
-            await loadAnalytics();
+            await loadAnalytics(true);
           }}
         />
       )}

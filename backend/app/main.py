@@ -11,11 +11,12 @@ from fastapi import FastAPI
 from sqlalchemy import select
 
 from . import db as database
-from . import external_api, web_auth
+from . import external_api, ssh_setup, web_auth
 from . import idle_release, remote_replica_reclaim, stall_watch
 from . import ssh_telemetry as ssh_mod
 from .errors import install_error_handlers
-from .job_records import record
+from .job_records import public_job_dict, record
+from .webhooks import schedule_webhook_delivery
 from .models import (
     Job,
     Node,
@@ -37,6 +38,7 @@ def _unknown_stale_seconds() -> int:
 def reconcile():
     ts = now()
     stale_s = _unknown_stale_seconds()
+    webhook_deliveries: list[tuple[dict, str, str | None]] = []
     with database.Session.begin() as db:
         expired = db.scalars(
             select(Job)
@@ -47,6 +49,10 @@ def reconcile():
             job.status = 'unknown'
             job.error = '執行租約逾時，等待 Agent 確認；不會自動重新派送。'
             record(db, job, job.error)
+            if isinstance(job.parameters, dict) and job.parameters.get('webhook_url'):
+                webhook_deliveries.append(
+                    (public_job_dict(job), job.parameters['webhook_url'], job.parameters.get('webhook_secret'))
+                )
 
         # Lease renewals without progress do not keep an attempt `running` forever.
         stall_watch.mark_stalled(db, ts)
@@ -73,6 +79,8 @@ def reconcile():
                 f'未確認任務已逾時超過 {stale_s} 秒且 Agent 未回報，系統自動結案並釋放節點插槽。'
             )
             record(db, job, job.error)
+    for snapshot, webhook_url, webhook_secret in webhook_deliveries:
+        schedule_webhook_delivery(snapshot, webhook_url, webhook_secret)
 
 
 async def sweep():
@@ -156,6 +164,6 @@ app = FastAPI(title='GPU Control Center', version='0.1.0', lifespan=lifespan)
 app.add_middleware(web_auth.WebAuthMiddleware)
 install_error_handlers(app)
 
-for _router in (external_api.router, system.router, nodes.router, jobs.router, agent_api.router,
+for _router in (external_api.router, ssh_setup.router, system.router, nodes.router, jobs.router, agent_api.router,
                 energy.router, hardware.router, mcp_tokens.router, scheduling.router):
     app.include_router(_router)

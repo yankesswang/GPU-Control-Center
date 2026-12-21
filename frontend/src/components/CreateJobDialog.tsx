@@ -1,6 +1,6 @@
 import { CircleNotch, FlowArrow, Image, Lightning, Plus, SlidersHorizontal, WarningCircle, X } from '@phosphor-icons/react';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { api, modelDisplayName, recordModelUsage, useFavoriteModels, useModelMemory, type ComfyLoadOptions, type Job, type LmStudioLoadConfig, type Model, type Node, type SlaClass } from '../api';
+import { api, isLlmModel, LLM_RUNTIMES, modelDisplayName, recordModelUsage, useFavoriteModels, useModelMemory, type ComfyLoadOptions, type Job, type LmStudioLoadConfig, type Model, type Node, type SlaClass } from '../api';
 import { useI18n } from '../i18n';
 import { ComfyLoadDialog } from './ComfyLoadDialog';
 import { CreateJobComfyFields } from './CreateJobComfyFields';
@@ -45,7 +45,7 @@ export function CreateJobDialog({
     return Number(b.available) - Number(a.available);
   }), [getUsageCount, isAnyFavorite, models]);
 
-  const llmModels = useMemo(() => sortedModels.filter(m => m.runtime === 'lmstudio' || m.runtime === 'ollama' || m.runtime === 'vllm' || m.runtime === 'llamacpp'), [sortedModels]);
+  const llmModels = useMemo(() => sortedModels.filter(m => (LLM_RUNTIMES as readonly string[]).includes(m.runtime) || isLlmModel(m.id)), [sortedModels]);
   const comfyModels = useMemo(() => sortedModels.filter(m => m.runtime === 'comfyui'), [sortedModels]);
   const demoModels = useMemo(() => sortedModels.filter(m => m.runtime === 'demo'), [sortedModels]);
 
@@ -86,7 +86,7 @@ export function CreateJobDialog({
   const isOllama = model.startsWith('ollama:');
   const isVllm = model.startsWith('vllm:');
   const isLlamaCpp = model.startsWith('llamacpp:');
-  const isLlm = isLmStudio || isOllama || isVllm || isLlamaCpp;
+  const isLlm = isLmStudio || isOllama || isVllm || isLlamaCpp || isLlmModel(model);
   const isComfy = model.startsWith('comfyui:');
   const isComfyWorkflow = model === 'comfyui:workflow';
   const isComfySplitDiffusion = isComfy && !isComfyWorkflow && (
@@ -172,6 +172,7 @@ export function CreateJobDialog({
       : m.runtime === 'ollama' ? 'Ollama'
       : m.runtime === 'vllm' ? 'vLLM'
       : m.runtime === 'llamacpp' ? 'llama.cpp'
+      : m.runtime === 'mlx' ? 'MLX'
       : m.runtime === 'comfyui' ? 'ComfyUI'
       : 'Demo';
     const typeHint = m.runtime === 'comfyui' && m.id !== 'comfyui:workflow'

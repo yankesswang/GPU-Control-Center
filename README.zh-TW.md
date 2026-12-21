@@ -279,6 +279,10 @@ docker compose -f compose.ghcr.yaml up -d
 - **零安裝區網探測**：Web Console → **運算主機 → 新增主機** → 輸入 IP（並行探測 `:1234`、`:11434`、`:8188`、`:8000`、`:8080`）。
 - **免安裝 SSH Key 遠端遙測**：總覽頁 → **設定遠端連線**（集中管理 Ed25519 金鑰與 `known_hosts` 驗證，支援 Linux/macOS/Windows）。
 - **跨主機原生 Agent**：透過 SSH 或 Tailscale 轉發 `:8088` 後執行 `./scripts/connect-host.sh http://127.0.0.1:8088 gpu-worker-02`。
+- **單機安裝、集中監控**：只需在中央主機安裝 GPU Control Center。逐台透過「新增裝置」連線並完成 SSH 偵測，既有主機可從「管理應用」登入。中央端會在 SSH 連線期間定期讀取硬體，將每次成功掃描寫入歷史紀錄。有 GPU 功率讀值時才記錄用電。遠端不需安裝 GCC Agent，也不必啟動模型服務。只加入模型 API 的主機只能回報服務狀態。
+  - Linux 需有 Python 3，Windows 使用 PowerShell 和 CIM。NVIDIA 詳細指標需能執行 `nvidia-smi`。macOS 使用系統工具讀取主機負載和可用的 Apple GPU 使用率。感測器未提供的數值會留空。
+  - 未儲存登入的 SSH 連線有效期為 30 分鐘。在 macOS 中央主機可選擇記住登入，透過鑰匙圈自動重連。掃描失敗或超過 60 秒沒有更新時，舊讀值不再作為即時資料。
+- **新增裝置**：在本機控制台開啟「運算總覽 → 新增裝置」，輸入主機名稱、區網 IPv4、帳號和密碼，按「建立連線」（SSH 連接埠 22）。與主機端核對指紋後登入，系統會辨識 Linux systemd、Windows 服務或 macOS launchd。選擇「啟動」可啟動已註冊且名稱受支援的服務，例如 ollama、comfyui。Linux 系統服務在一般啟動失敗時會嘗試 `sudo -n`，不會傳送密碼給 sudo。驗證成功就以指定名稱新增主機。主機連線狀態與可執行的模型服務分開判斷。預設不保存 SSH 密碼。遠端控制台需要 HTTPS 和控制台登入。
 
 ### 3. 常見客戶端與 Grafana 設定
 

@@ -30,7 +30,7 @@ from ..mcp_auth import (
 from ..models import Event, Job, JobArtifact, McpToken, Node
 from ..node_control import ModelAction, create_model_action_job
 from ..scheduler import compute_cache_routing_keys
-from .auth import ApiCaller, _auth_enforced_by_env, _resolve_source, require_api_role
+from .auth import ApiCaller, _auth_enforced_by_env, _require_job_access, _resolve_source, require_api_role
 from .jobs import (
     _build_image_parameters,
     _enqueue_external_job,
@@ -49,7 +49,7 @@ from .resolution import (
     _resolve_image_model,
     _resolve_llm_candidates,
 )
-from .schemas import DkolAsrRequest, DkolImageRequest, ExternalModelAction, NativeImageGenerateRequest, NativeTextGenerateRequest, UnifiedJobSubmitRequest
+from .schemas import DkolAsrRequest, DkolImageRequest, ExternalModelAction, ExternalResolveJob, NativeImageGenerateRequest, NativeTextGenerateRequest, UnifiedJobSubmitRequest
 
 router = APIRouter()
 
@@ -156,7 +156,7 @@ def api_v1_info(caller: ApiCaller = Depends(require_api_role('read'))):
 
 @router.get('/api/v1/models', tags=['External API v1'])
 def api_v1_models(
-    runtime: Literal['ollama', 'lmstudio', 'comfyui', 'vllm', 'llamacpp', 'dkol', 'demo'] | None = None,
+    runtime: Literal['ollama', 'lmstudio', 'comfyui', 'vllm', 'llamacpp', 'mlx', 'dkol', 'demo'] | None = None,
     model_type: str | None = None,
     only_available: bool = False,
     include_hidden: bool = False,
@@ -303,7 +303,8 @@ async def api_v1_text_generate(
     if ctx_meta.get('truncated'):
         params['_context_truncated'] = ctx_meta
 
-    job, reused = _enqueue_external_job(
+    job, reused = await asyncio.to_thread(
+        _enqueue_external_job,
         name=job_name,
         source=source,
         model=resolved_model,
@@ -402,7 +403,8 @@ async def api_v1_images_generate(
         timeout_seconds=body.timeout_seconds,
     )
 
-    job, reused = _enqueue_external_job(
+    job, reused = await asyncio.to_thread(
+        _enqueue_external_job,
         name=job_name,
         source=source,
         model=resolved_model,
@@ -600,7 +602,14 @@ def api_v1_list_jobs(
     caller: ApiCaller = Depends(require_api_role('read')),
 ):
     effective_source = source
-    if mine_only and caller.source_tag:
+    if caller.authenticated and caller.role != 'admin':
+        if not caller.source_tag:
+            raise HTTPException(
+                403,
+                'Access denied: token scope cannot access jobs without a source tag',
+            )
+        effective_source = caller.source_tag
+    elif mine_only and caller.source_tag:
         effective_source = caller.source_tag
     with database.Session() as db:
         stmt = select(Job)
@@ -615,12 +624,13 @@ def api_v1_list_jobs(
 @router.get('/api/v1/jobs/{job_id}', tags=['External API v1'])
 def api_v1_get_job(
     job_id: str,
-    _caller: ApiCaller = Depends(require_api_role('read')),
+    caller: ApiCaller = Depends(require_api_role('read')),
 ):
     with database.Session() as db:
         job = db.get(Job, job_id)
         if not job:
             raise HTTPException(404, 'Job not found')
+        _require_job_access(caller, job.source)
         events = [
             encode(e)
             for e in db.scalars(select(Event).where(Event.job_id == job_id).order_by(Event.id))
@@ -649,8 +659,13 @@ def api_v1_get_job(
 @router.get('/api/v1/jobs/{job_id}/explain', tags=['External API v1'])
 def api_v1_explain_job(
     job_id: str,
-    _caller: ApiCaller = Depends(require_api_role('read')),
+    caller: ApiCaller = Depends(require_api_role('read')),
 ):
+    with database.Session() as db:
+        job = db.get(Job, job_id)
+        if not job:
+            raise HTTPException(404, 'Job not found')
+        _require_job_access(caller, job.source)
     return job_service.explain_job(job_id)
 
 
@@ -658,11 +673,12 @@ def api_v1_explain_job(
 async def api_v1_stream_job(
     job_id: str,
     timeout_seconds: float = Query(default=300.0, ge=5.0, le=600.0),
-    _caller: ApiCaller = Depends(require_api_role('read')),
+    caller: ApiCaller = Depends(require_api_role('read')),
 ):
     exists = await asyncio.to_thread(_read_job_snapshot, job_id)
     if exists is None:
         raise HTTPException(404, 'Job not found')
+    _require_job_access(caller, exists.get('source'))
     return StreamingResponse(
         _stream_job_events(job_id, timeout_seconds),
         media_type='text/event-stream',
@@ -677,25 +693,68 @@ async def api_v1_stream_job(
 @router.post('/api/v1/jobs/{job_id}/cancel', tags=['External API v1'])
 def api_v1_cancel_job(
     job_id: str,
-    _caller: ApiCaller = Depends(require_api_role('infer')),
+    caller: ApiCaller = Depends(require_api_role('infer')),
 ):
+    with database.Session() as db:
+        job = db.get(Job, job_id)
+        if not job:
+            raise HTTPException(404, 'Job not found')
+        _require_job_access(caller, job.source)
     return job_service.cancel_job(job_id)
 
 
 @router.post('/api/v1/jobs/{job_id}/retry', status_code=201, tags=['External API v1'])
 def api_v1_retry_job(
     job_id: str,
-    _caller: ApiCaller = Depends(require_api_role('infer')),
+    caller: ApiCaller = Depends(require_api_role('infer')),
 ):
+    with database.Session() as db:
+        job = db.get(Job, job_id)
+        if not job:
+            raise HTTPException(404, 'Job not found')
+        _require_job_access(caller, job.source)
     return job_service.retry_job(job_id)
 
 
 @router.get('/api/v1/artifacts/{artifact_id}', tags=['External API v1'])
 def api_v1_get_artifact(
     artifact_id: str,
-    _caller: ApiCaller = Depends(require_api_role('read')),
+    caller: ApiCaller = Depends(require_api_role('read')),
 ):
+    if caller.authenticated and caller.role != 'admin':
+        with database.Session() as db:
+            art = db.get(JobArtifact, artifact_id)
+            if not art:
+                raise HTTPException(404, 'Artifact not found')
+            job = db.get(Job, art.job_id)
+            if not job:
+                raise HTTPException(404, 'Artifact job not found')
+            _require_job_access(caller, job.source)
     return job_service.artifact_response(artifact_id)
+
+
+@router.post('/api/v1/jobs/{job_id}/resolve', tags=['External API v1'])
+def api_v1_resolve_job(
+    job_id: str,
+    body: ExternalResolveJob,
+    request: Request,
+    _caller: ApiCaller = Depends(require_api_role('admin')),
+):
+    verified_version: int | None = None
+    if body.host_password:
+        with database.Session() as db:
+            job = db.get(Job, job_id)
+            if not job:
+                raise HTTPException(404, 'Job not found')
+            node = db.get(Node, job.node_id) if job.node_id else None
+            if node and node.auth_password_hash:
+                check_rate_limit(request, node.id)
+                if not verify_password(body.host_password, node.auth_password_hash):
+                    record_auth_failure(request, node.id)
+                    raise ApiError(401, 'host_password_invalid', 'Incorrect host operation password.')
+                clear_auth_failures(request, node.id)
+                verified_version = node.auth_version
+    return job_service.resolve_job(job_id, body.resolution, body.reason, request, verified_auth_version=verified_version)
 
 
 @router.post('/api/v1/nodes/{node_id}/model-actions', status_code=201, tags=['External API v1'])

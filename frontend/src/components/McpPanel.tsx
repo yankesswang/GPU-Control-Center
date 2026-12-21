@@ -396,7 +396,8 @@ export function McpPanel() {
     setBusy(true);
     setError('');
     try {
-      await api(`/mcp/tokens/${tok.id}/revoke`, 'POST');
+      await api(`/mcp/tokens/${encodeURIComponent(tok.id)}/revoke`, 'POST');
+      if (freshToken?.id === tok.id) setFreshToken(null);
       setConfirming(null);
       await load();
     } catch (e) {

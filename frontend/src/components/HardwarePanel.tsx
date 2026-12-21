@@ -10,9 +10,11 @@ import { HostCardActions } from './HostCardActions';
 import { GpuDevice } from './GpuDevice';
 import { UnmappedRemoteModels } from './gpuDeviceParts';
 import { residentsOnGpu } from './gpuDeviceState';
+import { OfflineHost, RemoteTelemetry, TelemetryErrorBanner } from './HostTelemetryParts';
+import { RemoteApps } from './RemoteModels';
 
 interface HostRuntimeChip {
-  id: 'lmstudio' | 'ollama' | 'comfyui' | 'vllm' | 'llamacpp';
+  id: 'lmstudio' | 'ollama' | 'comfyui' | 'vllm' | 'llamacpp' | 'mlx';
   label: string;
   count: number | null;
 }
@@ -35,6 +37,10 @@ function hostOnlineRuntimes(node: Node): HostRuntimeChip[] {
   const vllm = node.metrics.vllm;
   if (vllm?.status === 'online' || vllm?.loaded_models_status === 'online') {
     chips.push({ id: 'vllm', label: 'vLLM', count: Array.isArray(vllm.loaded_models) ? vllm.loaded_models.length : (vllm.models ?? null) });
+  }
+  const mlx = node.metrics.mlx;
+  if (mlx?.status === 'online' || mlx?.loaded_models_status === 'online') {
+    chips.push({ id: 'mlx', label: 'MLX', count: Array.isArray(mlx.loaded_models) ? mlx.loaded_models.length : (mlx.models ?? null) });
   }
   const llamacpp = node.metrics.llamacpp;
   if (llamacpp?.status === 'online' || llamacpp?.loaded_models_status === 'online') {
@@ -160,13 +166,18 @@ function HostModelBanner({node, jobs}:{node:Node; jobs:Job[]}) {
   </div>;
 }
 
-export function HardwarePanel({nodes,jobs,busy,onMaintenance,onToggleGpuReserved,onModelAction,onRename,onHiddenChange,onManageModels,onUnlockHost,onLockHost,onManageHostPassword,onMoveHost,orderNotice,onNodeChange,onNodeRemoved}:{nodes:Node[];jobs:Job[];busy:boolean;onMaintenance:(node:Node)=>void;onToggleGpuReserved?:(node:Node,gpuIndex:number)=>void;onModelAction:ModelActionHandler;onRename:ModelRenameHandler;onHiddenChange:ModelHiddenHandler;onManageModels?:(tab?:'llm'|'comfyui',node?:Node)=>void;onUnlockHost?:(node:Node)=>void;onNodeChange?:(node:Node)=>void;onLockHost?:(node:Node)=>void;onManageHostPassword?:(node:Node)=>void;onMoveHost?:(node:Node,direction:-1|1)=>void;orderNotice?:string;onNodeRemoved?:(nodeId:string)=>void}) {
+export function HardwarePanel({nodes,jobs,busy,onMaintenance,onToggleGpuReserved,onModelAction,onRename,onHiddenChange,onManageModels,onUnlockHost,onLockHost,onManageHostPassword,onMoveHost,orderNotice,onNodeChange,onNodeRemoved,onRefresh}:{nodes:Node[];jobs:Job[];busy:boolean;onMaintenance:(node:Node)=>void;onToggleGpuReserved?:(node:Node,gpuIndex:number)=>void;onModelAction:ModelActionHandler;onRename:ModelRenameHandler;onHiddenChange:ModelHiddenHandler;onManageModels?:(tab?:'llm'|'comfyui',node?:Node)=>void;onUnlockHost?:(node:Node)=>void;onNodeChange?:(node:Node)=>void;onLockHost?:(node:Node)=>void;onManageHostPassword?:(node:Node)=>void;onMoveHost?:(node:Node,direction:-1|1)=>void;orderNotice?:string;onNodeRemoved?:(nodeId:string)=>void;onRefresh?:()=>Promise<void>}) {
   const { t, formatTime, statusLabel } = useI18n();
   return <section className="gcc-panel gcc-hardware-panel" aria-label={t('運算設備', 'Compute Hardware')}>
     <span className="gcc-host-order-notice" role="status">{orderNotice}</span>
     {!nodes.length ? <Empty icon={<DesktopTower size={32}/>} title={t('等待設備連線', 'Waiting for Hardware')}>{t('啟動主機 Agent 後，硬體狀態會自動出現在這裡。', 'Start a host agent and live GPU telemetry will appear here automatically.')}</Empty> : nodes.map((node,hostIndex)=>{
       const gpus = node.metrics.gpus || [];
-      const sshDisconnected = Boolean(node.connection_host && !node.ssh_telemetry?.connected);
+      // Either SSH path counts: key-based telemetry (ssh_telemetry) or a saved-login session (ssh_online).
+      const sshDisconnected = Boolean(node.connection_host && !node.ssh_telemetry?.connected && !node.metrics.ssh_online);
+      const sshInventory = node.metrics.ssh_inventory;
+      const remoteOffline = Boolean(node.connection_host && node.status === 'offline' && node.mode !== 'demo' && sshInventory);
+      const apps = node.connection_host && /^\d+\.\d+\.\d+\.\d+$/.test(node.connection_host)
+        ? <RemoteApps name={node.name} ip={node.connection_host} onAdded={onRefresh}/> : null;
       const sshRetrying = Boolean(sshDisconnected && node.ssh_telemetry?.auto_connect);
       const hostBadgeValue = node.maintenance
         ? 'maintenance'
@@ -208,9 +219,11 @@ export function HardwarePanel({nodes,jobs,busy,onMaintenance,onToggleGpuReserved
               <p>{node.mode==='demo' ? t('模擬設備', 'Simulated') : remoteSubtitle || t('本機主機', 'Local Host')}</p>
             </div>
           </div>
+          {apps && <div className="gcc-host-head-actions">{apps}</div>}
         </div>
         {node.mode!=='demo' && <HostModelBanner node={node} jobs={jobs}/>}
-        {sshDisconnected && <div className="gcc-overview-ssh">
+        {remoteOffline && <OfflineHost node={node}/>}
+        {!remoteOffline && sshDisconnected && <div className="gcc-overview-ssh">
           <div className="gcc-overview-ssh-copy">
             <WarningCircle size={18} aria-hidden="true"/>
             <div>
@@ -222,8 +235,14 @@ export function HardwarePanel({nodes,jobs,busy,onMaintenance,onToggleGpuReserved
           </div>
         </div>}
         {gpus.length === 0 && <UnmappedRemoteModels node={node} busy={busy} jobs={jobs} onModelAction={onModelAction}/>}
-        {(!sshDisconnected || gpus.length > 0) && <div className="gcc-device-grid">
-          {gpus.length ? gpus.map((gpu,i)=><GpuDevice node={node} gpu={gpu} index={i} simulated={node.mode==='demo'} offline={node.status==='offline'} residents={node.mode==='demo' ? [] : residentsOnGpu(node, gpu.index ?? i)} jobs={jobs} busy={busy} onModelAction={onModelAction} onManageModels={onManageModels ? tab=>onManageModels(tab,node) : undefined} onToggleReserved={onToggleGpuReserved && node.mode !== 'demo' ? idx => onToggleGpuReserved(node, idx) : undefined} key={gpu.uuid || i}/>) : <p className="gcc-muted gcc-no-gpu">{t('尚未偵測到顯示卡。', 'No GPUs detected on this host.')}</p>}
+        {!remoteOffline && !gpus.length && sshInventory && <div className="gcc-device-grid is-single">
+          <section className="gcc-device gcc-remote-device"><RemoteTelemetry node={node}/></section>
+        </div>}
+        {!remoteOffline && (!sshDisconnected || gpus.length > 0) && !(gpus.length === 0 && sshInventory) && <div className="gcc-device-grid">
+          {gpus.length ? gpus.map((gpu,i)=><GpuDevice node={node} gpu={gpu} index={i} simulated={node.mode==='demo'} offline={node.status==='offline'} residents={node.mode==='demo' ? [] : residentsOnGpu(node, gpu.index ?? i)} jobs={jobs} busy={busy} onModelAction={onModelAction} onManageModels={onManageModels ? tab=>onManageModels(tab,node) : undefined} onToggleReserved={onToggleGpuReserved && node.mode !== 'demo' ? idx => onToggleGpuReserved(node, idx) : undefined} key={gpu.uuid || i}/>)
+            : (node.metrics.nvml_mismatch || node.metrics.gpu_error)
+              ? <TelemetryErrorBanner nvmlMismatch={node.metrics.nvml_mismatch} gpuError={node.metrics.gpu_error}/>
+              : <p className="gcc-muted gcc-no-gpu">{t('尚未偵測到顯示卡。', 'No GPUs detected on this host.')}</p>}
         </div>}
         {!sshDisconnected && <HostResources node={node} jobs={jobs} onUnlockHost={onUnlockHost}/>}
         <footer className="gcc-host-services">

@@ -26,7 +26,7 @@ import {
 } from '@phosphor-icons/react';
 import {
   api,
-  type EnergyRange,
+  type HardwareRange,
   type HardwareAnalytics,
   type Node,
 } from '../api';
@@ -38,8 +38,10 @@ import {
 } from './HardwareHistoryCharts';
 import { Empty, Skeleton } from './ui';
 
-const RANGES: { id: EnergyRange; zh: string; en: string }[] = [
-  { id: '24h', zh: '今天', en: '24H' },
+const RANGES: { id: HardwareRange; zh: string; en: string }[] = [
+  { id: '15m', zh: '即時 15 分鐘', en: 'Live 15m' },
+  { id: '1h', zh: '1 小時', en: '1H' },
+  { id: '24h', zh: '24 小時', en: '24H' },
   { id: '7d', zh: '7天', en: '7D' },
   { id: '30d', zh: '30天', en: '30D' },
   { id: 'all', zh: '全部', en: 'All' },
@@ -47,42 +49,68 @@ const RANGES: { id: EnergyRange; zh: string; en: string }[] = [
 
 export function HardwareHistoryPanel({ nodes }: { nodes: Node[] }) {
   const { t, isZh, formatTime } = useI18n();
-  const [range, setRange] = useState<EnergyRange>('24h');
+  const [range, setRange] = useState<HardwareRange>('15m');
   const [hwTab, setHwTab] = useState<'gpu' | 'cpu'>('gpu');
   const [nodeFilter, setNodeFilter] = useState('');
   const [gpuFilter, setGpuFilter] = useState('');
   const [includeSimulated, setIncludeSimulated] = useState(false);
-  const [gpuChartMode, setGpuChartMode] = useState<'thermal' | 'compute'>('thermal');
+  const [gpuChartMode, setGpuChartMode] = useState<'devices' | 'thermal' | 'compute'>('devices');
   const [sevFilter, setSevFilter] = useState<'all' | 'critical' | 'warning' | 'info'>('all');
   const [analytics, setAnalytics] = useState<HardwareAnalytics | null>(null);
   const [error, setError] = useState('');
   const [addingNote, setAddingNote] = useState(false);
   const [busyEventId, setBusyEventId] = useState<string | null>(null);
   const loadingRef = useRef(false);
+  const pendingRef = useRef(false);
+  const requestSeqRef = useRef(0);
+  const mountedRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const hasDemoNodes = nodes.some(n => n.mode === 'demo' || n.metrics?.simulated);
 
-  const loadAnalytics = useCallback(async () => {
-    if (loadingRef.current) return;
+  const loadAnalytics = useCallback(async (force = false) => {
+    if (loadingRef.current) {
+      if (force) {
+        requestSeqRef.current += 1;
+        pendingRef.current = true;
+      }
+      return;
+    }
     loadingRef.current = true;
+    const seq = ++requestSeqRef.current;
     try {
       const qs = new URLSearchParams({ range });
       if (nodeFilter) qs.set('node_id', nodeFilter);
       if (gpuFilter !== '') qs.set('gpu_index', gpuFilter);
       if (includeSimulated) qs.set('include_simulated', 'true');
       const res = await api<HardwareAnalytics>(`/hardware/analytics?${qs.toString()}`);
+      if (!mountedRef.current || seq !== requestSeqRef.current) return;
       setAnalytics(res);
       setError('');
     } catch (e) {
+      if (!mountedRef.current || seq !== requestSeqRef.current) return;
       setError(e instanceof Error ? e.message : t('無法載入硬體追蹤資料', 'Failed to load hardware analytics'));
     } finally {
       loadingRef.current = false;
+      if (pendingRef.current && mountedRef.current) {
+        pendingRef.current = false;
+        void loadAnalyticsRef.current(true);
+      }
     }
   }, [range, nodeFilter, gpuFilter, includeSimulated, t]);
 
+  const loadAnalyticsRef = useRef(loadAnalytics);
+  loadAnalyticsRef.current = loadAnalytics;
+
   useEffect(() => {
-    void loadAnalytics();
-    const id = setInterval(() => void loadAnalytics(), 5000);
+    void loadAnalytics(true);
+    const id = setInterval(() => void loadAnalytics(false), 5000);
     return () => clearInterval(id);
   }, [loadAnalytics]);
 
@@ -97,8 +125,8 @@ export function HardwareHistoryPanel({ nodes }: { nodes: Node[] }) {
   const toggleAck = async (eventId: string, acknowledged: boolean) => {
     setBusyEventId(eventId);
     try {
-      await api(`/hardware/events/${eventId}/ack`, 'PATCH', { acknowledged });
-      await loadAnalytics();
+      await api(`/hardware/events/${encodeURIComponent(eventId)}/ack`, 'PATCH', { acknowledged });
+      await loadAnalytics(true);
     } catch (e) {
       setError(e instanceof Error ? e.message : t('更新失敗', 'Update failed'));
     } finally {
@@ -111,7 +139,7 @@ export function HardwareHistoryPanel({ nodes }: { nodes: Node[] }) {
     try {
       const qs = nodeFilter ? `?node_id=${encodeURIComponent(nodeFilter)}` : '';
       await api(`/hardware/events/ack-all${qs}`, 'POST');
-      await loadAnalytics();
+      await loadAnalytics(true);
     } catch (e) {
       setError(e instanceof Error ? e.message : t('操作失敗', 'Action failed'));
     } finally {
@@ -122,8 +150,8 @@ export function HardwareHistoryPanel({ nodes }: { nodes: Node[] }) {
   const deleteEvent = async (eventId: string) => {
     setBusyEventId(eventId);
     try {
-      await api(`/hardware/events/${eventId}`, 'DELETE');
-      await loadAnalytics();
+      await api(`/hardware/events/${encodeURIComponent(eventId)}`, 'DELETE');
+      await loadAnalytics(true);
     } catch (e) {
       setError(e instanceof Error ? e.message : t('刪除失敗', 'Delete failed'));
     } finally {
@@ -163,9 +191,9 @@ export function HardwareHistoryPanel({ nodes }: { nodes: Node[] }) {
 
     if (hot && vramFull) {
       return {
-        label: t('高溫・顯存滿載', 'Hot · VRAM Full'),
+        label: t('高溫且顯存滿載', 'Hot, VRAM full'),
         tone: 'is-error',
-        detail: `${tempC!.toFixed(0)}°C · VRAM ${vramPct!.toFixed(0)}%`,
+        detail: `${tempC!.toFixed(0)}°C　VRAM ${vramPct!.toFixed(0)}%`,
       };
     }
     if (hot) {
@@ -198,6 +226,7 @@ export function HardwareHistoryPanel({ nodes }: { nodes: Node[] }) {
   const unackedTotal = (sum?.unacked_critical || 0) + (sum?.unacked_warning || 0);
   const hostProfiles = analytics?.host_profiles || [];
   const gpuProfiles = analytics?.gpu_profiles || [];
+  const macSensors = analytics?.sensor_series_meta?.filter(sensor => sensor.name === 'PMU tdie') ?? [];
   const liveTemps = gpuProfiles.map(g => g.live?.temperature_c).filter((v): v is number => v != null);
   const liveVramPcts = gpuProfiles
     .map(g => (g.live?.memory_used_mb != null && g.live?.memory_total_mb ? (g.live.memory_used_mb / g.live.memory_total_mb) * 100 : null))
@@ -292,7 +321,7 @@ export function HardwareHistoryPanel({ nodes }: { nodes: Node[] }) {
           </a>
           <button
             type="button"
-            className="gcc-button gcc-button--primary"
+            className="gcc-button"
             onClick={() => setAddingNote(true)}
           >
             <Plus size={16} />
@@ -305,7 +334,7 @@ export function HardwareHistoryPanel({ nodes }: { nodes: Node[] }) {
         <div className="gcc-alert" role="alert">
           <WarningCircle size={19} />
           <p>{error}</p>
-          <button type="button" className="gcc-button gcc-button--quiet" onClick={() => void loadAnalytics()}>
+          <button type="button" className="gcc-button gcc-button--quiet" onClick={() => void loadAnalytics(true)}>
             {t('重試', 'Retry')}
           </button>
         </div>
@@ -347,7 +376,7 @@ export function HardwareHistoryPanel({ nodes }: { nodes: Node[] }) {
                     <span>%</span>
                   </div>
                   <p className="gcc-kpi-sub">
-                    {t('忙碌', 'Busy')} {sum.utilization.heavy_pct.toFixed(0)}% · {t('待機', 'Idle')} {sum.utilization.idle_pct.toFixed(0)}%
+                    {t('忙碌', 'Busy')} {sum.utilization.heavy_pct.toFixed(0)}%　{t('待機', 'Idle')} {sum.utilization.idle_pct.toFixed(0)}%
                   </p>
                 </article>
 
@@ -383,22 +412,37 @@ export function HardwareHistoryPanel({ nodes }: { nodes: Node[] }) {
               {/* GPU Telemetry Chart */}
               <section className="gcc-panel gcc-energy-card">
                 <div className="gcc-panel-head">
-                  <h2>{t('GPU 歷史走勢', 'GPU Timeline')}</h2>
-                  <div className="gcc-chart-mode-switch" role="group" aria-label={t('切換 GPU 指標', 'Switch GPU metric')}>
-                    <button type="button" className={gpuChartMode === 'thermal' ? 'is-active' : ''} onClick={() => setGpuChartMode('thermal')}>
+                  <h2>{analytics.range === '15m' ? t('硬體即時監控', 'Live Hardware') : t('硬體歷史走勢', 'Hardware Timeline')}</h2>
+                  <div className="gcc-chart-mode-switch" style={{ flexWrap: 'wrap', maxWidth: '100%' }} role="group" aria-label={t('切換 GPU 指標', 'Switch GPU metric')}>
+                    <button type="button" aria-pressed={gpuChartMode === 'devices'} className={gpuChartMode === 'devices' ? 'is-active' : ''} onClick={() => setGpuChartMode('devices')}>
                       <Thermometer size={15} />
-                      {t('溫度 / 風扇', 'Thermal')}
+                      {t('各硬體溫度', 'By device')}
                     </button>
-                    <button type="button" className={gpuChartMode === 'compute' ? 'is-active' : ''} onClick={() => setGpuChartMode('compute')}>
+                    <button type="button" aria-pressed={gpuChartMode === 'thermal'} className={gpuChartMode === 'thermal' ? 'is-active' : ''} onClick={() => setGpuChartMode('thermal')}>
+                      {t('GPU 均溫 / 最高溫', 'GPU Average / Peak')}
+                    </button>
+                    <button type="button" aria-pressed={gpuChartMode === 'compute'} className={gpuChartMode === 'compute' ? 'is-active' : ''} onClick={() => setGpuChartMode('compute')}>
                       <Pulse size={15} />
                       {t('負載 / 顯存', 'Load & VRAM')}
                     </button>
                   </div>
                 </div>
                 <div className="gcc-energy-card-body">
+                  <p className="gcc-muted">
+                    {analytics.bucket_seconds < 60
+                      ? t(`每 ${analytics.bucket_seconds} 秒一點`, `One point per ${analytics.bucket_seconds}s`)
+                      : t(`每 ${analytics.bucket_seconds / 60} 分鐘一點`, `One point per ${analytics.bucket_seconds / 60} min`)}
+                    {t(' · 每 5 秒更新', ' · Refreshes every 5s')}
+                    {chartMode === 'devices' && macSensors.length > 0 &&
+                      t(' · Mac 顯示 PMU tdie 每次最高讀值的時段平均', ' · Mac shows the average of each scan’s highest PMU tdie reading')}
+                  </p>
                   <HardwareTelemetryChart
                     points={analytics.timeseries}
-                    gpuMeta={analytics.gpu_series_meta}
+                    gpuMeta={analytics.gpu_series_meta.map(gpu => {
+                      const profile = gpuProfiles.find(g => g.node_id === gpu.node_id && g.gpu_index === gpu.gpu_index);
+                      return profile ? { ...gpu, full_label: `${gpu.full_label} · ${profile.gpu_name}` } : gpu;
+                    })}
+                    sensorMeta={macSensors}
                     mode={chartMode}
                     tempWarnC={analytics.thresholds.gpu_temp_warn_c}
                     tempCritC={analytics.thresholds.gpu_temp_crit_c}
@@ -425,7 +469,7 @@ export function HardwareHistoryPanel({ nodes }: { nodes: Node[] }) {
                             <div className="gcc-hw-band-head">
                               <span>{t('溫度分布', 'Thermal Zones')}</span>
                               <small>
-                                &lt;60°C {sum.thermal.cool_pct}% · 60–75°C {sum.thermal.warm_pct}% · ≥75°C {sum.thermal.hot_pct}%
+                                &lt;60°C {sum.thermal.cool_pct}%　60–75°C {sum.thermal.warm_pct}%　≥75°C {sum.thermal.hot_pct}%
                               </small>
                             </div>
                             <div className="gcc-stacked-bar">
@@ -438,7 +482,7 @@ export function HardwareHistoryPanel({ nodes }: { nodes: Node[] }) {
                             <div className="gcc-hw-band-head">
                               <span>{t('負載分布', 'Load Zones')}</span>
                               <small>
-                                {t('待機', 'Idle')} {sum.utilization.idle_pct}% · {t('中載', 'Mid')} {sum.utilization.moderate_pct}% · {t('高載', 'High')} {sum.utilization.heavy_pct}%
+                                {t('待機', 'Idle')} {sum.utilization.idle_pct}%　{t('中載', 'Mid')} {sum.utilization.moderate_pct}%　{t('高載', 'High')} {sum.utilization.heavy_pct}%
                               </small>
                             </div>
                             <div className="gcc-stacked-bar">
@@ -472,7 +516,7 @@ export function HardwareHistoryPanel({ nodes }: { nodes: Node[] }) {
                               <article key={`${g.node_id}-${g.gpu_index}`} className={`gcc-gpu-scorecard ${pillClass}`}>
                                 <header className="gcc-gpu-scorecard-head">
                                   <div>
-                                    <span className="gcc-gpu-scorecard-sub">{g.node_name} · GPU {String(g.gpu_index).padStart(2, '0')}</span>
+                                    <span className="gcc-gpu-scorecard-sub">{g.node_name}　GPU {String(g.gpu_index).padStart(2, '0')}</span>
                                     <h3>{g.gpu_name}</h3>
                                   </div>
                                   <span className={`gcc-grade-pill ${pillClass}`}>{cardStatus.label}</span>
@@ -501,7 +545,7 @@ export function HardwareHistoryPanel({ nodes }: { nodes: Node[] }) {
                                   </div>
                                   <div>
                                     <span>{t('風扇 / 時脈', 'Fan / Clock')}</span>
-                                    <strong>{g.avg_fan_pct != null ? `${g.avg_fan_pct.toFixed(0)}%` : '—'} · {g.avg_clock_mhz != null ? `${Math.round(g.avg_clock_mhz)} MHz` : '—'}</strong>
+                                    <strong>{g.avg_fan_pct != null ? `${g.avg_fan_pct.toFixed(0)}%` : '—'}　{g.avg_clock_mhz != null ? `${Math.round(g.avg_clock_mhz)} MHz` : '—'}</strong>
                                   </div>
                                 </div>
                               </article>
@@ -669,7 +713,7 @@ export function HardwareHistoryPanel({ nodes }: { nodes: Node[] }) {
             </summary>
             <div className="gcc-accordion-body">
           <section className="gcc-panel gcc-energy-card">
-            <div className="gcc-panel-head">
+            <div className="gcc-panel-head gcc-panel-head--actions">
               {/* The accordion summary above already titles this log. */}
               <h2 className="gcc-sr-only">{t('異常與維運日誌', 'Alerts & Ops Log')}</h2>
               <div className="gcc-energy-card-actions">
@@ -723,7 +767,7 @@ export function HardwareHistoryPanel({ nodes }: { nodes: Node[] }) {
                           <td>
                             <div className="gcc-ev-badges">
                               <span className={`gcc-sev-pill is-${ev.severity}`}>
-                                {ev.severity === 'critical' ? t('危急', 'CRIT') : ev.severity === 'warning' ? t('警戒', 'WARN') : t('資訊', 'INFO')}
+                                {ev.severity === 'critical' ? t('危急', 'Critical') : ev.severity === 'warning' ? t('警戒', 'Warning') : t('資訊', 'Info')}
                               </span>
                               <span className="gcc-badge">{eventTypeLabel(ev.event_type)}</span>
                             </div>
@@ -804,7 +848,7 @@ export function HardwareHistoryPanel({ nodes }: { nodes: Node[] }) {
           onClose={() => setAddingNote(false)}
           onSaved={async () => {
             setAddingNote(false);
-            await loadAnalytics();
+            await loadAnalytics(true);
           }}
         />
       )}

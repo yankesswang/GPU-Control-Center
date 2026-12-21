@@ -199,6 +199,9 @@ export function I18nProvider({ children }: { children: React.ReactNode }) {
         if (category === 'comfyui') return 'ComfyUI';
         if (category === 'lmstudio') return 'LM Studio';
         if (category === 'ollama') return 'Ollama';
+        if (category === 'vllm') return 'vLLM';
+        if (category === 'llamacpp') return 'llama.cpp';
+        if (category === 'mlx') return 'MLX';
         return isZh ? '外部程序' : 'External';
       },
       translateApiText: (text: string) => translateBackendString(text, locale),

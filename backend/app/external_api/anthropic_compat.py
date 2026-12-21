@@ -570,7 +570,8 @@ async def anthropic_messages(
     if ctx_meta.get('truncated'):
         params['_context_truncated'] = ctx_meta
 
-    job, _reused = _enqueue_external_job(
+    job, _reused = await asyncio.to_thread(
+        _enqueue_external_job,
         name=job_name,
         source=source,
         model=resolved_model,

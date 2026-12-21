@@ -5,8 +5,9 @@ import math
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import inspect
+from sqlalchemy import inspect, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from ..models import SchedulerPolicy, now
 
@@ -179,15 +180,20 @@ def _ensure_utc(ts: datetime | None) -> datetime | None:
     return ts if ts.tzinfo is not None else ts.replace(tzinfo=timezone.utc)
 
 
-def get_or_create_policy(db) -> SchedulerPolicy:
-    policy = db.get(SchedulerPolicy, 'default')
+def get_or_create_policy(db, for_update: bool = False) -> SchedulerPolicy:
+    stmt = select(SchedulerPolicy).where(SchedulerPolicy.id == 'default')
+    if for_update:
+        stmt = stmt.with_for_update()
+    policy = db.scalar(stmt)
     if policy is None:
+        dialect = db.bind.dialect.name if db.bind is not None else 'postgresql'
+        insert_fn = sqlite_insert if dialect == 'sqlite' else pg_insert
         db.execute(
-            pg_insert(SchedulerPolicy)
+            insert_fn(SchedulerPolicy)
             .values(id='default', updated_at=now())
             .on_conflict_do_nothing(index_elements=['id'])
         )
-        policy = db.get(SchedulerPolicy, 'default')
+        policy = db.scalar(stmt)
     return policy
 
 

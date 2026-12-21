@@ -65,7 +65,7 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setenv('EXTERNAL_API_REQUIRE_AUTH', 'false')
     monkeypatch.setenv('MCP_DEFAULT_ROLE', 'admin')
     monkeypatch.setenv('EXTERNAL_API_DEFAULT_ROLE', 'admin')
-    monkeypatch.delenv('GCC_WEBHOOK_BLOCK_PRIVATE', raising=False)
+    monkeypatch.setenv('GCC_WEBHOOK_BLOCK_PRIVATE', 'false')
 
     with TestClient(main.app) as client:
         yield client, tmp_path
@@ -226,6 +226,9 @@ def test_unified_auth_scopes_rbac_and_source_locking(env):
     # Passes External API via Bearer and X-API-Key
     assert client.get('/api/v1/models', headers={'Authorization': f"Bearer {api_only['token']}"}).status_code == 200
     assert client.get('/v1/models', headers={'X-API-Key': api_only['token']}).status_code == 200
+
+    # AGENT_TOKEN is strictly rejected on /api/mcp/tokens/verify (401)
+    assert client.post('/api/mcp/tokens/verify', headers=AGENT_HEADERS, json={'token': api_only['token']}).status_code == 401
 
     # Rejected by MCP verify with reason == 'protocol_not_allowed'
     mcp_v = client.post('/api/mcp/tokens/verify', headers=INTERNAL_HEADERS, json={'token': api_only['token']})
@@ -929,6 +932,16 @@ def test_webhook_secret_redaction_and_delivery_hooks(env, monkeypatch):
     assert sent_json['event'] == 'job.completed'
     assert sent_json['job_id'] == job1_id
     assert 'webhook_secret' not in req.content.decode('utf-8')
+
+
+def test_webhook_ssrf_blocks_private_loopback_and_dns_errors(monkeypatch):
+    monkeypatch.setenv('GCC_WEBHOOK_BLOCK_PRIVATE', 'true')
+    for bad in ('http://127.0.0.1/hook', 'http://10.0.0.5/hook', 'http://100.64.0.1/hook', 'http://[::ffff:127.0.0.1]/hook'):
+        with pytest.raises(ValueError):
+            webhooks.validate_webhook_url(bad)
+    monkeypatch.setattr(webhooks.socket, 'getaddrinfo', lambda *a, **kw: (_ for _ in ()).throw(OSError('dns fail')))
+    with pytest.raises(ValueError):
+        webhooks.validate_webhook_url('https://hooks.example.invalid/hook')
 
 
 # ---------------------------------------------------------------------------

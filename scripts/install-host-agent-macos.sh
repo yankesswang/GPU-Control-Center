@@ -10,8 +10,12 @@ env_file="${AGENT_ENV_FILE:-$repo_dir/.env.agent}"
 
 default_api_url="http://127.0.0.1:8088"
 if [[ -f "$repo_dir/.env" ]]; then
-  env_api_port=$(sed -n 's/^API_PORT=//p' "$repo_dir/.env" | tail -n 1 || true)
+  env_api_port=$(sed -n 's/^API_PORT=//p' "$repo_dir/.env" | tail -n 1 | tr -d "\"'[:space:]" || true)
   if [[ -n "$env_api_port" ]]; then
+    if [[ ! "$env_api_port" =~ ^[0-9]+$ ]] || (( env_api_port < 1 || env_api_port > 65535 )); then
+      echo "Invalid API_PORT '$env_api_port' in $repo_dir/.env" >&2
+      exit 1
+    fi
     default_api_url="http://127.0.0.1:${env_api_port}"
   fi
 fi
@@ -20,25 +24,43 @@ default_node_id=$(hostname -s 2>/dev/null || hostname)
 default_node_id=${default_node_id//[^a-zA-Z0-9._-]/-}
 [[ -n "$default_node_id" ]] || default_node_id="macos-node"
 
+strip_quotes() {
+  local v=$1
+  v=${v#\'}; v=${v%\'}
+  v=${v#\"}; v=${v%\"}
+  printf '%s' "$v"
+}
+
 api_url="${1:-}"
 node_id="${2:-}"
 
 if [[ -z "$api_url" && -f "$env_file" ]]; then
-  api_url=$(sed -n 's/^API_URL=//p' "$env_file" | tail -n 1 || true)
+  api_url=$(strip_quotes "$(sed -n 's/^API_URL=//p' "$env_file" | tail -n 1 || true)")
 fi
 if [[ -z "$node_id" && -f "$env_file" ]]; then
-  node_id=$(sed -n 's/^NODE_ID=//p' "$env_file" | tail -n 1 || true)
+  node_id=$(strip_quotes "$(sed -n 's/^NODE_ID=//p' "$env_file" | tail -n 1 || true)")
 fi
 
 api_url="${api_url:-$default_api_url}"
 api_url="${api_url%/}"
 node_id="${node_id:-$default_node_id}"
 
-origin_pattern='^https?://(\[[0-9a-fA-F:]+\]|[a-zA-Z0-9._-]+)(:[0-9]+)?$'
+reject_ctrl() {
+  local name=$1 val=$2
+  if [[ "$val" == *$'\n'* || "$val" == *$'\r'* || "$val" =~ [[:cntrl:]] ]]; then
+    echo "Invalid $name: control characters or newlines are not allowed." >&2
+    exit 1
+  fi
+}
+
+origin_pattern='^https?://(\[[0-9a-fA-F:]+\]|[a-zA-Z0-9._-]+)(:[0-9]{1,5})?$'
+url_pattern='^https?://(\[[0-9a-fA-F:]+\]|[a-zA-Z0-9._-]+)(:[0-9]{1,5})?(/[-a-zA-Z0-9._~:/?#\[\]@!$&()*+,;=%]*)?$'
+reject_ctrl 'API_URL' "$api_url"
 [[ "$api_url" =~ $origin_pattern ]] || {
   echo "Invalid API_URL '$api_url'. Use an http(s) origin without a path or credentials." >&2
   exit 1
 }
+reject_ctrl 'NODE_ID' "$node_id"
 [[ "$node_id" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,99}$ ]] || {
   echo "Invalid NODE_ID '$node_id'. Use 1-100 letters, numbers, dots, underscores, or hyphens." >&2
   exit 1
@@ -46,14 +68,42 @@ origin_pattern='^https?://(\[[0-9a-fA-F:]+\]|[a-zA-Z0-9._-]+)(:[0-9]+)?$'
 
 agent_token="${AGENT_TOKEN:-}"
 if [[ -z "$agent_token" && -f "$env_file" ]]; then
-  agent_token=$(sed -n 's/^AGENT_TOKEN=//p' "$env_file" | tail -n 1 || true)
+  agent_token=$(strip_quotes "$(sed -n 's/^AGENT_TOKEN=//p' "$env_file" | tail -n 1 || true)")
 fi
 if [[ -z "$agent_token" ]]; then
   read -r -s -p 'Central AGENT_TOKEN: ' agent_token
   printf '\n'
 fi
+reject_ctrl 'AGENT_TOKEN' "$agent_token"
 [[ "$agent_token" =~ ^[a-zA-Z0-9._-]+$ ]] || {
   echo 'AGENT_TOKEN must contain only letters, numbers, dots, underscores, or hyphens.' >&2
+  exit 1
+}
+
+validate_runtime_url() {
+  local name=$1 val=$2
+  reject_ctrl "$name" "$val"
+  if [[ ! "$val" =~ $url_pattern || "$val" == *"'"* || "$val" == *'"'* || "$val" == *'$'* || "$val" == *'`'* || "$val" == *'\'* ]]; then
+    echo "Invalid $name '$val'. Must be a safe http(s) URL without shell metacharacters." >&2
+    exit 1
+  fi
+}
+
+ollama_url="${OLLAMA_URL:-http://127.0.0.1:11434}"
+lmstudio_url="${LMSTUDIO_URL:-http://127.0.0.1:1234}"
+comfyui_url="${COMFYUI_URL:-http://127.0.0.1:8188}"
+vllm_url="${VLLM_URL:-http://127.0.0.1:8000}"
+llamacpp_url="${LLAMACPP_URL:-http://127.0.0.1:8080}"
+auto_handoff="${AUTO_VRAM_HANDOFF:-false}"
+
+validate_runtime_url 'OLLAMA_URL' "$ollama_url"
+validate_runtime_url 'LMSTUDIO_URL' "$lmstudio_url"
+validate_runtime_url 'COMFYUI_URL' "$comfyui_url"
+validate_runtime_url 'VLLM_URL' "$vllm_url"
+validate_runtime_url 'LLAMACPP_URL' "$llamacpp_url"
+reject_ctrl 'AUTO_VRAM_HANDOFF' "$auto_handoff"
+[[ "$auto_handoff" == "true" || "$auto_handoff" == "false" ]] || {
+  echo "Invalid AUTO_VRAM_HANDOFF '$auto_handoff'. Expected 'true' or 'false'." >&2
   exit 1
 }
 
@@ -70,22 +120,25 @@ else
   exit 1
 fi
 
-# Write .env.agent with owner-only permissions (0600).
+# Write .env.agent with owner-only permissions (0600) and safely quoted values.
 umask 077
-tmp_env="${env_file}.tmp.$$"
-cat > "$tmp_env" <<EOF
-API_URL=$api_url
-NODE_ID=$node_id
-AGENT_TOKEN=$agent_token
-OLLAMA_URL=${OLLAMA_URL:-http://127.0.0.1:11434}
-LMSTUDIO_URL=${LMSTUDIO_URL:-http://127.0.0.1:1234}
-COMFYUI_URL=${COMFYUI_URL:-http://127.0.0.1:8188}
-VLLM_URL=${VLLM_URL:-http://127.0.0.1:8000}
-LLAMACPP_URL=${LLAMACPP_URL:-http://127.0.0.1:8080}
-AUTO_VRAM_HANDOFF=${AUTO_VRAM_HANDOFF:-false}
-EOF
+mkdir -p "$(dirname "$env_file")"
+tmp_env=$(mktemp "${env_file}.tmp.XXXXXX")
+trap 'rm -f "${tmp_env:-}"' EXIT
 chmod 600 "$tmp_env"
+cat > "$tmp_env" <<EOF
+API_URL='$api_url'
+NODE_ID='$node_id'
+AGENT_TOKEN='$agent_token'
+OLLAMA_URL='$ollama_url'
+LMSTUDIO_URL='$lmstudio_url'
+COMFYUI_URL='$comfyui_url'
+VLLM_URL='$vllm_url'
+LLAMACPP_URL='$llamacpp_url'
+AUTO_VRAM_HANDOFF='$auto_handoff'
+EOF
 mv "$tmp_env" "$env_file"
+trap - EXIT
 unset agent_token
 
 xml_escape() {

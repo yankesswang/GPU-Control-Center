@@ -775,3 +775,16 @@ def test_generate_openai_compat_connect_failure_is_definite_not_uncertain():
                 )
         assert not isinstance(info.value, ExecutionUncertain)
         assert '請求未送出' in str(info.value) and 'runtime.test' in str(info.value)
+
+
+def test_mlx_inventory_isolated_from_vllm_and_incomplete_cache():
+    data = {'data': [{'id': 'cached-only'}, {'id': 'local-qwen'}]}
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, json=data))
+    with httpx.Client(base_url='http://localhost', transport=transport) as client:
+        specs, info = openai_runtimes.mlx_inventory(client, 'local-qwen')
+        assert [s['id'] for s in specs] == ['mlx:local-qwen']
+        assert info['loaded_models'][0]['runtime'] == 'mlx'
+        with pytest.raises(ValueError):
+            openai_runtimes.mlx_inventory(client, 'missing')
+        other, _ = vllm_inventory(client)
+        assert all(s['runtime'] == 'vllm' for s in other)
