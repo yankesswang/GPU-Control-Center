@@ -68,13 +68,13 @@ One self-hosted **OpenAI · Anthropic · MCP gateway**, **Fair-Share scheduler**
 
 Running **Ollama**, **LM Studio**, **ComfyUI**, **vLLM**, and **llama.cpp** across 1–3+ local machines works great — until Claude Code, Cursor, chatbots, and overnight ComfyUI batches hit them at the same time.
 
-| Without GPU Control Center | With GPU Control Center |
+| Without | With GPU Control Center |
 | :--- | :--- |
-| Local GPU hits 95% VRAM or runs ComfyUI → new requests stall or OOM | **Dynamic scoring automatically overflows jobs to idle remote GPUs** or healthy fallbacks |
-| Batch image workflows starve interactive chats and coding agents | **PostgreSQL Fair-Share SLA queue** + opt-in **Cooperative VRAM Handoff** keeps interactive work fast |
-| Hardcoding `:11434`, `:1234`, `:8188`, `:8000`, `:8080` per host | **One `/v1` OpenAI + `/v1/messages` Anthropic + `/mcp` gateway** with `model: "auto"` & KV-cache affinity |
-| Migrating weights or mounting Docker socket as root | **Keep your existing runtimes & model folders** — native agent (Linux / macOS / Windows) or agentless SSH |
-| Guessing why jobs wait or what GPUs add to your power bill | **Explainable routing** (`/explain`, Dry-Run), **TOU power-bill & Cloud ROI**, and **Grafana** dashboard |
+| Local GPU full / running ComfyUI → requests stall or OOM | **Auto-overflow** to idle remote GPUs or fallbacks |
+| Batch jobs starve coding agents & chat | **Fair-Share SLA queue** keeps interactive work fast |
+| Hardcoded `:11434`, `:1234`, `:8188` per host | **One OpenAI + Anthropic + MCP gateway** (`model: "auto"`) |
+| Re-downloading weights or Docker-socket root | **Keep existing runtimes & folders** (Linux / macOS / Windows) |
+| Blind to queue waits & GPU electricity cost | **`/explain` Dry-Run**, **TOU power bill & Cloud ROI** + Grafana |
 
 ---
 
@@ -242,12 +242,12 @@ img = client.images.generate(model="comfyui:auto", prompt="minimalist dark works
 
 Every queued job is continuously scored against live telemetry — **not** static round-robin. See the full specification in [`docs/scheduler-algorithm.md`](docs/scheduler-algorithm.md).
 
-| Real-World Scenario | What the Scheduler Does Automatically |
+| Scenario | Automatic Action |
 | :--- | :--- |
-| **Local RTX GPU is full (≥94% VRAM) or running ComfyUI** | Immediately overflows new LLM requests to an idle remote host without stalling or evicting local weights. |
-| **Multi-turn chat (`X-GCC-Session-ID`) or shared RAG prompt** | Boosts KV-cache prefix & session locality so follow-up turns stick to the warm host. |
-| **A runtime or model crashes 3 times in a row** | Opens a **per-model circuit breaker** (60s cooldown → half-open probe) and routes to healthy fallbacks. |
-| **Nightly batch flood hits while Claude Code is active** | SLA + Fair-Share prioritizes `realtime`/`interactive` work while aging ensures batch jobs never starve. |
+| **Local GPU full (≥94% VRAM) or busy with ComfyUI** | Overflows new LLM jobs to an idle remote host — no stalls, no forced eviction |
+| **Multi-turn chat (`X-GCC-Session-ID`) / shared RAG** | Sticks follow-up turns to the host with warm KV cache |
+| **Runtime or model fails 3× in a row** | Opens per-model circuit breaker (60s cooldown) & fails over to `fallback_models` |
+| **Batch flood while Claude Code is active** | Runs `realtime`/`interactive` first; aging prevents batch starvation |
 
 <details>
 <summary><strong>3-Stage Dispatch Pipeline (Admission Guards → Multi-Factor Scoring → Cross-Host Overflow)</strong></summary>
@@ -282,18 +282,18 @@ Measured via `python3 scripts/benchmark_contention.py` against a single-slot **S
 
 ## How It Compares
 
-| Capability | **GPU Control Center** | llama-swap | LiteLLM | GPUStack | gpuq |
+| Capability | **GCC** | llama-swap | LiteLLM | GPUStack | gpuq |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| Keep existing Ollama / LM Studio / ComfyUI / vLLM installs | ✅ | ✅ | ⚠️ *(proxy)* | ❌ *(managed)* | ✅ |
-| Multi-host & cross-OS (Linux + macOS + Windows) | ✅ | ❌ | ❌ | ✅ | ❌ *(Linux)* |
-| OpenAI `/v1` + Anthropic `/v1/messages` + ComfyUI API | ✅ | ⚠️ *(OpenAI)* | ⚠️ *(LLM only)* | ⚠️ *(OpenAI)* | ❌ |
-| Dynamic Fair-Share queue, SLA, KV-cache & auto-overflow | ✅ *(1 slot/host)* | ❌ | ⚠️ *(rate limits)* | ✅ | ⚠️ *(per-GPU lease)* |
-| Built-in RBAC MCP Server (23 tools) + `gpucc` CLI + Skill | ✅ | ❌ | ⚠️ *(MCP gateway)* | ❌ | ❌ |
-| Explainable routing (`/explain` & Dry-Run simulator) | ✅ | ❌ | ❌ | ❌ | ❌ |
-| Real TOU electricity bills, Cloud ROI & Grafana JSON | ✅ | ❌ | ⚠️ *(API spend)* | ⚠️ *(metrics)* | ❌ |
-| Per-GPU multi-slot VRAM packing / hard reservation | ❌ *(1 slot/host)* | ❌ | ❌ | ✅ | ✅ |
+| Keep existing Ollama / LM Studio / ComfyUI / vLLM | ✅ | ✅ | ⚠️ | ❌ | ✅ |
+| Multi-host + cross-OS (Linux / macOS / Windows) | ✅ | ❌ | ❌ | ✅ | ❌ |
+| OpenAI + Anthropic `/v1/messages` + ComfyUI | ✅ | ⚠️ | ⚠️ | ⚠️ | ❌ |
+| Fair-Share SLA, KV-cache & cross-host overflow | ✅ *(1 slot/host)* | ❌ | ⚠️ | ✅ | ⚠️ |
+| RBAC MCP (23 tools) + `gpucc` CLI + Skill | ✅ | ❌ | ⚠️ | ❌ | ❌ |
+| Explainable routing (`/explain` & Dry-Run) | ✅ | ❌ | ❌ | ❌ | ❌ |
+| TOU electricity bills, Cloud ROI & Grafana | ✅ | ❌ | ⚠️ | ⚠️ | ❌ |
+| Multi-slot VRAM packing / hard reservation | ❌ | ❌ | ❌ | ✅ | ✅ |
 
-> **Best fit**: You already run Ollama, LM Studio, ComfyUI, vLLM, or llama.cpp across 1–3+ machines and want one smart gateway, Fair-Share queue, and power-cost dashboard without migrating models into a heavy orchestrator.
+> **Best fit**: Keep your existing runtimes across 1–3+ machines and add one smart gateway, Fair-Share queue, and power-cost dashboard — without migrating to a heavy cluster orchestrator.
 
 ---
 

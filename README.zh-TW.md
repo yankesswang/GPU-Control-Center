@@ -70,11 +70,11 @@
 
 | 沒有 GPU Control Center | 使用 GPU Control Center |
 | :--- | :--- |
-| 本機 GPU 顯存滿載或跑 ComfyUI → 新請求直接卡死或 OOM | **動態評分自動將任務溢流至空閒遠端算力**或健康備援模型 |
-| 批次生圖直接卡死即時對話與 Coding Agent | **PostgreSQL Fair-Share SLA 佇列** ＋ 選用**協作式顯存交接**，保住互動回應速度 |
-| 多台主機到處硬編碼 `:11434`、`:1234`、`:8188`、`:8000`、`:8080` | **單一 `/v1` OpenAI ＋ `/v1/messages` Anthropic ＋ `/mcp` 閘道**，內建 `model: "auto"` 與 KV-Cache 黏著 |
-| 為了納管得轉換權重或掛載 Docker socket | **保留既有執行器與模型目錄** — 跨平台原生 Agent（Linux / macOS / Windows）或免安裝 SSH |
-| 任務卡住找不到原因，也不知顯卡每月燒多少電費 | **可解釋排程**（`/explain`、Dry-Run）、**TOU 電費與雲端省錢 ROI**，附開箱即用 **Grafana** 儀表板 |
+| 本機顯存滿載或跑 ComfyUI → 新請求卡死或 OOM | **自動溢流**至空閒遠端主機或備援模型 |
+| 批次生圖卡死即時對話與 Coding Agent | **Fair-Share SLA 佇列**保住互動速度 |
+| 每台主機到處硬編碼 `:11434`、`:1234`、`:8188` | **單一 OpenAI + Anthropic + MCP 閘道**（`model: "auto"`） |
+| 為了管理得搬模型或掛載 Docker socket | **保留既有執行器與資料夾**（Linux / macOS / Windows） |
+| 排隊卡住找不到原因、電費無從估算 | **`/explain` 試算**、**TOU 電費與雲端 ROI** ＋ Grafana |
 
 ---
 
@@ -242,12 +242,12 @@ img = client.images.generate(model="comfyui:auto", prompt="minimalist dark works
 
 每一筆請求都會依即時遙測動態評分，**不是**靜態輪詢。完整演算法規格見 [`docs/scheduler-algorithm.md`](docs/scheduler-algorithm.md)。
 
-| 常見真實場景 | 排程演算法會自動做什麼 |
+| 場景 | 排程器自動處理 |
 | :--- | :--- |
-| **本機 RTX 顯存滿了（≥94%）或正在跑 ComfyUI** | 立刻將新的 LLM 請求**自動溢流到空閒遠端主機**，不卡隊也不強制清空本機模型。 |
-| **多輪對話（`X-GCC-Session-ID`）或共用長系統提示詞** | 提高 KV-Cache 前綴與對話黏著分數，讓後續輪次優先回到熱快取主機。 |
-| **某個執行器或模型連續失敗 3 次** | 開啟**逐模型熔斷器**（冷卻 60 秒 → 半開探測），自動轉派至健康備援模型。 |
-| **夜間批次洪水湧入，同時 Claude Code 在互動** | 透過 SLA 與 Fair-Share 讓 `realtime` / `interactive` 先跑，同時以防飢餓老化確保批次任務必完成。 |
+| **本機顯存滿了（≥94%）或正在跑 ComfyUI** | 立刻溢流至空閒遠端主機，不卡隊也不強制清空模型 |
+| **多輪對話（`X-GCC-Session-ID`）或共用 RAG** | 優先回到留有熱 KV-Cache 的同一台主機 |
+| **執行器或模型連續失敗 3 次** | 觸發逐模型熔斷（冷卻 60s）並自動切至 `fallback_models` |
+| **夜間批次洪水遇上 Claude Code 互動** | `realtime`/`interactive` 優先執行，防飢餓老化確保批次必完成 |
 
 <details>
 <summary><strong>展開查看三階段派工管線（保護閘 → 多因子動態評分 → 跨主機溢流與故障轉移）</strong></summary>
@@ -282,18 +282,18 @@ img = client.images.generate(model="comfyui:auto", prompt="minimalist dark works
 
 ## 與其他工具的差異
 
-| 功能項目 | **GPU Control Center** | llama-swap | LiteLLM | GPUStack | gpuq |
+| 功能項目 | **GCC** | llama-swap | LiteLLM | GPUStack | gpuq |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| 直連既有 Ollama / LM Studio / ComfyUI / vLLM（免搬模型） | ✅ | ✅ | ⚠️ *(代理)* | ❌ *(託管)* | ✅ |
-| 多主機跨平台（Linux ＋ macOS ＋ Windows） | ✅ | ❌ | ❌ | ✅ | ❌ *(Linux)* |
-| OpenAI `/v1` ＋ Anthropic `/v1/messages` ＋ ComfyUI API | ✅ | ⚠️ *(OpenAI)* | ⚠️ *(僅 LLM)* | ⚠️ *(OpenAI)* | ❌ |
-| 動態 Fair-Share 排程、SLA、KV-Cache 與跨機溢流 | ✅ *(每機 1 槽)* | ❌ | ⚠️ *(限流)* | ✅ | ⚠️ *(逐卡租約)* |
-| 內建 RBAC MCP Server（23 工具）＋ `gpucc` CLI ＋ Skill | ✅ | ❌ | ⚠️ *(MCP 閘道)* | ❌ | ❌ |
-| 可解釋派工（`/explain` 與 Dry-Run 模擬器） | ✅ | ❌ | ❌ | ❌ | ❌ |
-| 真實時間電價帳單、雲端省錢 ROI 與 Grafana 儀表板 | ✅ | ❌ | ⚠️ *(API 花費)* | ⚠️ *(指標)* | ❌ |
-| 單機多槽硬性 VRAM 預留 / 併發塞卡 | ❌ *(每機 1 槽)* | ❌ | ❌ | ✅ | ✅ |
+| 直連既有 Ollama / LM Studio / ComfyUI / vLLM | ✅ | ✅ | ⚠️ | ❌ | ✅ |
+| 多主機跨平台（Linux / macOS / Windows） | ✅ | ❌ | ❌ | ✅ | ❌ |
+| OpenAI + Anthropic `/v1/messages` + ComfyUI | ✅ | ⚠️ | ⚠️ | ⚠️ | ❌ |
+| Fair-Share SLA、KV-Cache 與跨機溢流 | ✅ *(每機 1 槽)* | ❌ | ⚠️ | ✅ | ⚠️ |
+| RBAC MCP（23 工具）＋ `gpucc` CLI ＋ Skill | ✅ | ❌ | ⚠️ | ❌ | ❌ |
+| 可解釋派工（`/explain` 與 Dry-Run） | ✅ | ❌ | ❌ | ❌ | ❌ |
+| 時間電價帳單、雲端 ROI 與 Grafana | ✅ | ❌ | ⚠️ | ⚠️ | ❌ |
+| 單機多槽硬性 VRAM 預留 / 併發塞卡 | ❌ | ❌ | ❌ | ✅ | ✅ |
 
-> **最適合情境**：你已經在 1–3+ 台機器上跑著 Ollama / LM Studio / ComfyUI / vLLM / llama.cpp，想保留既有模型與執行器，直接加上統一 AI 閘道、動態排程與電費成本可視化，而不想搬家到重型叢集平台。
+> **最適合情境**：在 1–3+ 台機器上保留既有執行器與模型，直接加上統一 AI 閘道、Fair-Share 佇列與電費成本儀表板，不需搬家到重型叢集平台。
 
 ---
 
