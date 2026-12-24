@@ -37,7 +37,7 @@ def encode(obj):
 
 
 # Central-API bookkeeping kept inside runtime_state; never part of the public job view.
-INTERNAL_RUNTIME_KEYS = ('last_progress_at',)
+INTERNAL_RUNTIME_KEYS = ('last_progress_at', 'claim_unanswered', 'lost_claims')
 
 
 def public_job_dict(job) -> dict:

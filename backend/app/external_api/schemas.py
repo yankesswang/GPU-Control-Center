@@ -19,6 +19,16 @@ class DkolImageRequest(BaseModel):
     priority: int = Field(default=0, ge=0, le=10)
 
 
+class DkolSpeechRequest(BaseModel):
+    model: Literal['dkol:breezyvoice'] = 'dkol:breezyvoice'
+    input: str = Field(min_length=1, max_length=1600)
+    voice: str = Field(default='default', min_length=1, max_length=96)
+    speed: float = Field(default=1, ge=0.5, le=2)
+    buffered: bool = False
+    source: str = Field(default='digital_KOL', min_length=1, max_length=80)
+    priority: int = Field(default=5, ge=0, le=10)
+
+
 class DkolAsrRequest(BaseModel):
     model: Literal['dkol.asr:qwen3-asr-1.7b']
     source_url: str = Field(min_length=1, max_length=2048)

@@ -323,6 +323,10 @@ SSE 會推送狀態更新（`queued` → `running` → `completed` / `failed` / 
 
 ---
 
+### 4.5 BreezyVoice — `POST /api/v1/dkol/tts/speech`
+
+送出 `{"input":"你好","voice":"f3","speed":1.2}`，使用具推論權限的憑證。成功時回傳 HTTP 202 與 `job_id`。以相同來源查詢 `GET /api/v1/jobs/{job_id}`，完成後從 `GET /api/v1/artifacts/{result.audio.artifact_id}` 下載 24 kHz 單聲道 PCM16 WAV。主機需提供 `dkol:breezyvoice`。每次合成會啟動獨立程序，退出後才回傳音訊。
+
 ## 5. 動態排程控制標頭（HTTP Headers）
 
 無論使用 **OpenAI SDK（`/v1/*`）** 或 **原生 REST API（`/api/v1/*`）**，皆可透過下列 HTTP Headers 微調排程行為（原生 REST API 亦可直接寫在 JSON Body 對應欄位中）：

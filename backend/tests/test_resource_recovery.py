@@ -17,6 +17,8 @@ def setup(monkeypatch):
         calls.append((request.method, request.url.path))
         if request.url.path == '/queue':
             return httpx.Response(200, json=state['queue'])
+        if request.url.path == '/gcc/loaded_models':
+            return httpx.Response(200, json={'models': state.get('models', [])})
         if request.url.path == '/slots':
             return httpx.Response(200, json=state['slots'])
         if request.url.path == '/free' and state['lose_response']:
@@ -48,7 +50,7 @@ def setup(monkeypatch):
 def test_releases_idle_comfyui_cache(setup):
     state, calls, unloaded, reports, execute = setup
     execute()
-    assert calls == [('GET', '/queue'), ('POST', '/free')]
+    assert calls == [('GET', '/queue'), ('POST', '/free'), ('GET', '/gcc/loaded_models')]
     assert reports[-1]['result']['awaiting_fresh_telemetry'] is True
     assert reports[-1]['status'] == 'completed'
     assert unloaded == []
@@ -81,7 +83,7 @@ def test_idle_comfyui_cache_is_released_while_another_process_loads_the_card(set
     # The empty ComfyUI queue proves the cache is idle; the GPU load belongs to the process that needs the room.
     _, calls, _, reports, execute = setup
     execute(metrics={'gpus': [{'utilization': 100}]})
-    assert calls == [('GET', '/queue'), ('POST', '/free')]
+    assert calls == [('GET', '/queue'), ('POST', '/free'), ('GET', '/gcc/loaded_models')]
     assert reports[-1]['status'] == 'completed'
 
 
@@ -161,3 +163,12 @@ def test_per_gpu_idle_check_scopes_to_target_gpu_index(setup):
     assert unloaded == ['owned']
     assert reports[-1]['status'] == 'completed'
     assert reports[-1]['result']['gpu_index'] == 1
+
+
+def test_release_rejects_residual_models(setup, monkeypatch):
+    state, calls, unloaded, reports, execute = setup
+    state["models"] = [{"name": "resident"}]
+    monkeypatch.setattr("app.services.time.sleep", lambda _: None)
+    with pytest.raises(RuntimeError, match="未確認卸載"):
+        execute()
+    assert all(r["status"] != "completed" for r in reports)

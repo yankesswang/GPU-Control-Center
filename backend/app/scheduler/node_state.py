@@ -111,6 +111,8 @@ class NodeState:
     replica_holder_counts: dict[int, int] = field(default_factory=dict)
     # Requests running in each scheduler-placed instance, keyed (first GPU, `lmstudio:<file>`).
     instance_inflight: dict[tuple[int, str], int] = field(default_factory=dict)
+    # Context each queued request for an instance model needs on this host, by `lmstudio:<file>`.
+    instance_demand: dict[str, list[int]] = field(default_factory=dict)
     # Remote host serving its SSD models only through scheduler-placed instances (see scheduler/instances.py).
     instance_host: bool = False
     # A llama.cpp server in router mode (`--models-max`): loading a model beyond the cap evicts a resident one.
@@ -652,7 +654,8 @@ def evaluate_node_state(
         and metrics['lmstudio'].get('cuda_replicas') is True
     open_gpus = [g.index for g in gpu_slots if g.index not in reserved_gpu_indices] if not has_exclusive_holder else []
     ready_gpu_slot = (
-        online and (not node.maintenance) and (not is_remote or instance_host) and (not has_exclusive_holder)
+        online and (not node.maintenance) and (not is_remote or instance_host or 'dkol:breezyvoice' in (node.capabilities or []))
+        and (not has_exclusive_holder)
         and bool(open_gpus if instance_capable else free_gpu_indices)
     )
     uuid_to_index = {g.uuid: g.index for g in gpu_slots if g.uuid}

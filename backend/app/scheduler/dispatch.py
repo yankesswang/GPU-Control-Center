@@ -20,6 +20,7 @@ from .evaluation import (
     pinned_job_min_vram_mb,
     vram_recovery_candidate_gpus,
 )
+from .instances import mark_instance_demand
 from .node_state import CandidateEval, GpuSlotInfo, NodeState, ServiceUsage, _normalize_cluster_compute_scores, compute_service_usage, evaluate_node_state, mark_comfy_demand
 from .policy import (
     ACTIVE_STATUSES,
@@ -60,6 +61,7 @@ def _cluster_snapshot(db, now_ts: datetime):
     }
     _normalize_cluster_compute_scores(node_states)
     mark_comfy_demand(node_states, queued_jobs)
+    mark_instance_demand(node_states, queued_jobs)
     service_usage = compute_service_usage(db, policy, active_jobs, queued_jobs, now_ts)
     return policy, tariff, tariff_tier, node_states, active_jobs, queued_jobs, service_usage, throughput
 
@@ -419,7 +421,7 @@ def _recovery_attempts(db) -> dict[str, int]:
     return counts
 
 
-def _pinned_models(db, node_id: str) -> set[str]:
+def _pinned_models(db, node_id: str, comfy=None) -> set[str]:
     """Models an operator's latest completed load/unload left loaded on a host; recovery never evicts them."""
     controls = db.scalars(select(Job).where(
         Job.node_id == node_id, Job.status == 'completed',
@@ -433,11 +435,38 @@ def _pinned_models(db, node_id: str) -> set[str]:
             comfy_reset = True
         if comfy_reset and control.model.startswith('comfyui:'):
             continue
+        # A temporary prefetch must neither create a pin nor erase an older manual pin.
+        if (control.model.startswith('comfyui:') and control.parameters.get('model_action') == 'load'
+                and control.parameters.get('pin') is False):
+            continue
         if control.model not in seen:
             seen.add(control.model)
             if (control.parameters or {}).get('model_action') == 'load':
                 pinned.add(control.model)
-    return pinned
+    return _resident_pins(pinned, comfy)
+
+
+def _resident_pins(pinned, comfy):
+    """Discard stale ComfyUI load history only when every resident file is identified."""
+    if not isinstance(comfy, dict) or comfy.get('loaded_models_telemetry') != 'online':
+        return pinned
+    models = comfy.get('loaded_models')
+    if not isinstance(models, list) or not models or len(models) >= 32:
+        return pinned
+    def filename(path):
+        return path.replace(chr(92), '/').rsplit('/', 1)[-1].casefold()
+    resident = set()
+    for model in models:
+        if not isinstance(model, dict) or model.get('name_source') != 'cached_init':
+            return pinned
+        files = model.get('files')
+        if not isinstance(files, list) or not files or len(files) >= 6:
+            return pinned
+        for file in files:
+            if not isinstance(file, str) or not file or len(file) >= 180:
+                return pinned
+            resident.add(filename(file))
+    return {m for m in pinned if not m.startswith('comfyui:') or filename(m.split(':', 1)[1]) in resident}
 
 
 def _positive_float(value: Any) -> float | None:
@@ -708,7 +737,7 @@ def _schedule_resource_recovery(db, state, queued_jobs, node_states, usage, poli
         if attempts_by_job.get(waiting.id, 0) >= 3:
             continue
         if pinned is None:
-            pinned = _pinned_models(db, node.id)
+            pinned = _pinned_models(db, node.id, comfy)
         # Only the agent's own llama-server processes and idle ComfyUI cache.
         managed_choices = [
             m for m in support.get('managed_models', [])
@@ -904,6 +933,52 @@ def _prefer_work_only_this_host_can_run(
         c for c in candidates
         if c.job.id in scarce or (c.job.parameters or {}).get('model_action') or effective_band(c.job, ts, policy) > top_band
     ]
+
+
+def pick_idle_comfy_release(db, node, ts):
+    """Called under the claim's node lock. Unrelated LLM traffic need not drain."""
+    metrics = node.metrics or {}
+    recovery = metrics.get('resource_recovery') or {}
+    comfy = metrics.get('comfyui') or {}
+    if (node.maintenance or node.connection_host or node.auth_password_hash or node.mode != 'host'
+            or not {'comfyui.model_control', 'resource.recovery'}.issubset(node.capabilities or [])
+            or not isinstance(recovery, dict) or recovery.get('supported') is not True
+            or recovery.get('comfyui_cache') is not True or not isinstance(comfy, dict)
+            or comfy.get('queue_status') != 'online' or comfy.get('running') != [] or comfy.get('pending') != []):
+        return None
+    idle = _positive_float(recovery.get('comfyui_idle_s'))
+    if not idle:
+        return None
+    policy = get_or_create_policy(db)
+    ttl = policy.idle_cache_release_s
+    if not ttl or not policy.auto_resource_recovery:
+        return None
+    swap = _positive_float(metrics.get('swap_total_gb'))
+    if ((_positive_float(metrics.get('ram_percent')) or 0) >= 80
+            or (swap and (_positive_float(metrics.get('swap_used_gb')) or 0) >= swap * .7)):
+        ttl = min(ttl, policy.recovery_idle_s)
+    if idle < ttl:
+        return None
+    previous = _latest_recovery(db, node.id)
+    if previous and (previous.status in ('queued', *ACTIVE_STATUSES)
+                     or not previous.finished_at
+                     or (ts - _ensure_utc(previous.finished_at)).total_seconds() < policy.recovery_cooldown_s):
+        return None
+    # Agent samples can miss short jobs between heartbeats. Check the central history too.
+    target = Job.parameters['target_node_id'].as_string()
+    conflict = db.scalar(select(Job.id).where(Job.model.like('comfyui:%'), or_(
+        (Job.status == 'queued') & (target.is_(None) | (target == node.id)),
+        (Job.node_id == node.id) & (Job.status.in_(ACTIVE_STATUSES) |
+                                  (Job.finished_at > ts - timedelta(seconds=ttl))),
+    )).limit(1))
+    if conflict or any(m.startswith('comfyui:') for m in _pinned_models(db, node.id, comfy)):
+        return None
+    job = Job(name='自動釋放閒置 ComfyUI 快取', source='scheduler-recovery', model='comfyui:*',
+              priority=10, created_at=ts, parameters={'model_action': 'unload', 'target_node_id': node.id,
+                                                       'resource_recovery': True, 'idle_cache_release': True})
+    db.add(job)
+    db.flush()
+    return job
 
 
 def select_job_for_claim(

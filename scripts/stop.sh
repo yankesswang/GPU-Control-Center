@@ -25,8 +25,10 @@ fi
 services=(web mcp demo-agent api db)
 if [[ ${1:-} == --web-only && $# -eq 1 ]]; then
   services=(web)
+elif [[ ${1:-} == --api-web-only && $# -eq 1 ]]; then
+  services=(web api)
 elif [[ $# -ne 0 ]]; then
-  echo "Usage: $0 [--web-only | --native-api | --native-agent]" >&2
+  echo "Usage: $0 [--web-only | --api-web-only | --native-api | --native-agent]" >&2
   exit 2
 elif systemctl --user is-active --quiet gpu-control-center-agent.service 2>/dev/null; then
   systemctl --user stop gpu-control-center-agent.service
@@ -58,8 +60,8 @@ for service in "${services[@]}"; do
     exit 1
   fi
 done
-if [[ ${1:-} == --web-only ]]; then
-  docker compose rm -f web
+if [[ ${1:-} == --web-only || ${1:-} == --api-web-only ]]; then
+  docker compose rm -f "${services[@]}"
 else
   docker compose down
 fi

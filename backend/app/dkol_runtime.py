@@ -87,7 +87,7 @@ ASR_TIMEOUT_S = 4 * 3600
 
 def task_type(job: dict) -> str:
     kind = (job.get('parameters') or {}).get('task_type') or 'dkol_image'
-    if kind not in ('dkol_image', 'dkol_asr'):
+    if kind not in ('dkol_image', 'dkol_asr', 'dkol_tts'):
         raise RuntimeError(f'不支援的 Digital KOL 任務類型：{kind}')
     return kind
 
@@ -95,7 +95,10 @@ def task_type(job: dict) -> str:
 def execute(job, report, upload_artifact, *, stop=None):
     kind = task_type(job)
     asr = kind == 'dkol_asr'
-    noun = '轉錄' if asr else '生圖'
+    speech = kind == 'dkol_tts'
+    if speech != (job['model'] == 'dkol:breezyvoice'):
+        raise RuntimeError('BreezyVoice requires a speech task.')
+    noun = '語音合成' if speech else '轉錄' if asr else '生圖'
     timeout_s = ASR_TIMEOUT_S if asr else IMAGE_TIMEOUT_S
     root, python = installation()
     info = inventory()
@@ -115,7 +118,7 @@ def execute(job, report, upload_artifact, *, stop=None):
         return
     with tempfile.TemporaryDirectory(prefix='gcc-dkol-') as folder:
         payload = Path(folder) / 'request.json'
-        request = ({'task': 'asr.transcribe', 'capability': job['model'], 'params': params['dkol_params']} if asr
+        request = ({'task': 'tts.speech' if speech else 'asr.transcribe', 'capability': job['model'], 'params': params['dkol_params']} if asr or speech
                    else {'params': params['dkol_params'], 'reference_image': params.get('reference_image')})
         payload.write_text(json.dumps(request, ensure_ascii=False))
         payload.chmod(0o600)
@@ -138,6 +141,8 @@ def execute(job, report, upload_artifact, *, stop=None):
                 try:
                     event = json.loads(events.get(timeout=.2))
                 except (queue.Empty, ValueError):
+                    event = {}
+                if not isinstance(event, dict):
                     event = {}
                 if event.get('type') == 'progress':
                     progress = max(progress, min(99, float(event['progress']) * 100))
@@ -167,6 +172,16 @@ def execute(job, report, upload_artifact, *, stop=None):
             return
         if proc.returncode or not isinstance(result, dict):
             raise RuntimeError(error or f'Digital KOL runner 未回傳結果（exit {proc.returncode}）。')
+        if speech:
+            from .artifacts import MAX_ARTIFACT_BYTES
+            wav = payload.with_suffix('.wav')
+            if not wav.is_file() or wav.is_symlink() or wav.stat().st_size > MAX_ARTIFACT_BYTES:
+                raise RuntimeError('BreezyVoice 音訊遺失或超過大小限制。')
+            audio = upload_artifact(wav.read_bytes(), 'speech.wav', 'audio/wav')
+            report(status='completed', progress=100, runtime_state={'phase': 'completed'},
+                   message='語音已合成，BreezyVoice 程序已退出。',
+                   result={'runtime': 'dkol', 'simulated': False, 'audio': audio})
+            return
         if asr:
             transcript = result.get('transcript')
             if not isinstance(transcript, dict):

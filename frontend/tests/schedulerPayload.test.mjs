@@ -35,7 +35,8 @@ test('policy payload fills defaults for optional newer weights', () => {
   assert.equal(body.host_preference, 'auto');
   assert.deepEqual(body.host_preference_order, []);
   assert.equal(body.weight_host_preference, 3);
-  assert.equal(Object.keys(body).length, 37);
+  assert.equal(body.idle_cache_release_s, 300);
+  assert.equal(Object.keys(body).length, 38);
 });
 
 test('simulation body applies defaults and omits blank optional fields', () => {

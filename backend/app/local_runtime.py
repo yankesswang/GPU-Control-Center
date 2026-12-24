@@ -1497,7 +1497,10 @@ def generate_direct_llama_replica(manager, job, report, *, host_metrics_snapshot
 
     inst = manager.acquire(model, gpu_uuid)
     try:
-        if inst is None or inst.load_config['context_length'] < context_length:
+        resize = bool(config.get('resize'))
+        if inst is None or inst.load_config['context_length'] < context_length or (resize and (
+            inst.load_config['context_length'], int(inst.load_config.get('parallel_slots') or 1)
+        ) != (context_length, int(config.get('parallel_slots') or 1))):
             cold = inst is None
             if inst is not None:
                 manager.release(inst)
@@ -1530,7 +1533,7 @@ def generate_direct_llama_replica(manager, job, report, *, host_metrics_snapshot
                 replica_gpu_uuid=gpu_uuid,
                 acquire=True,
                 # A concurrent request may have just started this replica; share it rather than restart it.
-                reuse_existing=cold,
+                reuse_existing=cold and not resize,
             )
             on_model_loaded()
 

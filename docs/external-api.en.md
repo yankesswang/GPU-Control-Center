@@ -322,6 +322,10 @@ The SSE stream pushes live status transitions (`queued` → `running` → `compl
 
 ---
 
+### 4.5 BreezyVoice — `POST /api/v1/dkol/tts/speech`
+
+Submit `{"input":"你好","voice":"f3","speed":1.2}` with inference permissions. HTTP 202 returns a `job_id`. Poll `GET /api/v1/jobs/{job_id}` with the same source identity. On completion, download the 24 kHz mono PCM16 WAV from `GET /api/v1/artifacts/{result.audio.artifact_id}`. A host must advertise `dkol:breezyvoice`. The worker exits before the audio is returned.
+
 ## 5. Dynamic Scheduler Control Headers
 
 Both the **OpenAI-compatible API (`/v1/*`)** and the **Native REST API (`/api/v1/*`)** accept scheduler control headers (the Native REST API also accepts the matching JSON body fields):

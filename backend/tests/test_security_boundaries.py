@@ -510,6 +510,8 @@ def test_unknown_job_recovery_cancel_report_resolve_and_reconcile(sqlite_env, mo
 
     claim1 = client.post('/api/agent/nodes/node-rec/claim', headers=AGENT_HEADERS).json()['job']
     assert claim1['id'] == job_id
+    assert client.post(f'/api/agent/jobs/{job_id}/report', headers=AGENT_HEADERS, json={
+        'node_id': 'node-rec', 'attempt_id': claim1['attempt_id'], 'progress': 0, 'status': 'running'}).status_code == 200
 
     # Expire lease and run reconcile() -> transitions to unknown AND schedules webhook (M7)
     with SessionLocal.begin() as db:

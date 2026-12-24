@@ -91,7 +91,9 @@ def _fake_instances_env(tmp_path, monkeypatch):
     backend = tmp_path / '.lmstudio' / 'extensions' / 'backends' / 'llama.cpp-linux-x86_64-nvidia-cuda12-avx2-2.0.0'
     backend.mkdir(parents=True)
     binary = backend / 'llama-server'
-    binary.write_text('#!/usr/bin/env python3\nimport time\ntime.sleep(60)\n')
+    # Avoid a second exec via /usr/bin/env during the immediate /proc/cmdline check.
+    import sys
+    binary.write_text(f'#!{sys.executable}\nimport time\ntime.sleep(60)\n')
     binary.chmod(0o755)
     monkeypatch.setattr(router, 'gpu_table', lambda: {0: ('GPU-aaa', 1000.0), 1: ('GPU-bbb', 20000.0)})
     return _gguf(tmp_path / '.lmstudio' / 'models' / 'org' / 'Qwen-GGUF' / 'Qwen3.5-4B-Q4_K_M.gguf', size=32)

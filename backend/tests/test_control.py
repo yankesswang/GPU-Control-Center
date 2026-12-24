@@ -11,7 +11,7 @@ from sqlalchemy.orm import sessionmaker
 from app import db as app_db
 from app import host_auth, main
 from app.db import Base, engine
-from app.models import Job, now
+from app.models import Job, Node, now
 
 
 @pytest.fixture
@@ -150,6 +150,7 @@ def test_stale_attempt_and_lease_timeout_do_not_redispatch(client):
     new_job(client)
     job = claim(client)
     assert report(client, job, attempt_id='stale').status_code == 409
+    assert report(client, job).status_code == 200  # the agent has the job, so nobody else may run it
     with app_db.Session.begin() as db:
         db.get(Job, job['id']).lease_until = now() - timedelta(seconds=60)
     main.reconcile()
@@ -159,6 +160,114 @@ def test_stale_attempt_and_lease_timeout_do_not_redispatch(client):
     assert claim(client) is None
     assert report(client, job, status='failed', message='Agent confirmed stopped').json()['terminal']
     assert claim(client)
+
+
+def _lease_ran_out(job, seconds, heartbeat_after=None):
+    """Move a claimed job's lease into the past; heartbeat_after: seconds from its end to the last heartbeat."""
+    with app_db.Session.begin() as db:
+        row = db.get(Job, job['id'])
+        row.lease_until = now() - timedelta(seconds=seconds)
+        if heartbeat_after is not None:
+            db.get(Node, job['node_id']).last_seen = row.lease_until + timedelta(seconds=heartbeat_after)
+
+
+def test_claim_whose_answer_was_lost_is_dispatched_again(client):
+    register(client)
+    created = new_job(client)
+    lost = claim(client)  # the agent never receives this answer
+    assert 'claim_unanswered' not in lost['runtime_state']
+    _lease_ran_out(lost, 15, heartbeat_after=14)
+    main.reconcile()
+    row = client.get(f"/api/jobs/{created['id']}").json()
+    assert (row['status'], row['node_id'], row['started_at'], row['progress']) == ('queued', None, None, 0)
+    assert any('沒有收到這次派工' in event['message'] for event in row['events'])
+    assert 'lost_claims' not in row['runtime_state']
+
+    register(client)
+    again = claim(client)
+    assert again['id'] == created['id'] and again['attempt_id'] != lost['attempt_id']
+    # Had the first agent held it after all, it is told to stop.
+    assert report(client, lost).status_code == 409
+    assert report(client, again, status='completed', progress=100, result={'ok': True}).json()['terminal']
+
+
+def test_unanswered_claim_waits_for_a_heartbeat_before_it_is_judged(client):
+    register(client)
+    job = new_job(client)
+    lost = claim(client)
+    # The last heartbeat came before the pulses were overdue: the host may be cut off while running the job.
+    _lease_ran_out(lost, 15, heartbeat_after=5)
+    main.reconcile()
+    assert client.get(f"/api/jobs/{job['id']}").json()['status'] == 'running'
+    _lease_ran_out(lost, 60, heartbeat_after=5)
+    main.reconcile()
+    assert client.get(f"/api/jobs/{job['id']}").json()['status'] == 'unknown'
+    # The host is back and still does not mention the job.
+    register(client)
+    main.reconcile()
+    assert client.get(f"/api/jobs/{job['id']}").json()['status'] == 'queued'
+    assert claim(client)['id'] == job['id']
+
+
+def test_lost_claim_honours_cancel_and_stops_after_repeated_losses(client):
+    register(client)
+    job = new_job(client)
+    lost = claim(client)
+    client.post(f"/api/jobs/{job['id']}/cancel")
+    _lease_ran_out(lost, 15, heartbeat_after=14)
+    main.reconcile()
+    row = client.get(f"/api/jobs/{job['id']}").json()
+    assert row['status'] == 'cancelled' and row['finished_at']
+
+    job = new_job(client)
+    for expected in ('queued', 'queued', 'queued', 'failed'):
+        register(client)
+        lost = claim(client)
+        assert lost['id'] == job['id']
+        _lease_ran_out(lost, 15, heartbeat_after=14)
+        main.reconcile()
+        row = client.get(f"/api/jobs/{job['id']}").json()
+        assert row['status'] == expected
+    assert '連續 4 次派工都沒有送達' in row['error']
+
+
+def test_one_report_resets_the_lost_claim_count(client):
+    register(client)
+    job = new_job(client)
+    _lease_ran_out(claim(client), 15, heartbeat_after=14)
+    main.reconcile()
+    register(client)
+    report(client, claim(client))
+    with app_db.Session() as db:
+        state = db.get(Job, job['id']).runtime_state
+    assert 'claim_unanswered' not in state and 'lost_claims' not in state
+
+
+@pytest.mark.parametrize('slow_at', ['node_lock', 'selection'])
+def test_claim_slower_than_the_agent_waits_hands_out_nothing(client, monkeypatch, slow_at):
+    from app.routers import agent_api
+
+    register(client)
+    job = new_job(client)
+    limit = agent_api.CLAIM_ANSWER_S
+    if slow_at == 'node_lock':
+        monkeypatch.setattr(agent_api, 'CLAIM_ANSWER_S', -1.0)
+        monkeypatch.setattr(agent_api, 'select_job_for_claim', lambda *a: pytest.fail('selected for a gone agent'))
+    else:
+        pick = agent_api.select_job_for_claim
+
+        def slow_pick(db, node):
+            picked = pick(db, node)
+            monkeypatch.setattr(agent_api, 'CLAIM_ANSWER_S', -1.0)
+            return picked
+
+        monkeypatch.setattr(agent_api, 'select_job_for_claim', slow_pick)
+    assert claim(client) is None
+    row = client.get(f"/api/jobs/{job['id']}").json()
+    assert row['status'] == 'queued' and row['node_id'] is None and row['attempt_id'] is None
+    assert len(row['events']) == 1
+    monkeypatch.undo()
+    assert limit < 10  # the agent's HTTP timeout
 
 
 def test_validation_and_agent_auth(client):
@@ -189,6 +298,7 @@ def test_cancellation_intent_survives_lease_loss(client):
     register(client)
     new_job(client)
     job = claim(client)
+    report(client, job)
     client.post(f"/api/jobs/{job['id']}/cancel")
     with app_db.Session.begin() as db:
         db.get(Job, job['id']).lease_until = now() - timedelta(seconds=60)
@@ -225,7 +335,7 @@ def test_explanation_without_workers_and_unknown_execution(client):
     job = new_job(client)
     assert client.get(f"/api/jobs/{job['id']}/explain").json()['reason'] == 'no_compatible_node'
     register(client)
-    claim(client)
+    report(client, claim(client))
     with app_db.Session.begin() as db:
         db.get(Job, job['id']).lease_until = now() - timedelta(seconds=60)
     main.reconcile()
@@ -323,6 +433,53 @@ def test_manual_ollama_residency_survives_inference_claims(client):
     report(client, leased, status='completed')
     new_job(client, model='ollama:test', prompt='Hi')
     assert claim(client, 'host')['keep_model_loaded'] is False
+
+
+def test_latest_model_control_is_scoped_and_reads_controls_first():
+    from sqlalchemy.dialects import postgresql
+
+    from app.routers.agent_api import last_model_control_query
+
+    schema = 'test_' + uuid4().hex
+    with engine.begin() as conn:
+        conn.execute(text(f'CREATE SCHEMA {schema}'))
+    test_engine = create_engine(engine.url, connect_args={'options': f'-csearch_path={schema}'})
+    try:
+        Base.metadata.create_all(test_engine)
+        at = now()
+
+        def job(minutes, node='a', model='lmstudio:m', status='completed', **parameters):
+            finished = at + timedelta(minutes=minutes)
+            return Job(name='j', source='test', model=model, status=status, node_id=node, parameters=parameters,
+                       created_at=finished, finished_at=finished)
+
+        with sessionmaker(test_engine)() as db:
+            db.add_all([Node(id=n, name=n, mode='host', capabilities=[], metrics={}, last_seen=at) for n in ('a', 'b')])
+            db.flush()
+            query = last_model_control_query('a', 'lmstudio:m')
+            assert db.scalar(query) is None
+            db.add_all([
+                job(1, model_action='unload'),
+                job(2, model_action='load'),
+                # None of these newer jobs is the latest completed control of this model on this host.
+                job(3, status='failed', model_action='unload'),
+                job(4, node='b', model_action='unload'),
+                job(5, model='lmstudio:other', model_action='unload'),
+                job(6, prompt='Hi'),
+            ])
+            db.flush()
+            assert db.scalar(query) == 'load'
+            db.add(job(7, model_action='unload'))
+            db.flush()
+            assert db.scalar(query) == 'unload'
+    finally:
+        test_engine.dispose()
+        with engine.begin() as conn:
+            conn.execute(text(f'DROP SCHEMA {schema} CASCADE'))
+    # Without the fence PostgreSQL may walk every newer job of the host while the claim holds the node lock.
+    sql = ' '.join(str(query.compile(dialect=postgresql.dialect())).split())
+    assert sql.startswith('WITH controls AS MATERIALIZED (SELECT')
+    assert 'ORDER BY' not in sql.split(') SELECT')[0]
 
 
 def _register_two_model_host(client, node='busy-host'):
@@ -1232,6 +1389,7 @@ def test_cancel_unknown_job_immediately_releases_slot(client):
     register(client)
     new_job(client)
     job = claim(client)
+    report(client, job)
     with app_db.Session.begin() as db:
         db.get(Job, job['id']).lease_until = now() - timedelta(seconds=60)
     main.reconcile()
@@ -1255,6 +1413,7 @@ def test_reconcile_auto_resolves_stale_unknown_job_and_frees_slot(client):
     register(client)
     new_job(client)
     job = claim(client)
+    report(client, job)
     with app_db.Session.begin() as db:
         db.get(Job, job['id']).lease_until = now() - timedelta(seconds=60)
     main.reconcile()

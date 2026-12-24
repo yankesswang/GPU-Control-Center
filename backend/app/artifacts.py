@@ -17,6 +17,7 @@ MAX_ARTIFACT_BYTES = int(os.getenv('GCC_MAX_ARTIFACT_BYTES', str(25 * 1024 * 102
 MAX_ARTIFACT_BASE64_LENGTH = ((MAX_ARTIFACT_BYTES * 4) // 3) + 1024
 
 ALLOWED_MIME_TYPES: dict[str, str] = {
+    'audio/wav': '.wav',
     'image/png': '.png',
     'image/jpeg': '.jpg',
     'image/webp': '.webp',
@@ -244,10 +245,22 @@ def store_artifact_file(artifact_id: str, data: bytes, filename: str, mime_type:
         raise ValueError(f'Artifact exceeds maximum allowed size of {MAX_ARTIFACT_BYTES} bytes')
 
     ext = ALLOWED_MIME_TYPES[mime]
-    if not _has_valid_magic(raw_bytes, mime):
+    if mime == 'audio/wav':
+        import io
+        import wave
+        try:
+            with wave.open(io.BytesIO(raw_bytes)) as audio:
+                frames = audio.getnframes()
+                if (audio.getnchannels(), audio.getsampwidth(), audio.getframerate()) != (1, 2, 24000) or (
+                    not frames or len(audio.readframes(frames)) != frames * 2
+                ):
+                    raise ValueError('Expected nonempty 24 kHz mono PCM16 WAV')
+        except (EOFError, wave.Error, struct.error) as exc:
+            raise ValueError('Invalid WAV payload') from exc
+    elif not _has_valid_magic(raw_bytes, mime):
         raise ValueError(f'Artifact payload magic bytes do not match declared MIME type {mime!r}')
     width, height = sniff_image_dimensions(raw_bytes, mime)
-    if width is None or height is None:
+    if mime != 'audio/wav' and (width is None or height is None):
         raise ValueError(f'Invalid or corrupt {mime} image payload')
 
     safe_name = sanitize_filename(filename, ext)

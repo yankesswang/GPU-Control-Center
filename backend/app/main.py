@@ -12,7 +12,7 @@ from sqlalchemy import select
 
 from . import db as database
 from . import external_api, ssh_setup, web_auth
-from . import idle_release, remote_replica_reclaim, stall_watch
+from . import idle_release, lost_claims, remote_replica_reclaim, stall_watch
 from . import ssh_telemetry as ssh_mod
 from .errors import install_error_handlers
 from .job_records import public_job_dict, record
@@ -39,20 +39,30 @@ def reconcile():
     ts = now()
     stale_s = _unknown_stale_seconds()
     webhook_deliveries: list[tuple[dict, str, str | None]] = []
+
+    def notify(job: Job) -> None:
+        if isinstance(job.parameters, dict) and job.parameters.get('webhook_url'):
+            webhook_deliveries.append(
+                (public_job_dict(job), job.parameters['webhook_url'], job.parameters.get('webhook_secret'))
+            )
+
     with database.Session.begin() as db:
+        # A claim whose answer never reached the agent was not executed: hand the job out again.
+        for job in lost_claims.requeue(db, ts):
+            notify(job)
+
         expired = db.scalars(
             select(Job)
             .where(Job.status.in_(('running', 'cancelling')), Job.lease_until < ts)
             .with_for_update(skip_locked=True)
         ).all()
         for job in expired:
+            if lost_claims.awaiting_heartbeat(job, ts):
+                continue
             job.status = 'unknown'
             job.error = '執行租約逾時，等待 Agent 確認；不會自動重新派送。'
             record(db, job, job.error)
-            if isinstance(job.parameters, dict) and job.parameters.get('webhook_url'):
-                webhook_deliveries.append(
-                    (public_job_dict(job), job.parameters['webhook_url'], job.parameters.get('webhook_secret'))
-                )
+            notify(job)
 
         # Lease renewals without progress do not keep an attempt `running` forever.
         stall_watch.mark_stalled(db, ts)

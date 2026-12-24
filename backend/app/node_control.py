@@ -40,6 +40,7 @@ class ModelAction(BaseModel):
     model: str = Field(min_length=1, max_length=100)
     action: Literal['load', 'unload']
     gpu_indices: list[int] | None = Field(default=None, max_length=32)
+    pin: bool = True
     replace: bool = False
     source: str | None = Field(default=None, max_length=60)
     clip_type: str | None = Field(default=None, max_length=40)
@@ -128,6 +129,8 @@ def create_model_action_job(db, node_id: str, body: ModelAction, *, host_unlocke
     comfy_suffix = f" · {body.weight_dtype}" if (provider == 'comfyui' and body.weight_dtype and body.weight_dtype != 'default') else ''
     job_title = f"{'切換 GPU 載入' if (body.replace and provider == 'lmstudio' and not cleaned_load_config) else ('套用參數載入' if (cleaned_load_config and body.replace) else ('載入' if body.action == 'load' else '卸載'))} {short_model}{gpu_suffix}{ctx_suffix}{comfy_suffix}"
     params: dict[str, Any] = {'model_action': body.action, 'target_node_id': node_id}
+    if provider == 'comfyui' and body.action == 'load' and not body.pin:
+        params['pin'] = False
     if normalized_gpus is not None:
         params['gpu_indices'] = normalized_gpus
     if body.replace:

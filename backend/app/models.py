@@ -290,6 +290,7 @@ class SchedulerPolicy(Base):
     disk_min_free_gb: Mapped[float] = mapped_column(Float, default=10.0, server_default='10.0')
     protect_display_gpu: Mapped[bool] = mapped_column(Boolean, default=True, server_default='true')
     auto_resource_recovery: Mapped[bool] = mapped_column(Boolean, default=True, server_default='true')
+    idle_cache_release_s: Mapped[int] = mapped_column(Integer, default=300, server_default='300')
     recovery_idle_s: Mapped[int] = mapped_column(Integer, default=30, server_default='30')
     recovery_cooldown_s: Mapped[int] = mapped_column(Integer, default=60, server_default='60')
     comfyui_busy_penalty: Mapped[float] = mapped_column(Float, default=2.0, server_default='2.0')

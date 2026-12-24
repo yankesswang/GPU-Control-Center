@@ -14,6 +14,12 @@ fits on one). Every model is placed by the same rules; nothing here depends on w
 5. Span: on hosts where the scheduler serves every model this way, a model larger than any one card spans
    the fewest cards whose free VRAM holds it.
 
+A context far larger than the demand costs batch slots, and a busy host never idles long enough to unload it.
+So an idle instance holding at least twice the context the queued requests need is reloaded (same card, same
+model) with less context and more slots while requests are waiting. In the other direction, when a queued
+request needs more context than any instance has, smaller requests stop using the largest one so it can drain
+and be reloaded for it.
+
 An operator-loaded instance counts as a warm instance of its model (it is used in steps 1 and 3). So does an
 instance still loading (step 3): it is busy with the request that started it, and later requests wait in the
 same process for the load to finish instead of queueing until the host reports it.
@@ -35,6 +41,9 @@ MIB = 1024 * 1024
 HEADROOM_MB = 1024.0
 DISPLAY_HEADROOM_MB = 2560.0
 EMBED_CTX = 8192  # llama-server's embedding default (2048) rejects a full resume.
+DEMAND_SAMPLE = 32  # Queued requests per model that sizing a reload looks at.
+RESIZE_ABOVE_CTX = 8192  # Instances this small already batch well and are never reloaded to shrink.
+RESIZE_BACKLOG = 2  # Waiting requests that fit a smaller context before a reload is worth it.
 KV_PROFILES = ('f16', 'q8_0')
 
 
@@ -193,7 +202,8 @@ def _loading_instances(node_state: NodeState, loaded: set[tuple[int, str]]) -> t
             found.append(LiveInstance(
                 model=model, gpu_indices=tuple(cards), replica=True, ctx_per_slot=int(config['context_length']),
                 slots=int(config['parallel_slots']),
-                load_config={k: v for k, v in config.items() if k in ('context_length', 'parallel_slots', 'kv_cache_quantization')},
+                load_config={k: v for k, v in config.items()
+                             if k in ('context_length', 'parallel_slots', 'kv_cache_quantization', 'resize')},
                 reachable=True, loading=True,
             ))
     return found, pending
@@ -220,10 +230,69 @@ def _evicting_instances(node_state: NodeState, loaded: set[tuple[int, str]]) -> 
     return evicting
 
 
+def _resizing(node_state: NodeState, instances: list[LiveInstance]) -> set[tuple[int, str]]:
+    """(card, model) of reported instances that a running request is replacing with a differently sized one."""
+    reported = {(i.gpu, i.model): (i.ctx_per_slot, i.slots) for i in instances}
+    found: set[tuple[int, str]] = set()
+    for holder in node_state.holders:
+        gpu = getattr(holder, 'assigned_gpu_index', None)
+        state = holder.runtime_state if isinstance(holder.runtime_state, dict) else {}
+        config = state.get('instance_config') if isinstance(state.get('instance_config'), dict) else {}
+        key = (gpu, replica_model_id(holder.model))
+        if config.get('resize') and key in reported and reported[key] != (
+                config.get('context_length'), config.get('parallel_slots')):
+            found.add(key)
+    return found
+
+
 def pending_load_mb(node_state: NodeState) -> dict[int, float]:
     """VRAM per card that instances still loading will take (not yet in the observed usage)."""
-    loaded = {(i.gpu, i.model) for i in live_instances(node_state) if i.replica}
+    instances = [i for i in live_instances(node_state) if i.replica]
+    loaded = {(i.gpu, i.model) for i in instances} - _resizing(node_state, instances)
     return _loading_instances(node_state, loaded)[1]
+
+
+def mark_instance_demand(node_states: dict[str, NodeState], queued_jobs) -> None:
+    """Record how much context the queued requests of each instance model need on each instance host."""
+    for st in node_states.values():
+        if instance_runtime(st) is None:
+            continue
+        for job in queued_jobs:
+            params = job.parameters or {}
+            model = replica_model_id(job.model)
+            if (model is None or len(st.instance_demand.get(model, ())) >= DEMAND_SAMPLE
+                    or params.get('target_node_id') not in (None, st.node.id)
+                    or params.get('task_type') == 'embedding'
+                    or not serves_through_instances(st, job.model, params)):
+                continue
+            ctx = _request_ctx(st, model, params)
+            if ctx is not None:
+                st.instance_demand.setdefault(model, []).append(ctx)
+
+
+def _smaller_config(node_state: NodeState, inst: LiveInstance, gpu: GpuSlotInfo, ctx: int,
+                    pending: float, others_max_ctx: int) -> dict[str, Any] | None:
+    """A smaller context with more slots for an idle, oversized instance that requests are queueing for."""
+    if (not inst.replica or inst.loading or inst.ctx_per_slot <= RESIZE_ABOVE_CTX or ctx * 2 > inst.ctx_per_slot
+            or gpu.used_vram_mb is None):
+        return None
+    demand = node_state.instance_demand.get(inst.model, [])
+    small = [c for c in demand if c * 2 <= inst.ctx_per_slot]
+    if len(small) < RESIZE_BACKLOG:
+        return None
+    target = max(small + [ctx])
+    # Never take away the only context a queued larger request could use.
+    if any(c > max(target, others_max_ctx) for c in demand):
+        return None
+    sizes = _sizes_mb(node_state, inst.model)
+    if sizes is None:
+        return None
+    free = (gpu.total_vram_mb - gpu.used_vram_mb - pending - _headroom(gpu)
+            + _footprint_mb(node_state, inst, gpu.index))
+    fit = next(((s, q) for s, q, required in _profiles(sizes, target) if free >= required), None)
+    if fit is None or fit[0] <= inst.slots:
+        return None
+    return {'context_length': target, 'parallel_slots': fit[0], 'kv_cache_quantization': fit[1], 'resize': True}
 
 
 def _eligible(gpu: GpuSlotInfo, node_state: NodeState, policy: SchedulerPolicy, blocked: set[int]) -> bool:
@@ -277,10 +346,11 @@ def place_instance(node_state: NodeState, requested: str | None, params: dict, p
         return Placement(blocker='unsupported_capability' if must else None)
 
     instances = [i for i in live_instances(node_state) if i.replica]
-    loaded = {(i.gpu, i.model) for i in instances}
+    resizing = _resizing(node_state, instances)
+    loaded = {(i.gpu, i.model) for i in instances} - resizing
     loading, pending = _loading_instances(node_state, loaded)
     evicting = _evicting_instances(node_state, loaded)
-    instances = [i for i in instances if (i.gpu, i.model) not in evicting] + loading
+    instances = [i for i in instances if (i.gpu, i.model) not in evicting | resizing] + loading
     gpus = {g.index: g for g in node_state.gpu_slots}
     inflight = node_state.instance_inflight
     blocked = {
@@ -292,28 +362,49 @@ def place_instance(node_state: NodeState, requested: str | None, params: dict, p
     # Queued images can only run on the ComfyUI cards: let them drain instead of starting new LLM work there.
     blocked |= comfy_cards_reserved(node_state)
 
+    # A queued request no instance can hold: keep smaller ones off the largest so it drains and can be reloaded.
+    draining = None
+    own_instances = [i for i in instances if i.model == model]
+    if own_instances:
+        largest = max(own_instances, key=lambda i: (i.ctx_per_slot, -i.gpu))
+        unmet = max((c for c in node_state.instance_demand.get(model, []) if c > largest.ctx_per_slot), default=0)
+        card = gpus.get(largest.gpu)
+        if (unmet > ctx and card is not None and card.total_vram_mb is not None
+                and _required_mb(sizes, unmet, 1, 'q4_0') <= card.total_vram_mb - _headroom(card)):
+            draining = largest.gpu
+
     # 1. Warm.
     warm = []
     for inst in instances:
         gpu = gpus.get(inst.gpu)
         if inst.model != model or gpu is None or not inst.reachable or not _eligible(gpu, node_state, policy, blocked):
             continue
+        if gpu.index == draining:
+            continue
         busy = inflight.get((gpu.index, model), 0)
         if inst.ctx_per_slot >= ctx and busy < inst.slots:
-            warm.append((busy / inst.slots, policy.protect_display_gpu and gpu.display_active,
+            warm.append((busy / inst.slots, policy.protect_display_gpu and gpu.display_active, inst.ctx_per_slot,
                          -(gpu.free_vram_mb or 0.0), gpu.index, gpu, inst))
 
     def take_warm(choices: list) -> Placement:
-        *_, gpu, inst = min(choices, key=lambda c: c[:4])
+        *_, gpu, inst = min(choices, key=lambda c: c[:5])
         config = {**inst.load_config, 'context_length': inst.ctx_per_slot, 'parallel_slots': inst.slots}
         if len(inst.gpu_indices) > 1:
             config['gpu_indices'] = list(inst.gpu_indices)
         # A loading instance takes the request, but it is not warm: the request waits for the load.
         return Placement(gpu=gpu, warm=not inst.loading, config=config)
 
+    def take_idle(choices: list) -> Placement:
+        *_, gpu, inst = min(choices, key=lambda c: c[:5])
+        others = max((i.ctx_per_slot for i in own_instances if i.gpu != inst.gpu), default=0)
+        # One reload of a model at a time, so its other copies keep serving meanwhile.
+        rolling = any(i.loading and i.load_config.get('resize') for i in own_instances)
+        smaller = None if rolling else _smaller_config(node_state, inst, gpu, ctx, pending.get(gpu.index, 0.0), others)
+        return Placement(gpu=gpu, config=smaller) if smaller else take_warm(choices)
+
     idle_warm = [c for c in warm if c[0] == 0]
     if idle_warm:
-        return take_warm(idle_warm)
+        return take_idle(idle_warm)
 
     # 2/4. Cold on one card; idle instances of other models are evicted only when this one has none to wait for.
     has_usable = any(i.model == model and i.ctx_per_slot >= ctx and i.reachable for i in instances)

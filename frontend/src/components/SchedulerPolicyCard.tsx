@@ -314,6 +314,11 @@ export function SchedulerPolicyCard({ state, draft, dirty, saving, onUpdate, onS
               <span>{t('資源不足時自動釋放閒置模型／快取', 'Automatically release idle models/cache under resource pressure')}</span>
             </label>
             <label className="gcc-field">
+              <span>{t('ComfyUI 閒置卸載秒數（0 關閉，RAM ≥80% 或 Swap ≥70% 時提前回收）', 'ComfyUI idle unload (s, 0 disables, earlier at 80% RAM or 70% swap)')}</span>
+              <input type="number" min={0} max={86400} value={draft.idle_cache_release_s ?? 300}
+                onChange={e => onUpdate({ idle_cache_release_s: Number(e.target.value) })} />
+            </label>
+            <label className="gcc-field">
               <span>{t('自動調整前閒置時間 (秒)', 'Idle Time Before Recovery (s)')}</span>
               <input type="number" min={10} max={3600} value={draft.recovery_idle_s}
                 onChange={e => onUpdate({ recovery_idle_s: Number(e.target.value) })} />

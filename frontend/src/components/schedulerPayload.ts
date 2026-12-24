@@ -30,6 +30,7 @@ export function buildPolicyPayload(nextPolicy: SchedulerPolicy, applyPreset: boo
     disk_min_free_gb: Number(nextPolicy.disk_min_free_gb ?? 10),
     protect_display_gpu: Boolean(nextPolicy.protect_display_gpu),
     auto_resource_recovery: Boolean(nextPolicy.auto_resource_recovery),
+    idle_cache_release_s: Number(nextPolicy.idle_cache_release_s ?? 300),
     recovery_idle_s: Number(nextPolicy.recovery_idle_s),
     recovery_cooldown_s: Number(nextPolicy.recovery_cooldown_s),
     comfyui_busy_penalty: Number(nextPolicy.comfyui_busy_penalty),

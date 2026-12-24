@@ -49,7 +49,7 @@ from .resolution import (
     _resolve_image_model,
     _resolve_llm_candidates,
 )
-from .schemas import DkolAsrRequest, DkolImageRequest, ExternalModelAction, ExternalResolveJob, NativeImageGenerateRequest, NativeTextGenerateRequest, UnifiedJobSubmitRequest
+from .schemas import DkolSpeechRequest, DkolAsrRequest, DkolImageRequest, ExternalModelAction, ExternalResolveJob, NativeImageGenerateRequest, NativeTextGenerateRequest, UnifiedJobSubmitRequest
 
 router = APIRouter()
 
@@ -96,6 +96,27 @@ def enqueue_dkol_image(
         name=body.name, source=_resolve_source(caller, body.source), model=body.model,
         priority=body.priority, parameters=params, sla_class='interactive', idempotency_key=idempotency_key,
         validate_new_job=validate_host_capabilities,
+    )
+    return {'job_id': job['id'], 'job': job, 'reused': reused}
+
+
+@router.post('/api/v1/dkol/tts/speech', status_code=202, tags=['External API v1'])
+def enqueue_dkol_speech(
+    body: DkolSpeechRequest,
+    caller: ApiCaller = Depends(require_api_role('infer')),
+    idempotency_key: str | None = Header(default=None, alias='Idempotency-Key'),
+):
+    def validate(db: Session) -> None:
+        if not any(body.model in (caps or []) for caps in db.scalars(select(Node.capabilities))):
+            raise ApiError(503, 'dkol_capability_unavailable', 'No host reports BreezyVoice.')
+
+    params = {'task_type': 'dkol_tts', 'dkol_task': 'tts.speech', 'vram_estimate_mb': 5120,
+              'dkol_params': body.model_dump(include={'input', 'voice', 'speed', 'buffered'}),
+              'sla_class': 'interactive'}
+    job, reused = _enqueue_external_job(
+        name='Digital KOL BreezyVoice 語音合成', source=_resolve_source(caller, body.source),
+        model=body.model, priority=body.priority, parameters=params, sla_class='interactive',
+        idempotency_key=idempotency_key, validate_new_job=validate,
     )
     return {'job_id': job['id'], 'job': job, 'reused': reused}
 

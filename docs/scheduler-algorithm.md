@@ -87,6 +87,10 @@ flowchart TD
 
 遠端實例的 `--ctx-size` 為「每槽 context × 槽數」（slots 共用一個 unified KV pool），與排程的顯存估算及本機副本一致；遠端實例回報的 `load_config.context_length` 為每槽可用的 context。
 
+**批次槽數**：忙碌主機上的實例不會閒置到被卸載，一次長請求建立的大 context 會讓之後的小請求長期只能用很少的槽。因此，閒置實例的每槽 context 大於 8192、且至少是排隊請求所需的兩倍、同時有兩筆以上請求在等時，下一筆請求會在同一張卡把它重載成較小的 context 與較多的槽（`instance_config.resize`）；同一模型一次只重載一個副本。若排隊中有請求需要比任何實例都大的 context，較小的請求不再使用最大的那個實例，讓它排空後重載。
+
+LM Studio app 主機的槽數取自已載入實例的 `config.parallel`。這些槽共用同一個 context，所以併行請求的估計 token 總和不得超過它。
+
 #### 3.1.2 ComfyUI：綁在自己卡上的行程
 
 ComfyUI 行程跑在哪幾張卡，從每張 GPU 的行程清單（`other_processes` 中 `category = comfyui`）判斷；SSH 監控的主機把取樣到的卡存在 `comfyui.gpu_indices`（儲存的 metrics 不含行程清單）；單卡主機就是那張卡。知道卡的時候：
@@ -250,6 +254,12 @@ $$S_{\text{node\_fit}} = T_{\text{warm}} + T_{\text{cache}} + T_{\text{compute}}
 2. 僅針對 **Agent 自管且非手動常駐（pinned）** 的 LM Studio 模型或閒置 ComfyUI 快取，依 **LRU（最久未使用）** 挑 1 個目標建立 `scheduler-recovery` 卸載任務。
 3. 卸載完成後，強制等待下一次新的心跳回報（確認 RAM/VRAM 真實釋放）才會重新開放派工。
 
+#### ComfyUI 閒置回收
+
+原生 Agent 回報本機 ComfyUI 佇列連續空閒秒數，中央 API 在認領時建立卸載任務。啟用自動回收時，`idle_cache_release_s` 預設 300 秒，設為 0 可停用定時回收。RAM 使用率達 80% 或 Swap 使用率達 70% 時，取此值與 `recovery_idle_s` 的較短者。其他模型可繼續推論。
+
+排隊或執行中的 ComfyUI 工作、維護模式、上鎖的主機及手動固定模型會阻止閒置回收。自動預載可傳 `"pin": false`。只有完整的檔名遙測能排除已不在記憶體的歷史固定紀錄。Agent 再查一次佇列才送出 `/free`，並記錄前後的主機記憶體讀數。若未安裝模型遙測外掛，只能檢查 PyTorch 配置量，無法確認模型清單為空。
+
 ### 6.4 遠端推論服務自動啟動（`runtime_autostart`）
 若遠端節點開啟 `runtime_autostart: true`、未開維護、SSH 遙測已連線且其 `default_runtime`（`lmstudio` 或 `ollama`）離線，GCC 背景任務會自動透過 SSH 啟動該推論服務並將連線註冊回節點，讓該遠端主機重新具備接單能力。
 
@@ -259,7 +269,7 @@ $$S_{\text{node\_fit}} = T_{\text{warm}} + T_{\text{cache}} + T_{\text{compute}}
 
 位於 `backend/app/main.py` 的背景巡檢（`sweep`）：
 1. 每個執行中任務持有 **30 秒租約**，由 Agent 的獨立 `pulse` 執行緒每 5 秒續約。
-2. 租約過期未續約 → 狀態轉為 `unknown`（不自動重送，避免重複執行造成副作用）。
+2. 租約過期未續約 → 狀態轉為 `unknown`（不自動重送，避免重複執行造成副作用）。例外是**派工回應遺失**（見 7.2）：主機從未收到的任務會退回佇列。
 3. 若任務停在 `unknown` 超過 `GCC_UNKNOWN_STALE_SECONDS`（預設 **300 秒**，節點離線時寬限至 **600 秒**）且 Agent 仍未回報 → 系統自動將其結案為 `failed`（若曾請求取消則為 `cancelled`）並釋放節點／GPU 插槽，防止殭屍任務永久鎖死主機。
 4. **遙測提早釋放**（`backend/app/idle_release.py`，在第 3 步之前執行，`GCC_UNKNOWN_IDLE_RELEASE=false` 可關閉）：Agent 自己中斷串流（例如超過 `timeout_seconds`）時無法證明推論已停止，任務會進入 `unknown`。若主機硬體遙測能直接證明 GPU 已回到待機，就不必等 300 秒，立即結案為 `failed`（或 `cancelled`）並在事件中記下證據。以下**全部**成立才釋放，否則照第 3 步等待：
    - 是已進入 `generating` 階段的 LLM 文字推論：排除 `model_action`、資源回收、生圖、ComfyUI、Digital KOL 與 embedding。載入權重時 GPU 也接近閒置，不能以此判斷。
@@ -276,6 +286,16 @@ $$S_{\text{node\_fit}} = T_{\text{warm}} + T_{\text{cache}} + T_{\text{compute}}
 - 連線階段失敗（`httpx.ConnectError` / `ConnectTimeout`）代表請求從未送出，推論端不可能仍在執行。Agent 拋出 `EndpointUnreachable`，直接回報 `failed`（`runtime_state.error_code = 'endpoint_unreachable'`），立即釋放工作槽，不進入 `unknown` 與 300 秒保留。
 - 這類失敗不計入節點與模型熔斷器的連續失敗次數：它反映的是網路路徑（防火牆、綁定位址、程序已停止），不是主機推論失敗。
 - 遠端多卡主機的每卡副本在主機端以 SSH 確認就緒；中央端的遠端 worker 另外從自身（請求實際來源）以 TCP 連線探測副本埠號，無法連線者在回報中標記 `reachable: false`，排程不再把該卡作為副本目標。派送前 worker 也會再探測一次，失敗即以 `endpoint_unreachable` 結案並在訊息中提示檢查防火牆。
+
+### 7.2 派工回應遺失（`backend/app/lost_claims.py`）
+
+`/claim` 先在資料庫把任務記為 `running`，Agent 才收到回應。回應若遺失（API 太慢、連線中斷、Agent 被終止），就沒有人執行這個任務。
+
+- **不派給已離開的 Agent**：Agent 最多等 10 秒。`/claim` 超過 `CLAIM_ANSWER_S`（9 秒）就整筆復原並回傳 `job: null`，任務留在佇列。
+- **辨認遺失的派工**：認領時在 `runtime_state.claim_unanswered` 做記號，第一次被接受的回報會清除它。Agent 收到任務後每 5 秒續約，所以記號還在、租約已過期 10 秒以上、主機在那之後仍有心跳，就代表任務沒有被執行。心跳與回報出自同一個 Agent 程序，網路中斷時兩者會一起停止，不會誤判。
+- **處理**：退回佇列重新派送，約在派工後 40–50 秒。已要求取消的任務直接結案為 `cancelled`。連續遺失 4 次則結案為 `failed`，任何一次回報都會把次數歸零。
+- 沒有等到心跳時，租約過期 30 秒後照舊轉為 `unknown`；主機恢復心跳後再退回佇列。
+- **曾經回報過的任務不適用**，仍依第 7 節處理。若舊的執行其實還在，它的下一次回報會得到 409 並停止。
 
 ## 8. 除錯與可觀測性介面
 

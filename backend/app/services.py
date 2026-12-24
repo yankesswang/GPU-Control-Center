@@ -315,6 +315,9 @@ def lmstudio_inventory(
             if not isinstance(inst_id, str) or not inst_id:
                 continue
             entry = dict(name=key, instance_id=inst_id, size_bytes=None, vram_bytes=None)
+            parallel = (instance.get('config') or {}).get('parallel') if isinstance(instance.get('config'), dict) else None
+            if isinstance(parallel, int) and not isinstance(parallel, bool) and parallel > 0:
+                entry['parallel_slots'] = parallel  # Predictions the app batches at once; the scheduler's slot cap.
             if lmstudio_url or sdk_client_factory:
                 detail = sdk_details.get(inst_id)
                 entry['configured_placement'] = detail['configured_placement'] if detail else None
@@ -951,6 +954,29 @@ def comfyui_catalog_from_snapshot(snapshot: dict) -> list[dict]:
     return catalog
 
 
+def confirm_comfyui_release(client):
+    """ComfyUI acknowledges /free before its prompt thread processes the flags."""
+    from .placement import _device_holds_torch_vram
+    for _ in range(12):
+        try:
+            response = client.get('/gcc/loaded_models', timeout=2)
+            if response.status_code == 404:
+                stats = client.get('/system_stats', timeout=2)
+                stats.raise_for_status()
+                devices = stats.json().get('devices')
+                if isinstance(devices, list) and devices and all(
+                    isinstance(d, dict) and isinstance(d.get('torch_vram_total'), (int, float))
+                    and not _device_holds_torch_vram(d) for d in devices
+                ):
+                    return 'torch'
+            elif response.status_code == 200 and response.json().get('models') == []:
+                return 'models'
+        except (httpx.HTTPError, ValueError, AttributeError):
+            pass
+        time.sleep(.4)
+    raise RuntimeError('ComfyUI 未確認卸載，模型仍常駐或遙測不可用。')
+
+
 def control_comfyui(
     client,
     job,
@@ -976,28 +1002,11 @@ def control_comfyui(
         if action == 'unload':
             response = client.post('/free', json={'unload_models': True, 'free_memory': True}, timeout=30)
             response.raise_for_status()
-            for attempt in range(10):
-                telemetry = comfyui_loaded_models_telemetry(client)
-                if telemetry is not None:
-                    if not telemetry:
-                        break
-                else:
-                    try:
-                        stats = client.get('/system_stats', timeout=5)
-                        stats.raise_for_status()
-                        devs = stats.json().get('devices') or []
-                        if not any((d.get('torch_vram_total') or 0) > 0 for d in devs if isinstance(d, dict)):
-                            break
-                    except (httpx.HTTPError, ValueError, TypeError):
-                        break
-                if attempt == 3:
-                    retry_resp = client.post('/free', json={'unload_models': True, 'free_memory': True}, timeout=30)
-                    retry_resp.raise_for_status()
-                time.sleep(0.4)
+            evidence = confirm_comfyui_release(client)
             report(
                 status='completed', progress=100, runtime_state={'phase': 'completed'},
-                message='ComfyUI 已卸載快取模型並釋放顯存。',
-                result={'runtime': 'comfyui', 'model': model, 'model_action': 'unload', 'loaded': False, 'cleared_all_cache': True},
+                message='ComfyUI 已確認模型清單為空。' if evidence == 'models' else 'ComfyUI 的 PyTorch 使用量低於 64 MiB，未提供模型清單。',
+                result={'runtime': 'comfyui', 'model': model, 'model_action': 'unload', 'loaded': False, 'release_evidence': evidence, 'cleared_all_cache': evidence == 'models'},
             )
             return
 

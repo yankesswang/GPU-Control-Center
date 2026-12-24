@@ -129,6 +129,7 @@ class SchedulerPolicyUpdate(BaseModel):
     disk_min_free_gb: float = Field(default=10.0, ge=0.0, le=2048.0, allow_inf_nan=False)
     protect_display_gpu: bool = True
     auto_resource_recovery: bool = True
+    idle_cache_release_s: int = Field(default=300, ge=0, le=86400)
     recovery_idle_s: int = Field(default=30, ge=10, le=3600)
     recovery_cooldown_s: int = Field(default=60, ge=10, le=3600)
     comfyui_busy_penalty: float = Field(default=2.0, ge=0.0, le=10.0)

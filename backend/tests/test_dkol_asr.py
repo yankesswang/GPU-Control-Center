@@ -230,3 +230,29 @@ def test_timeout_depends_on_task_type(tmp_path, monkeypatch, kind, model, expect
         runner.execute(job, report, lambda *a: {})
     # Image gives up after ~1850 fake seconds; ASR keeps running until the 4 h limit.
     assert (clock['t'] < 6000) if kind == 'dkol_image' else (clock['t'] > 14400)
+
+
+def test_breezyvoice_api_claim(client, tmp_path, monkeypatch):
+    url = "/api/v1/dkol/tts/speech"
+    assert client.post(url, json={"input": "測試"}).status_code == 503
+    register_asr(client, caps=("dkol:breezyvoice",))
+    assert client.post(url, json={"input": "測試", "speed": -1}).status_code == 422
+    response = client.post(url, json={"input": "測試", "voice": "f3"})
+    assert response.status_code == 202, response.text
+    leased = claim_job(client, "asr-host")
+    assert leased["parameters"]["task_type"] == "dkol_tts"
+    assert leased["assigned_gpu_index"] == 0
+    import base64
+    import wave
+    monkeypatch.setenv("GCC_ARTIFACTS_DIR", str(tmp_path))
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as out:
+        out.setparams((1, 2, 24000, 0, "NONE", ""))
+        out.writeframes(b"abcd")
+    upload = {"node_id": "asr-host", "attempt_id": leased["attempt_id"],
+              "filename": "speech.wav", "mime_type": "audio/wav"}
+    path = "/api/agent/jobs/" + leased["id"] + "/artifacts"
+    for raw, expected in [(b"invalid", 422), (buf.getvalue(), 201)]:
+        res = client.post(path, headers=AUTH, json={**upload, "data_base64": base64.b64encode(raw).decode()})
+        assert res.status_code == expected, res.text
+    assert client.get(res.json()["api_url"]).content == buf.getvalue()

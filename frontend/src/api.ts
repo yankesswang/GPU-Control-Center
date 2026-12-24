@@ -653,6 +653,7 @@ export interface SchedulerPolicy {
   disk_min_free_gb?: number;
   protect_display_gpu: boolean;
   auto_resource_recovery: boolean;
+  idle_cache_release_s: number;
   recovery_idle_s: number;
   recovery_cooldown_s: number;
   comfyui_busy_penalty: number;

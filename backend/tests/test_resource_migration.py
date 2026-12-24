@@ -32,6 +32,7 @@ def test_resource_policy_migration_preserves_existing_policy(monkeypatch):
             assert row['memory_psi_guard_pct'] == 20
             assert row['protect_display_gpu'] is True
             assert row['auto_resource_recovery'] is True
+            assert row['idle_cache_release_s'] == 300
             assert row['recovery_idle_s'] == 30
             assert row['recovery_cooldown_s'] == 60
         command.downgrade(config, '0014')

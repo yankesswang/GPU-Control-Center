@@ -4,6 +4,7 @@ import binascii
 import logging
 import threading
 import time
+from contextlib import suppress
 from datetime import timedelta
 from uuid import uuid4
 
@@ -14,6 +15,7 @@ from sqlalchemy.dialects.postgresql import insert
 from .. import artifacts as artifacts_mod
 from .. import db as database
 from .. import load_failover
+from .. import lost_claims
 from .. import ssh_setup
 from .. import vram_records
 from .. import ssh_telemetry as ssh_mod
@@ -38,15 +40,18 @@ from ..node_views import node_dict
 from ..scheduler import (
     select_job_for_claim,
 )
+from ..scheduler.dispatch import pick_idle_comfy_release
 from ..schemas import AgentArtifactUpload, Heartbeat, LlamaInstanceRequest, Report
 from ..ssh_telemetry import TelemetryError
 
 MAX_ARTIFACTS_PER_JOB = 64
+# Agents wait 10 s for the answer to a claim. A job picked later than this would go to a closed connection.
+CLAIM_ANSWER_S = 9.0
 
 router = APIRouter()
 
 INSTANCE_CONFIG_KEY = 'instance_config'
-INSTANCE_CONFIG_FIELDS = ('context_length', 'parallel_slots', 'kv_cache_quantization', 'gpu_indices', 'evict')
+INSTANCE_CONFIG_FIELDS = ('context_length', 'parallel_slots', 'kv_cache_quantization', 'gpu_indices', 'evict', 'resize')
 
 
 STORAGE_DELETE_CLAIM_S = 90  # > SSH command timeout; a stale claim may be retried
@@ -213,12 +218,48 @@ def heartbeat(node_id: str, body: Heartbeat, x_remote_host: str | None = Header(
     return {'ok': True, 'settings': settings}
 
 
+def last_model_control_query(node_id: str, model: str):
+    """Action ('load' / 'unload') of the latest completed model control for a model on a host.
+
+    Model controls are a few hundred rows; inference jobs are hundreds of thousands with whole prompts in
+    `parameters`. MATERIALIZED makes PostgreSQL collect the controls through ix_jobs_param_model_action first.
+    With a plain ORDER BY finished_at LIMIT 1 it may walk every newer job of the host instead, inside the claim's
+    node lock: over 80 s on 2026-12-23, so the agent gave up and the claimed job was never run.
+    """
+    action = Job.parameters['model_action'].as_string()
+    controls = (
+        select(Job.id, Job.node_id, Job.model, Job.status, Job.finished_at, action.label('action'))
+        .where(action.in_(('load', 'unload')))
+        .cte('controls')
+        .prefix_with('MATERIALIZED', dialect='postgresql')
+    )
+    return (
+        select(controls.c.action)
+        .where(controls.c.node_id == node_id, controls.c.model == model, controls.c.status == 'completed')
+        .order_by(controls.c.finished_at.desc(), controls.c.id)
+        .limit(1)
+    )
+
+
+class ClaimTooLate(Exception):
+    """The agent has stopped waiting for this claim; raised inside the transaction to roll it back."""
+
+
+def ensure_agent_waits(node_id: str, asked_at: float) -> None:
+    waited = time.monotonic() - asked_at
+    if waited > CLAIM_ANSWER_S:
+        logging.getLogger(__name__).warning('Claim by %s took %.1fs; the agent has given up, so no job was handed out', node_id, waited)
+        raise ClaimTooLate
+
+
 @router.post('/api/agent/nodes/{node_id}/claim', dependencies=[Depends(agent_auth)])
 def claim(node_id: str, x_remote_host: str | None = Header(default=None),
           x_gcc_claim: str | None = Header(default=None)):
     controls_only = (x_gcc_claim or '').strip().lower() == 'manual-unload'
-    with database.Session.begin() as db:
+    asked_at = time.monotonic()
+    with suppress(ClaimTooLate), database.Session.begin() as db:
         node = db.get(Node, node_id, with_for_update=True)
+        ensure_agent_waits(node_id, asked_at)  # It may have queued for the node lock behind a slow claim.
         if not node or node.last_seen < now() - timedelta(seconds=20):
             return {'job': None}
         if node.connection_host:
@@ -228,18 +269,22 @@ def claim(node_id: str, x_remote_host: str | None = Header(default=None),
         # Manual unloads go first and need no free slot: an operator can clear a model from a busy
         # host or one in maintenance. One still in use waits for its jobs (see manual_unload).
         manual = pick_manual_unload(db, node_id)
-        if manual is not None:
+        control = manual or pick_idle_comfy_release(db, node, now())
+        if control is not None:
             # Settle a finished load's VRAM measurement before this unload changes the host's memory.
             vram_records.observe(db, node)
-            manual.status = 'running'
-            manual.node_id = node_id
-            manual.assigned_gpu_index = None
-            manual.attempt_id = str(uuid4())
-            manual.started_at = now()
-            manual.lease_until = now() + timedelta(seconds=30)
-            record(db, manual, f'手動卸載派送至 {node.name}（不佔推論執行槽）。')
-            data = public_job_dict(manual)
-            data['scheduler_decision'] = {'manual_unload': True, 'shares_host': True}
+            control.status = 'running'
+            control.node_id = node_id
+            control.assigned_gpu_index = None
+            control.attempt_id = str(uuid4())
+            control.started_at = now()
+            control.lease_until = now() + timedelta(seconds=30)
+            control.runtime_state = lost_claims.mark(control.runtime_state)
+            kind = '手動卸載' if manual else '自動釋放閒置 ComfyUI 快取'
+            record(db, control, f'{kind}派送至 {node.name}（不佔推論執行槽）。')
+            data = public_job_dict(control)
+            data['scheduler_decision'] = {'manual_unload': bool(manual), 'idle_cache_release': not manual, 'shares_host': True}
+            ensure_agent_waits(node_id, asked_at)
             return {'job': data}
         if controls_only or node.maintenance:
             return {'job': None}
@@ -277,7 +322,8 @@ def claim(node_id: str, x_remote_host: str | None = Header(default=None),
             if shared and confined:
                 busy_gpus |= set(shared_gpus or ()) | set(comfy_gpus or ())
             gpu_free = (
-                (not node.connection_host or instance_host) and (not shared or confined)
+                (not node.connection_host or instance_host or 'dkol:breezyvoice' in (node.capabilities or []))
+                and (not shared or confined)
                 and (instance_capable or len(busy_gpus) < len(node_gpus))
             )
             replica_busy = any(is_direct_replica_holder(h) for h in active_holders)
@@ -301,7 +347,7 @@ def claim(node_id: str, x_remote_host: str | None = Header(default=None),
         if isinstance(instance_config, dict):
             # The scheduler counts this instance's VRAM on its cards until the host reports the process.
             state[INSTANCE_CONFIG_KEY] = {k: instance_config[k] for k in INSTANCE_CONFIG_FIELDS if k in instance_config}
-        job.runtime_state = state
+        job.runtime_state = lost_claims.mark(state)
         record(db, job, dispatch_reason)
         vram_records.capture_baseline(db, node, job)
         data = public_job_dict(job)
@@ -312,9 +358,10 @@ def claim(node_id: str, x_remote_host: str | None = Header(default=None),
         if job.model.startswith('lmstudio:') and (job.parameters or {}).get('reasoning_effort') == 'off':
             data['parameters'] = {**data['parameters'], 'reasoning_effort': 'none'}
         if not job.parameters.get('model_action'):
-            last_control = db.scalar(select(Job).where(Job.node_id == node_id, Job.model == job.model, Job.status == 'completed', Job.parameters['model_action'].as_string().in_(('load', 'unload'))).order_by(Job.finished_at.desc(), Job.id).limit(1))
-            data['keep_model_loaded'] = bool(last_control and last_control.parameters['model_action'] == 'load')
+            data['keep_model_loaded'] = db.scalar(last_model_control_query(node_id, job.model)) == 'load'
+        ensure_agent_waits(node_id, asked_at)
         return {'job': data}
+    return {'job': None}
 
 
 @router.post('/api/agent/jobs/{job_id}/artifacts', status_code=201, dependencies=[Depends(agent_auth)])
@@ -397,6 +444,8 @@ def report(job_id: str, body: Report):
             raise HTTPException(409, 'Stale or mismatched execution attempt')
         if job.status not in ACTIVE:
             return {'status': job.status, 'terminal': True}
+        if lost_claims.unanswered(job):
+            job.runtime_state = lost_claims.answered(job.runtime_state)
         prev_status = job.status
         progressed = stall_watch.is_progress(body.status, body.progress, job.progress, body.message, body.runtime_state)
         if job.status == 'unknown' and (job.runtime_state or {}).get(stall_watch.STALLED_KEY) and not progressed:

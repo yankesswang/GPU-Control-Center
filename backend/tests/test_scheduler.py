@@ -2346,3 +2346,44 @@ def test_long_job_with_recent_progress_keeps_running(client):
     main.reconcile()
     with app_db.Session() as db:
         assert db.get(Job, job['id']).status == 'running'
+
+
+@pytest.mark.parametrize("seconds,ram,swap,expected", [
+    (299, 50, 0, False), (300, 50, 0, True), (30, 80, 0, True),
+    (29, 90, 9, False), (30, 50, 7, True),
+])
+def test_idle_comfy_release_empty_queue(client, seconds, ram, swap, expected):
+    from app.models import Node
+    register_gpu_host(client, "idle")
+    with app_db.Session.begin() as db:
+        node = db.get(Node, "idle")
+        node.capabilities = node.capabilities + ["resource.recovery", "comfyui.model_control"]
+        node.metrics = {**node.metrics, "ram_percent": ram, "swap_total_gb": 10, "swap_used_gb": swap,
+                        "resource_recovery": {"supported": True, "comfyui_cache": True, "comfyui_idle_s": seconds},
+                        "comfyui": {"status": "online", "queue_status": "online", "running": [], "pending": []}}
+    job = claim_job(client, "idle")
+    assert bool(job) == expected
+    if job:
+        assert job["model"] == "comfyui:*" and job["parameters"]["idle_cache_release"]
+        assert claim_job(client, "idle") is None
+
+
+def test_comfy_resident_pin_reconciliation(client):
+    register_gpu_host(client, "pins")
+    from app.scheduler.dispatch import _pinned_models
+    manual = "comfyui:folder/keep.safetensors"
+    stale = "comfyui:old.safetensors"
+    temporary = "comfyui:prefetch.safetensors"
+    with app_db.Session.begin() as db:
+        for model in (manual, stale, temporary):
+            db.add(Job(name="Load", source="model-control", node_id="pins", model=model,
+                       status="completed", priority=10, finished_at=now() - timedelta(hours=1),
+                       parameters={"model_action": "load", "pin": model != temporary}))
+        db.flush()
+        assert _pinned_models(db, "pins") == {manual, stale}
+        telemetry = {"loaded_models_telemetry": "online", "loaded_models": [
+            {"files": ["keep.safetensors"], "name_source": "cached_init"},
+            {"files": ["prefetch.safetensors"], "name_source": "cached_init"}]}
+        assert _pinned_models(db, "pins", telemetry) == {manual}
+        telemetry["loaded_models"].append({"name_source": "class"})
+        assert _pinned_models(db, "pins", telemetry) == {manual, stale}

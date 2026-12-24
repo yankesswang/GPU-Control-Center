@@ -26,11 +26,11 @@ def _run_alembic(args: list[str], *, env_overrides: dict[str, str] | None = None
     )
 
 
-def test_alembic_single_head_0034():
+def test_alembic_single_head_0035():
     res = _run_alembic(['heads'])
     assert res.returncode == 0, res.stderr
     lines = [line.strip() for line in res.stdout.splitlines() if line.strip()]
-    assert lines == ['0034 (head)']
+    assert lines == ['0035 (head)']
 
 
 def test_alembic_offline_postgres_sql_includes_indexes_and_cascade():
@@ -110,6 +110,10 @@ def test_alembic_0032_sqlite_upgrade_downgrade_and_cascade(tmp_path):
     finally:
         engine.dispose()
 
+    # The abbreviated setup stamped past the policy-table migration.
+    with engine.begin() as conn:
+        conn.execute(sa.text('CREATE TABLE scheduler_policies (id VARCHAR PRIMARY KEY)'))
+
     # Re-upgrade to head succeeds cleanly
     res_up2 = _run_alembic(['upgrade', 'head'], env_overrides=env)
     assert res_up2.returncode == 0, f're-upgrade failed:\n{res_up2.stdout}\n{res_up2.stderr}'
@@ -117,6 +121,7 @@ def test_alembic_0032_sqlite_upgrade_downgrade_and_cascade(tmp_path):
     engine = sa.create_engine(db_url)
     try:
         insp = sa.inspect(engine)
+        assert 'idle_cache_release_s' in {c['name'] for c in insp.get_columns('scheduler_policies')}
         assert 'sensor_temps' in {c['name'] for c in insp.get_columns('hardware_samples')}
         job_indexes_up2 = {idx['name'] for idx in insp.get_indexes('jobs')}
         assert expected_indexes.issubset(job_indexes_up2)

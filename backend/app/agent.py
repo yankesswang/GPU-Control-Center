@@ -36,7 +36,7 @@ from .openai_runtimes import (
     mlx_inventory,
     vllm_inventory,
 )
-from .placement import attach_gpu_other_processes, collect_gpu_processes, merge_comfyui_active_models
+from .placement import _device_holds_torch_vram, attach_gpu_other_processes, collect_gpu_processes, merge_comfyui_active_models
 from .platform_telemetry import collect_host_metrics
 from .runtimes import discover_ollama, resident_ollama, control_ollama, generate_ollama, embed_ollama, EndpointUnreachable, ExecutionUncertain, MtpPrerequisiteError
 from .services import (
@@ -53,7 +53,7 @@ from .services import (
 from .vram_handoff import handoff_enabled, maybe_handoff_vram, remote_comfyui_handoff_enabled
 from .model_storage import inventory as storage_inventory, delete_file, require_idle
 from .resource_recovery import execute_resource_recovery, is_local_runtime_url
-from . import dkol_runtime
+from . import dkol_runtime, tts_remote
 from .runtime_autostart import LocalAutostart
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
@@ -523,7 +523,10 @@ def main():
                      if isinstance(i, dict) and i.get('alive') and i.get('model') == model
                      and i.get('replica_gpu_uuid') and i.get('gpu_indices') == gpus
                      and (gpu_uuid is None or i.get('replica_gpu_uuid') == gpu_uuid)
-                     and (instance_ctx_per_slot(i) or 0) >= ctx), None)
+                     and (instance_ctx_per_slot(i) or 0) >= ctx
+                     # A resize wants exactly the new size, not the oversized instance that satisfies it.
+                     and (not config.get('resize') or (instance_ctx_per_slot(i) == ctx and i.get('parallel_slots')
+                                                       == int(config.get('parallel_slots') or 1)))), None)
         if inst is not None:
             # Running, but possibly still loading weights (e.g. started before this agent restarted).
             wait_remote_instance(inst, model, lambda: None, replica_gpu_uuid=inst.get('replica_gpu_uuid'))
@@ -722,6 +725,7 @@ def main():
                         'loaded_models': None,
                     }
             storage_cache, storage_sampled = {}, 0.0
+            comfy_idle_since = None
             dkol_cache, dkol_sampled = {'models': [], 'capabilities': []}, 0.0
             while not stop.is_set():
                 heartbeat_now.clear()
@@ -809,13 +813,22 @@ def main():
                             dkol_sampled = time.monotonic()
                         catalog.extend(dkol_cache['models'])
                         capabilities.extend(dkol_cache['capabilities'])
+                    elif args.mode == 'host' and tts_remote.available(node_id):
+                        catalog.append(tts_remote.CATALOG_ENTRY)
+                        capabilities.append(tts_remote.MODEL)
                         metrics['dkol'] = {'status': 'online' if dkol_cache['models'] else 'offline', 'models': len(dkol_cache['models'])}
                         comfy_metrics = metrics.get('comfyui') or {}
+                        cached = is_local_runtime_url(comfyui_url) and bool(
+                            comfy_metrics.get('loaded_models') or comfy_metrics.get('active_models')
+                            or any(_device_holds_torch_vram(d) for d in comfy_metrics.get('devices') or []))
+                        idle = (cached and comfy_metrics.get('queue_status') == 'online'
+                                and comfy_metrics.get('running') == [] and comfy_metrics.get('pending') == [])
+                        comfy_idle_since = (comfy_idle_since or time.monotonic()) if idle else None
                         metrics['resource_recovery'] = {
                             'supported': True,
                             'managed_models': ['lmstudio:' + m['name'] for m in llama_manager.loaded_models()],
-                            'comfyui_cache': is_local_runtime_url(comfyui_url) and bool(comfy_metrics.get('loaded_models') or comfy_metrics.get('active_models') or any(
-                                (d.get('torch_vram_total') or 0) > 0 for d in comfy_metrics.get('devices') or [])),
+                            'comfyui_cache': cached,
+                            'comfyui_idle_s': int(time.monotonic() - comfy_idle_since) if idle else 0,
                         }
                         metrics['vram_handoff'] = {'enabled': handoff_enabled()}
                         capabilities.append('resource.recovery')
@@ -979,6 +992,14 @@ def main():
                         response.raise_for_status()
                         return response.json()
                     dkol_runtime.execute(job, report, upload_dkol_artifact, stop=stop)
+                elif args.mode == 'host' and remote and job['model'] == tts_remote.MODEL:
+                    def upload_tts_artifact(raw_bytes, filename, mime_type, _job=job):
+                        response = worker_central.post(f"/api/agent/jobs/{_job['id']}/artifacts", json={
+                            'node_id': node_id, 'attempt_id': _job['attempt_id'], 'filename': filename,
+                            'mime_type': mime_type, 'data_base64': base64.b64encode(raw_bytes).decode('ascii')}, timeout=60)
+                        response.raise_for_status()
+                        return response.json()
+                    tts_remote.execute(node_id, job, report, upload_tts_artifact, stop=stop)
                 elif args.mode == 'host' and job['model'].startswith('ollama:'):
                     with httpx.Client(base_url=ollama_url, timeout=httpx.Timeout(30, connect=5), trust_env=not remote) as runtime:
                         if job.get('parameters', {}).get('model_action'):
@@ -1301,6 +1322,8 @@ def main():
                         # Router or GPU-pinned shared instance on a remote multi-GPU host: the scheduler already
                         # bounded what may run beside it, so it neither locks the host nor takes the one worker slot.
                         is_exclusive, llm_slots = False, 0
+                    if remote and job.get('model') == tts_remote.MODEL:
+                        is_exclusive, llm_slots = False, 0  # Runs in its own service; the scheduler bounds it per GPU.
                     worker_thread = threading.Thread(
                         target=run_worker_entry,
                         args=(job,),

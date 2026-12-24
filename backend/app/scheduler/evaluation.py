@@ -431,7 +431,13 @@ def is_gpu_pinned_job(job: Job, effective_model: str | None) -> bool:
     params = job.parameters or {}
     if params.get('model_action') or params.get('storage_delete') or params.get('resource_recovery'):
         return False
-    return effective_model == 'dkol:minimax' or params.get('task_type') == 'dkol_asr'
+    return effective_model == 'dkol:minimax' or params.get('task_type') in ('dkol_asr', 'dkol_tts')
+
+
+def pins_gpu_on(job: Job, effective_model: str | None, node_state: NodeState) -> bool:
+    """A pinned job takes one card. On a remote host only BreezyVoice runs that way (tts_remote)."""
+    return is_gpu_pinned_job(job, effective_model) and (
+        not node_state.is_remote or (job.parameters or {}).get('task_type') == 'dkol_tts')
 
 
 def pinned_job_min_vram_mb(job: Job, effective_model: str | None) -> int:
@@ -440,7 +446,7 @@ def pinned_job_min_vram_mb(job: Job, effective_model: str | None) -> int:
     # MiniMax's resident text encoder needs 15 GiB. Its CPU-streaming fallback
     # can exceed the image runner's cgroup memory limit.
     resident_vram_mib = 15 * 1024 if effective_model == 'dkol:minimax' else 0
-    if params.get('task_type') == 'dkol_asr':
+    if params.get('task_type') in ('dkol_asr', 'dkol_tts'):
         # An ASR job declares its VRAM need so it never lands on a card ComfyUI or an LLM already filled.
         estimate = params.get('vram_estimate_mb')
         if isinstance(estimate, (int, float)) and not isinstance(estimate, bool) and estimate > 0:
@@ -504,9 +510,25 @@ def parallel_llm_slot_cap(job: Job, effective_model: str | None, node_state: Nod
     return cap if cap > 1 else 1
 
 
+def _fits_shared_context(node_state: NodeState, model: str, jobs: list[Job]) -> bool:
+    """LM Studio's parallel predictions share one context (unified KV), so the batch must fit it together.
+
+    llama-server instances are sized as context per slot x slots and need no such check.
+    """
+    lmstudio = (node_state.node.metrics or {}).get('lmstudio')
+    if not model.startswith('lmstudio:') or (isinstance(lmstudio, dict) and lmstudio.get('backend') == 'direct_llama'):
+        return True
+    total = node_state.warm_model_ctx.get(model)
+    if not total:
+        return True
+    return sum(estimate_needed_context_tokens(j.parameters or {})[0] for j in jobs) <= total
+
+
 def estimated_pinned_job_ram_gb(job: Job) -> float:
     """Conservative host RAM budget for an isolated GPU-pinned job before OS telemetry settles."""
     params = job.parameters or {}
+    if params.get('task_type') == 'dkol_tts':
+        return 5.0  # Measured peak RSS of one BreezyVoice worker is about 4 GB.
     dkol = params.get('dkol_params') if isinstance(params.get('dkol_params'), dict) else {}
     has_pose = bool(dkol.get('pose_id'))
     has_ref = bool(dkol.get('reference_id') or params.get('reference_image'))
@@ -718,17 +740,13 @@ def evaluate_job_on_node(
     # with a reserved GPU. Unload/delete stay allowed: they only free resources.
     if (
         node_state.reserved_gpu_indices and replica_gpu is None
-        and not (is_gpu_pinned_job(job, effective_model) and not node_state.is_remote)
+        and not pins_gpu_on(job, effective_model, node_state)
         and params.get('model_action') not in ('unload', 'delete')
         and not params.get('storage_delete')
     ):
         blockers.append('gpu_reserved')
 
-    gpu_pinned = (
-        is_gpu_pinned_job(job, effective_model)
-        and (not node_state.is_remote)
-        and bool(node_state.gpu_slots)
-    )
+    gpu_pinned = pins_gpu_on(job, effective_model, node_state) and bool(node_state.gpu_slots)
     raw_pref_gpu = params.get('gpu_index')
     preferred_gpu_index = raw_pref_gpu if isinstance(raw_pref_gpu, int) and not isinstance(raw_pref_gpu, bool) else None
     cooling_gpu_indices = frozenset(
@@ -767,8 +785,12 @@ def evaluate_job_on_node(
         )
         blockers.extend(slot_blockers)
     elif node_state.holders:
-        shared_holders = [h for h in node_state.holders if not is_direct_replica_holder(h)]
-        has_replica_holders = len(shared_holders) < len(node_state.holders)
+        holders = node_state.holders
+        if node_state.is_remote:
+            # Remote BreezyVoice is its own process on one card; it must not queue the host's other work.
+            holders = [h for h in holders if (h.parameters or {}).get('task_type') != 'dkol_tts']
+        shared_holders = [h for h in holders if not is_direct_replica_holder(h)]
+        has_replica_holders = len(shared_holders) < len(holders)
         # Replica requests run in their own processes; they coexist with a warm shared process pinned to known
         # GPUs. A local agent cannot put both on one card; on an instance host VRAM accounting decides instead.
         shared_isolated = bool(
@@ -793,6 +815,7 @@ def evaluate_job_on_node(
             concurrent_llm_slots > 1
             and node_state.active_batch_model == effective_model
             and len(shared_holders) < concurrent_llm_slots
+            and _fits_shared_context(node_state, effective_model, [*shared_holders, job])
         ):
             pass
         else:
