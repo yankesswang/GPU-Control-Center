@@ -72,14 +72,14 @@ _EFFORT_LEVELS = ('low', 'medium', 'high')
 def resolve_thinking(parameters: dict) -> tuple[bool | None, str | None]:
     """Return (enable_thinking, effort_level) from the job's `think` / `reasoning_effort` parameters.
 
-    `think` (bool) wins over `reasoning_effort`; 'off'/'on' are toggles, 'low'/'medium'/'high' are levels.
+    `think` (bool) wins over `reasoning_effort`; 'off'/'none'/'on' are toggles, 'low'/'medium'/'high' are levels.
     """
     raw_effort = parameters.get('reasoning_effort')
     effort = raw_effort.strip().lower() if isinstance(raw_effort, str) else ''
     think = parameters.get('think')
     if isinstance(think, bool):
         enable: bool | None = think
-    elif effort == 'off':
+    elif effort in ('off', 'none'):
         enable = False
     elif effort in ('on', *_EFFORT_LEVELS):
         enable = True

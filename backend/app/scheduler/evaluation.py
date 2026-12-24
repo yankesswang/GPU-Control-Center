@@ -667,6 +667,30 @@ def comfy_vram_fits(node_state: NodeState) -> bool:
     return best + reusable >= comfyui_min_free_mb()
 
 
+def _peer_has_larger_context(
+    all_node_states: dict[str, NodeState] | None,
+    current_node_id: str,
+    model_id: str,
+    current_ctx: int,
+) -> bool:
+    """Return True when another online node can serve `model_id` with a larger context window."""
+    if not all_node_states or not model_id:
+        return False
+    for peer_id, peer in all_node_states.items():
+        if peer_id == current_node_id or not peer.online or peer.maintenance:
+            continue
+        if model_id not in (peer.node.capabilities or ()):
+            continue
+        if is_adaptive_context_node_model(peer.node, model_id) or peer.instance_host:
+            cap = peer.catalog_model_ctx.get(model_id)
+            if cap is None or cap > current_ctx:
+                return True
+        peer_ctx = peer.warm_model_ctx.get(model_id) or peer.catalog_model_ctx.get(model_id)
+        if peer_ctx is None or peer_ctx > current_ctx:
+            return True
+    return False
+
+
 def evaluate_job_on_node(
     job: Job,
     node_state: NodeState,
@@ -728,6 +752,12 @@ def evaluate_job_on_node(
                     if min_toks > max(hw_cap, node_fixed_ctx):
                         blockers.append('context_length_exceeded')
             elif min_toks > node_fixed_ctx:
+                blockers.append('context_length_exceeded')
+            elif (
+                (needed_toks > node_fixed_ctx or est_toks > node_fixed_ctx - 64)
+                and params.get('target_node_id') is None
+                and _peer_has_larger_context(all_node_states, node_state.node.id, effective_model, node_fixed_ctx)
+            ):
                 blockers.append('context_length_exceeded')
 
     if params.get('target_node_id') not in (None, node_state.node.id):

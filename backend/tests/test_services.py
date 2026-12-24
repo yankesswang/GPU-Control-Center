@@ -1313,6 +1313,13 @@ def test_reasoning_controls_map_think_and_effort_for_openai_and_ollama():
     assert payload['chat_template_kwargs']['enable_thinking'] is False
     assert 'reasoning_effort' not in payload
 
+    # agent_api translates reasoning_effort="off" -> "none" for lmstudio workers;
+    # resolve_thinking must still treat "none" as thinking disabled.
+    payload = {}
+    apply_openai_reasoning_controls(payload, {'reasoning_effort': 'none'})
+    assert payload['chat_template_kwargs'] == {'enable_thinking': False, 'thinking': False}
+    assert 'reasoning_effort' not in payload
+
     payload = {}
     apply_openai_reasoning_controls(payload, {'reasoning_effort': 'medium'})
     assert payload['reasoning_effort'] == 'medium'
@@ -1347,6 +1354,17 @@ def test_lmstudio_generate_sends_enable_thinking_false_when_think_disabled():
     # The LM Studio app ignores chat_template_kwargs; only reasoning_effort="none" stops thinking there.
     assert captured[0]['reasoning_effort'] == 'none'
     assert reports[-1]['result']['text'] == '2'
+
+    # Also verify reasoning_effort="none" (as delivered by agent_api claim for reasoning_effort="off")
+    captured.clear()
+    with client_for(handler) as client:
+        generate_lmstudio(
+            client,
+            {'model': 'lmstudio:qwen3.5-4b', 'parameters': {'prompt': '1+1?', 'max_tokens': 32, 'reasoning_effort': 'none'}},
+            lambda **p: {'status': 'running'},
+        )
+    assert captured[0]['chat_template_kwargs'] == {'enable_thinking': False, 'thinking': False}
+    assert captured[0]['reasoning_effort'] == 'none'
 
 
 def test_ollama_generate_maps_reasoning_effort_to_think():

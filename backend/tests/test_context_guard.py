@@ -828,3 +828,119 @@ def test_full_output_context_counts_the_whole_requested_output():
     assert full == est_prompt + 16000 + 64
     assert full > needed  # the routing estimate only reserves a capped slice for output
     assert estimate_full_output_context_tokens({'prompt': 'hi'}) == 0  # no explicit max_tokens: nothing extra
+
+
+def test_multinode_routes_borderline_8k_prompt_away_from_fixed_8k_node(pg_client):
+    """When est_toks > 8192 (even if conservative min_toks <= 8192), a fixed 8K node yields to a larger peer."""
+    _register_node(pg_client, 'node-8k', ctx_len=8192, backend='lmstudio_app')
+    _register_node(pg_client, 'node-32k', ctx_len=32768, backend='lmstudio_app')
+
+    # ~8,600 CJK chars -> est ~9,000 (> 8192), conservative min ~4,730 (<= 8192)
+    borderline = '臨界上下文路由測試文字' * 860
+    r = pg_client.post('/api/jobs', json={
+        'name': 'borderline-8k', 'model': 'lmstudio:qwen3.8-27b', 'prompt': borderline, 'max_tokens': 256,
+    })
+    assert r.status_code == 201, r.text
+
+    # Small fixed 8K node must NOT claim it when a 32K peer is online.
+    assert pg_client.post('/api/agent/nodes/node-8k/claim', headers=AUTH).json()['job'] is None
+    claimed = pg_client.post('/api/agent/nodes/node-32k/claim', headers=AUTH).json()['job']
+    assert claimed is not None and claimed['id'] == r.json()['id']
+
+
+def test_extract_node_context_takes_max_across_replicas_and_marks_remote_replica_host_adaptive():
+    from types import SimpleNamespace
+    from app.context_guard import extract_node_model_context_limits, is_adaptive_context_node_model
+
+    metrics = {
+        'remote': True,
+        'lmstudio': {
+            'status': 'online',
+            'backend': 'direct_llama',
+            'cuda_replicas': True,
+            'loaded_models': [
+                {'name': 'qwen3.8-27b', 'load_config': {'context_length': 32768}},
+                {'name': 'qwen3.8-27b', 'load_config': {'context_length': 16384}},
+            ],
+        },
+    }
+    warm, _ = extract_node_model_context_limits(metrics, [])
+    assert warm['lmstudio:qwen3.8-27b'] == 32768
+
+    remote_replica_node = SimpleNamespace(connection_host='10.8.22.55', metrics=metrics)
+    assert is_adaptive_context_node_model(remote_replica_node, 'lmstudio:qwen3.8-27b') is True
+
+    remote_app_node = SimpleNamespace(
+        connection_host='10.8.22.92',
+        metrics={'remote': True, 'lmstudio': {'status': 'online', 'backend': 'lmstudio_app', 'loaded_models': []}},
+    )
+    assert is_adaptive_context_node_model(remote_app_node, 'lmstudio:qwen3.8-27b') is False
+
+
+def test_evaluate_job_on_node_blocks_small_fixed_8k_node_when_larger_peer_exists():
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from app.models import SchedulerPolicy
+    from app.scheduler.evaluation import evaluate_job_on_node
+    from app.scheduler.node_state import evaluate_node_state
+
+    now_ts = datetime.now(timezone.utc)
+    policy = SchedulerPolicy(**{
+        c.name: c.default.arg
+        for c in SchedulerPolicy.__table__.columns
+        if c.default is not None and not callable(c.default.arg)
+    })
+
+    def _mk_node(nid: str, ctx: int, *, remote: bool = False, backend: str = 'lmstudio_app', cuda_replicas: bool = False):
+        lms = {
+            'status': 'online',
+            'backend': backend,
+            'loaded_models': [{'name': 'qwen3.8-27b', 'load_config': {'context_length': ctx}, 'parallel_slots': 4}],
+        }
+        if cuda_replicas:
+            lms['cuda_replicas'] = True
+        return SimpleNamespace(
+            id=nid,
+            name=nid,
+            status='online',
+            maintenance=False,
+            last_seen=now_ts,
+            connection_host='10.8.22.55' if remote else None,
+            capabilities=['lmstudio:qwen3.8-27b'],
+            model_catalog=[{'id': 'lmstudio:qwen3.8-27b', 'max_context_length': 131072, 'size_bytes': 15_000_000_000}],
+            metrics={
+                'remote': remote,
+                'lmstudio': lms,
+                'gpus': [{'index': 0, 'uuid': 'GPU-0000', 'memory_total_mb': 24564.0, 'memory_used_mb': 18000.0, 'utilization': 10.0}],
+            },
+            default_runtime='lmstudio',
+            reserved_gpus=[],
+            power_limit_watts=None,
+            base_power_watts=None,
+            power_efficiency_score=None,
+        )
+
+    n8 = _mk_node('trx50', 8192, remote=False, backend='lmstudio_app')
+    n32 = _mk_node('z890', 32768, remote=True, backend='direct_llama', cuda_replicas=True)
+    st8 = evaluate_node_state(n8, [], policy, now_ts)
+    st32 = evaluate_node_state(n32, [], policy, now_ts)
+    all_states = {'trx50': st8, 'z890': st32}
+
+    # Borderline 8K prompt: est ~9,000 (> 8192), conservative min ~4,730 (<= 8192)
+    job = SimpleNamespace(
+        id='job-borderline',
+        model='lmstudio:qwen3.8-27b',
+        source='paper-atlas',
+        priority=5,
+        created_at=now_ts,
+        parameters={'prompt': '臨界上下文路由測試文字' * 860, 'max_tokens': 256},
+        runtime_state={},
+    )
+
+    # With larger peer z890 online -> trx50 (fixed 8K) MUST be blocked!
+    ev_multi = evaluate_job_on_node(job, st8, {}, policy, 'off_peak', now_ts, all_node_states=all_states)
+    assert 'context_length_exceeded' in ev_multi.blockers
+
+    # When trx50 is the ONLY node -> do NOT falsely reject when conservative min still fits!
+    ev_solo = evaluate_job_on_node(job, st8, {}, policy, 'off_peak', now_ts, all_node_states={'trx50': st8})
+    assert 'context_length_exceeded' not in ev_solo.blockers

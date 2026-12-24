@@ -867,10 +867,11 @@ def is_adaptive_context_node_model(node: Node, model_id: str) -> bool:
     if rt == 'ollama':
         return True
     if rt == 'lmstudio':
-        # Direct local llama-server is fully controlled by the host agent and can adaptively reload.
-        if node.connection_host or metrics.get('remote'):
-            return False
         lms = metrics.get('lmstudio') if isinstance(metrics.get('lmstudio'), dict) else {}
+        if node.connection_host or metrics.get('remote'):
+            # Remote direct_llama hosts with CUDA replicas dynamically size/reload instances via the scheduler.
+            return lms.get('backend') == 'direct_llama' and lms.get('cuda_replicas') is True
+        # Direct local llama-server is fully controlled by the host agent and can adaptively reload.
         if lms.get('backend') == 'direct_llama':
             return True
         name = model_id.split(':', 1)[1]
@@ -1017,9 +1018,9 @@ def extract_node_model_context_limits(metrics: dict[str, Any] | None, catalog: l
             load_cfg = item.get('load_config') if isinstance(item.get('load_config'), dict) else {}
             ctx = load_cfg.get('context_length')
             if isinstance(ctx, int) and not isinstance(ctx, bool) and ctx > 0:
-                warm_fixed[mid] = ctx
+                warm_fixed[mid] = max(warm_fixed.get(mid, 0), ctx)
             elif rt in ('vllm', 'llamacpp') and mid in catalog_max:
-                warm_fixed[mid] = catalog_max[mid]
+                warm_fixed[mid] = max(warm_fixed.get(mid, 0), catalog_max[mid])
 
     return warm_fixed, catalog_max
 
